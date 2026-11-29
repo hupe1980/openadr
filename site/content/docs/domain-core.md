@@ -77,6 +77,30 @@ over a stored event.
 Every expansion is bounded by `IntervalExpander::DEFAULT_LIMIT` (10 000 intervals, configurable with
 `with_limit`), checked *before* allocating rather than after.
 
+### Reports
+
+`expand_report` places a report resource's readings in time by the same rules. A resource may carry
+its own `intervalPeriod`, or only the event's interval ids `[UG §7.6]`; for the second, pass the
+event:
+
+```rust
+let readings = expander.expand_report(&resource, Some(&event))?;
+```
+
+An id takes its event interval's whole window, however the event subdivided it. Expansion refuses,
+naming the interval, when the event is missing (`Uncorrelated`), lacks the id (`UnknownIntervalId`)
+or repeats, giving one id many windows (`AmbiguousOccurrence`).
+
+### Reading values
+
+```rust
+let unit = event.payload_descriptor("IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
+let limit = window.payload("IMPORT_CAPACITY_LIMIT").and_then(|p| p.values[0].as_decimal());
+```
+
+Values, `accuracy` included, are `Decimal`. The [`openadr::core` API docs](https://docs.rs/openadr/latest/openadr/core/)
+carry a compiled converter: capacity limits with units, and usage as a series.
+
 ## `Timeline` — many events, one schedule
 
 A VEN enrolled in a programme may hold several concurrent events: a day-ahead price curve and a

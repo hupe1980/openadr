@@ -316,6 +316,31 @@ pub(crate) mod decimal_as_number {
         }
         d.deserialize_any(V)
     }
+
+    /// The same encoding for an optional field; `null` and absent are `None`.
+    pub(crate) mod option {
+        use super::*;
+
+        #[derive(Deserialize)]
+        struct Wrapped(#[serde(with = "super")] Decimal);
+
+        #[allow(clippy::ref_option, reason = "the signature serde's `with` calls")]
+        pub(crate) fn serialize<S: Serializer>(
+            d: &Option<Decimal>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match d {
+                Some(d) => super::serialize(d, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Decimal>, D::Error> {
+            Ok(Option::<Wrapped>::deserialize(d)?.map(|Wrapped(d)| d))
+        }
+    }
 }
 
 /// The `type` of a `valuesMap` entry, or the `payloadType` of a descriptor.
@@ -345,6 +370,14 @@ impl PayloadType {
 
     /// Borrow as `&str`.
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Lookups such as [`Interval::payload`](crate::model::Interval::payload) take a `&str` or a
+/// `&PayloadType` alike.
+impl AsRef<str> for PayloadType {
+    fn as_ref(&self) -> &str {
         &self.0
     }
 }

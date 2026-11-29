@@ -206,6 +206,16 @@ impl Interval {
         self.interval_period = Some(period);
         self
     }
+
+    /// The payload of a type, if the interval carries one.
+    pub fn payload(&self, payload_type: impl AsRef<str>) -> Option<&ValuesMap> {
+        find_payload(&self.payloads, payload_type.as_ref())
+    }
+}
+
+/// The first payload of a type. Shared by [`Interval::payload`] and the core's expanded intervals.
+pub(crate) fn find_payload<'a>(payloads: &'a [ValuesMap], wanted: &str) -> Option<&'a ValuesMap> {
+    payloads.iter().find(|p| p.value_type.as_str() == wanted)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +282,13 @@ pub struct ReportPayloadDescriptor {
     /// Unit of measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<Unit>,
-    /// Quantified accuracy of the values.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accuracy: Option<f32>,
+    /// Quantified accuracy of the values, as an exact decimal.
+    #[serde(
+        default,
+        with = "super::values::decimal_as_number::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accuracy: Option<rust_decimal::Decimal>,
     /// Confidence in the values, 0..=100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<u8>,
@@ -617,6 +631,18 @@ impl EventRequest {
         self.priority = priority;
         self
     }
+
+    /// The descriptor of a payload type — its unit and currency — if the event declares one.
+    pub fn payload_descriptor(
+        &self,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&EventPayloadDescriptor> {
+        let wanted = payload_type.as_ref();
+        self.payload_descriptors
+            .iter()
+            .flatten()
+            .find(|d| d.payload_type.as_str() == wanted)
+    }
 }
 
 /// Server-provided event.
@@ -691,6 +717,18 @@ impl ReportRequest {
             payload_descriptors: None,
             resources,
         }
+    }
+
+    /// The descriptor of a payload type — reading type, unit, accuracy — if the report declares one.
+    pub fn payload_descriptor(
+        &self,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&ReportPayloadDescriptor> {
+        let wanted = payload_type.as_ref();
+        self.payload_descriptors
+            .iter()
+            .flatten()
+            .find(|d| d.payload_type.as_str() == wanted)
     }
 }
 
@@ -1151,5 +1189,76 @@ mod tests {
         assert_eq!(e.content.program_id.as_str(), "p1");
         let back: Event = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(e, back);
+    }
+}
+
+#[cfg(test)]
+mod converter_tests {
+    use super::*;
+    use crate::model::Value;
+    use crate::std_shim::vec;
+    use rust_decimal::Decimal;
+
+    fn descriptor(json: &str) -> Result<ReportPayloadDescriptor, serde_json::Error> {
+        serde_json::from_str(&format!(r#"{{"payloadType":"USAGE","accuracy":{json}}}"#))
+    }
+
+    #[test]
+    fn accuracy_is_an_exact_decimal_on_the_wire_and_in_memory() {
+        let d = descriptor("0.1").unwrap();
+        assert_eq!(d.accuracy, Some(Decimal::new(1, 1)));
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""accuracy":0.1"#), "{json}");
+        assert_eq!(descriptor("1").unwrap().accuracy, Some(Decimal::ONE));
+        assert_eq!(
+            descriptor(r#""0.25""#).unwrap().accuracy,
+            Some(Decimal::new(25, 2))
+        );
+        assert_eq!(descriptor("null").unwrap().accuracy, None);
+        let absent: ReportPayloadDescriptor =
+            serde_json::from_str(r#"{"payloadType":"USAGE"}"#).unwrap();
+        assert_eq!(absent.accuracy, None);
+        assert!(!serde_json::to_string(&absent).unwrap().contains("accuracy"));
+    }
+
+    #[test]
+    fn accuracy_out_of_range_or_not_a_number_is_refused() {
+        assert!(descriptor("1e100").is_err());
+        assert!(descriptor(r#""abc""#).is_err());
+    }
+
+    #[test]
+    fn payloads_and_descriptors_are_found_by_type() {
+        let limit = PayloadType::new("IMPORT_CAPACITY_LIMIT").unwrap();
+        let interval = Interval::new(0, vec![ValuesMap::single(limit.clone(), 7)]);
+        assert_eq!(
+            interval.payload("IMPORT_CAPACITY_LIMIT").unwrap().values,
+            [Value::Integer(7)]
+        );
+        assert_eq!(interval.payload(&limit), interval.payload(limit.as_str()));
+        assert!(interval.payload("EXPORT_CAPACITY_LIMIT").is_none());
+
+        let mut event = EventRequest::new(ObjectId::new("p").unwrap());
+        assert!(event.payload_descriptor(&limit).is_none());
+        event.payload_descriptors = Some(vec![
+            EventPayloadDescriptor::new(limit.clone()).with_units(Unit::Kw),
+        ]);
+        assert_eq!(
+            event.payload_descriptor(&limit).unwrap().units,
+            Some(Unit::Kw)
+        );
+        assert!(event.payload_descriptor("PRICE").is_none());
+
+        let mut report = ReportRequest::new(
+            ObjectId::new("e").unwrap(),
+            ClientName::new("c").unwrap(),
+            vec![],
+        );
+        report.payload_descriptors = Some(vec![descriptor("0.5").unwrap()]);
+        assert_eq!(
+            report.payload_descriptor("USAGE").unwrap().accuracy,
+            Some(Decimal::new(5, 1))
+        );
+        assert!(report.payload_descriptor("DEMAND").is_none());
     }
 }

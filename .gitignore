@@ -49,3 +49,7 @@ ven-state.json
 .DS_Store
 # `openadr dev` writes its per-run credentials here; never commit them.
 .openadr-dev.env
+
+# Bug reports and feature requests drafted for other crates' maintainers. Sent upstream, never
+# committed here — same rule as `concepts/`.
+/FEEDBACK_*.md

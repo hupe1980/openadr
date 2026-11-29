@@ -9,9 +9,9 @@
 //! All of it is resolved here, once, against an injected [`Clock`](super::Clock) — so the rest of
 //! the crate, and every test, works with plain absolute windows.
 
-use crate::std_shim::{ToString, Vec, vec};
+use crate::std_shim::{BTreeMap, ToString, Vec, vec};
 
-use crate::model::{Duration, EventRequest, Interval, Timestamp};
+use crate::model::{Duration, EventRequest, Interval, IntervalPeriod, ReportResource, Timestamp};
 use crate::schema;
 
 /// An interval resolved to absolute time.
@@ -45,9 +45,14 @@ impl ExpandedInterval {
     pub fn has_ended(&self, at: Timestamp) -> bool {
         self.end.is_some_and(|e| e <= at)
     }
+
+    /// The payload of a type in force during this window, if any.
+    pub fn payload(&self, payload_type: impl AsRef<str>) -> Option<&crate::model::ValuesMap> {
+        crate::model::objects::find_payload(&self.payloads, payload_type.as_ref())
+    }
 }
 
-/// Why an event could not be expanded.
+/// Why an event or report could not be expanded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExpandError {
     /// An interval had neither its own start nor an inherited one.
@@ -69,6 +74,37 @@ pub enum ExpandError {
         index: usize,
         /// The underlying message.
         detail: crate::std_shim::String,
+    },
+    /// A report interval has no timing of its own and no event was given to correlate it with.
+    #[error(
+        "report interval {index} (id {id}) has no timing of its own; expand it with the event it answers"
+    )]
+    Uncorrelated {
+        /// Position of the interval in the resource.
+        index: usize,
+        /// The interval's `id`.
+        id: i32,
+    },
+    /// A report interval names an `id` the event does not declare.
+    #[error(
+        "report interval {index} names event interval id {id}, which the event does not declare"
+    )]
+    UnknownIntervalId {
+        /// Position of the interval in the resource.
+        index: usize,
+        /// The interval's `id`.
+        id: i32,
+    },
+    /// A report interval names an `id` of a repeating event, which has one window per repetition.
+    #[error(
+        "report interval {index} (id {id}) answers a repeating event, so its id names many windows; \
+         the report must carry its own intervalPeriod"
+    )]
+    AmbiguousOccurrence {
+        /// Position of the interval in the resource.
+        index: usize,
+        /// The interval's `id`.
+        id: i32,
     },
     /// The expansion hit its safety limit.
     #[error("expansion exceeded the limit of {limit} intervals")]
@@ -274,11 +310,73 @@ impl IntervalExpander {
     }
 
     fn expand_pass(&self, event: &EventRequest) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        let default = event.interval_period.as_ref();
-        let Some(intervals) = event.intervals.as_ref() else {
-            return Ok(Vec::new());
-        };
+        let intervals = event.intervals.as_deref().unwrap_or_default();
+        self.expand_list(event.interval_period.as_ref(), intervals, &Untimed::Refuse)
+    }
 
+    /// Resolve a report resource's intervals to absolute windows.
+    ///
+    /// The rules are the event's — the resource's `intervalPeriod` is the default, an interval's own
+    /// period overrides it, a missing start follows the previous interval, sentinels resolve against
+    /// [`now`](Self::now) — so a report reads exactly as the event it answers.
+    ///
+    /// A report may also carry no timing at all and name the event's intervals by `id` instead
+    /// `[UG §7.6 interval id]`. Such an interval takes the window of the event interval with that
+    /// `id` — the whole interval, however the event subdivided it — so pass the event. An `id`
+    /// names one window only while the event does not repeat; for a looping event this refuses
+    /// rather than guess the occurrence ([`ExpandError::AmbiguousOccurrence`]).
+    ///
+    /// ```
+    /// use openadr::core::IntervalExpander;
+    /// use openadr::model::{ReportResource, Timestamp};
+    ///
+    /// let usage: ReportResource = serde_json::from_str(r#"{
+    ///     "resourceName": "meter-1",
+    ///     "intervalPeriod": {"start": "2026-03-14T00:00:00Z", "duration": "PT1H"},
+    ///     "intervals": [{"id": 0, "payloads": [{"type": "USAGE", "values": [0.012]}]},
+    ///                   {"id": 1, "payloads": [{"type": "USAGE", "values": [0.017]}]}]
+    /// }"#)?;
+    /// let now: Timestamp = "2026-03-15T00:00:00Z".parse()?;
+    /// let windows = IntervalExpander::at(now).expand_report(&usage, None)?;
+    /// assert_eq!(windows[1].start.to_string(), "2026-03-14T01:00:00Z");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn expand_report(
+        &self,
+        resource: &ReportResource,
+        event: Option<&EventRequest>,
+    ) -> Result<Vec<ExpandedInterval>, ExpandError> {
+        let sequence = event.map(|e| self.sequence(e)).transpose()?;
+        let untimed = match &sequence {
+            None => Untimed::NoEvent,
+            Some(s) if s.repeats() => Untimed::Ambiguous,
+            Some(s) => {
+                let mut windows: BTreeMap<i32, (Timestamp, Option<Timestamp>)> = BTreeMap::new();
+                for iv in s.declared() {
+                    windows
+                        .entry(iv.id)
+                        .and_modify(|(start, end)| {
+                            *start = (*start).min(iv.start);
+                            *end = end.zip(iv.end).map(|(a, b)| a.max(b));
+                        })
+                        .or_insert((iv.start, iv.end));
+                }
+                Untimed::Event(windows)
+            }
+        };
+        self.expand_list(
+            resource.interval_period.as_ref(),
+            &resource.intervals,
+            &untimed,
+        )
+    }
+
+    fn expand_list(
+        &self,
+        default: Option<&IntervalPeriod>,
+        intervals: &[Interval],
+        untimed: &Untimed,
+    ) -> Result<Vec<ExpandedInterval>, ExpandError> {
         let mut out: Vec<ExpandedInterval> = Vec::new();
         // The start the next interval inherits if it declares none.
         let mut cursor: Option<Timestamp> = default
@@ -287,9 +385,16 @@ impl IntervalExpander {
 
         for (index, interval) in intervals.iter().enumerate() {
             let own = interval.interval_period.as_ref();
-            let start = match own.and_then(|p| p.start.as_ref()) {
-                Some(s) => s.resolve(self.now),
-                None => cursor.ok_or(ExpandError::NoStart { index })?,
+            // Where an event would have no start at all, a report may still have its event's.
+            let mut correlated_end = None;
+            let start = match (own.and_then(|p| p.start.as_ref()), cursor) {
+                (Some(s), _) => s.resolve(self.now),
+                (None, Some(c)) => c,
+                (None, None) => {
+                    let (start, end) = untimed.window(index, interval.id)?;
+                    correlated_end = Some(end);
+                    start
+                }
             };
             let duration = own
                 .and_then(|p| p.duration.clone())
@@ -298,16 +403,17 @@ impl IntervalExpander {
                 .and_then(|p| p.randomize_start.clone())
                 .or_else(|| default.and_then(|p| p.randomize_start.clone()));
 
-            let end = match &duration {
-                Some(d) => d
+            let end = match (&duration, correlated_end) {
+                (Some(d), _) => d
                     .checked_add_to(start)
                     .map_err(|e| ExpandError::OutOfRange {
                         index,
                         detail: e.to_string(),
                     })?,
+                (None, Some(end)) => end,
                 // No duration anywhere. The interval runs until the next one starts, so the next
                 // one has to say when that is. Nothing following means it simply runs on.
-                None => match intervals.get(index + 1) {
+                (None, None) => match intervals.get(index + 1) {
                     None => None,
                     Some(next) => Some(
                         next.interval_period
@@ -319,7 +425,9 @@ impl IntervalExpander {
                 },
             };
 
-            cursor = end;
+            // A correlated interval anchors nothing: the next untimed one names its own `id`, and
+            // ids need not be contiguous or ordered.
+            cursor = if correlated_end.is_some() { None } else { end };
 
             let pieces = self.split(interval, index, start, end, randomize)?;
             out.extend(pieces);
@@ -403,6 +511,32 @@ impl IntervalExpander {
             out.push(one(payloads, k as u32, s, Some(e)));
         }
         Ok(out)
+    }
+}
+
+/// Where an interval with no start of its own and nothing to follow finds its window.
+enum Untimed {
+    /// An event: such an interval is malformed.
+    Refuse,
+    /// A report expanded without its event.
+    NoEvent,
+    /// A report answering a repeating event: an `id` names many windows.
+    Ambiguous,
+    /// A report answering a plain event: each declared `id`'s whole window.
+    Event(BTreeMap<i32, (Timestamp, Option<Timestamp>)>),
+}
+
+impl Untimed {
+    fn window(&self, index: usize, id: i32) -> Result<(Timestamp, Option<Timestamp>), ExpandError> {
+        match self {
+            Self::Refuse => Err(ExpandError::NoStart { index }),
+            Self::NoEvent => Err(ExpandError::Uncorrelated { index, id }),
+            Self::Ambiguous => Err(ExpandError::AmbiguousOccurrence { index, id }),
+            Self::Event(windows) => windows
+                .get(&id)
+                .copied()
+                .ok_or(ExpandError::UnknownIntervalId { index, id }),
+        }
     }
 }
 
@@ -1127,5 +1261,206 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].start, ts("2026-02-11T06:00:00Z"));
         assert_eq!(out[1].start, ts("2026-02-11T07:00:00Z"));
+    }
+}
+
+#[cfg(test)]
+mod report {
+    use super::*;
+    use crate::model::{
+        IntervalPeriod, ObjectId, ReportResource, ResourceName, StartTime, Value, ValuesMap,
+    };
+    use crate::std_shim::String;
+    use rust_decimal::Decimal;
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    fn usage(values: &[i64]) -> ValuesMap {
+        ValuesMap::new(
+            "USAGE".parse().unwrap(),
+            values
+                .iter()
+                .map(|v| Value::Number(Decimal::from(*v)))
+                .collect(),
+        )
+    }
+
+    fn hourly(start: &str) -> IntervalPeriod {
+        IntervalPeriod::new(StartTime::At(ts(start)), "PT1H".parse().unwrap())
+    }
+
+    fn resource(period: Option<IntervalPeriod>, intervals: Vec<Interval>) -> ReportResource {
+        ReportResource {
+            resource_name: ResourceName::new(ResourceName::AGGREGATED).unwrap(),
+            interval_period: period,
+            intervals,
+        }
+    }
+
+    /// 24 hourly prices from midnight, ids 0..24, `PRICE` 0 subdividing hour 5 into quarters.
+    fn day_of_prices() -> EventRequest {
+        let mut e = EventRequest::new(ObjectId::new("p1").unwrap());
+        e.interval_period = Some(hourly("2026-03-14T00:00:00Z"));
+        e.intervals = Some(
+            (0..24)
+                .map(|id| {
+                    let values: &[i64] = if id == 5 { &[1, 2, 3, 4] } else { &[1] };
+                    let mut p = usage(values);
+                    p.value_type = "PRICE".parse().unwrap();
+                    Interval::new(id, vec![p])
+                })
+                .collect(),
+        );
+        e
+    }
+
+    fn expander() -> IntervalExpander {
+        IntervalExpander::at(ts("2026-03-15T00:00:00Z"))
+    }
+
+    fn windows(out: &[ExpandedInterval]) -> Vec<(i32, String, String)> {
+        out.iter()
+            .map(|i| (i.id, i.start.to_string(), i.end.unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_self_timed_resource_follows_the_event_rules() {
+        // UG Example 7.8: the resource carries its own intervalPeriod.
+        let r = resource(
+            Some(hourly("2026-03-14T00:00:00Z")),
+            vec![
+                Interval::new(0, vec![usage(&[12])]),
+                Interval::new(1, vec![usage(&[17])]),
+            ],
+        );
+        let out = expander().expand_report(&r, None).unwrap();
+        assert_eq!(
+            windows(&out),
+            [
+                (
+                    0,
+                    "2026-03-14T00:00:00Z".into(),
+                    "2026-03-14T01:00:00Z".into()
+                ),
+                (
+                    1,
+                    "2026-03-14T01:00:00Z".into(),
+                    "2026-03-14T02:00:00Z".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            out[1].payload("USAGE").unwrap().values,
+            [Value::Integer(17)]
+        );
+    }
+
+    #[test]
+    fn untimed_intervals_take_the_event_window_of_their_id() {
+        // UG Example 7.7-2: only ids. Sparse and out of order, which ids are allowed to be.
+        let r = resource(
+            None,
+            vec![
+                Interval::new(7, vec![usage(&[3])]),
+                Interval::new(2, vec![usage(&[1])]),
+                Interval::new(5, vec![usage(&[9])]),
+            ],
+        );
+        let out = expander()
+            .expand_report(&r, Some(&day_of_prices()))
+            .unwrap();
+        assert_eq!(
+            windows(&out),
+            [
+                (
+                    7,
+                    "2026-03-14T07:00:00Z".into(),
+                    "2026-03-14T08:00:00Z".into()
+                ),
+                (
+                    2,
+                    "2026-03-14T02:00:00Z".into(),
+                    "2026-03-14T03:00:00Z".into()
+                ),
+                // Hour 5 was subdivided in the event; the reading covers all of it.
+                (
+                    5,
+                    "2026-03-14T05:00:00Z".into(),
+                    "2026-03-14T06:00:00Z".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_intervals_own_timing_wins_over_its_id() {
+        let r = resource(
+            None,
+            vec![
+                Interval::new(3, vec![usage(&[1])]).with_period(hourly("2026-03-14T10:00:00Z")),
+                // Follows the timed interval before it, as in an event.
+                Interval::new(3, vec![usage(&[2])]),
+            ],
+        );
+        let out = expander()
+            .expand_report(&r, Some(&day_of_prices()))
+            .unwrap();
+        assert_eq!(out[0].start, ts("2026-03-14T10:00:00Z"));
+        assert_eq!(out[1].start, ts("2026-03-14T11:00:00Z"));
+    }
+
+    #[test]
+    fn an_untimed_interval_that_cannot_be_placed_is_refused_by_name() {
+        let r = resource(
+            None,
+            vec![
+                Interval::new(0, vec![usage(&[1])]),
+                Interval::new(99, vec![]),
+            ],
+        );
+        assert_eq!(
+            expander().expand_report(&r, Some(&day_of_prices())),
+            Err(ExpandError::UnknownIntervalId { index: 1, id: 99 })
+        );
+        assert_eq!(
+            expander().expand_report(&r, None),
+            Err(ExpandError::Uncorrelated { index: 0, id: 0 })
+        );
+
+        let mut looping = day_of_prices();
+        looping.duration = Some("P7D".parse().unwrap());
+        assert_eq!(
+            expander().expand_report(&r, Some(&looping)),
+            Err(ExpandError::AmbiguousOccurrence { index: 0, id: 0 })
+        );
+    }
+
+    #[test]
+    fn report_expansion_is_bounded_by_the_limit() {
+        let r = resource(
+            Some(hourly("2026-03-14T00:00:00Z")),
+            (0..11)
+                .map(|id| Interval::new(id, vec![usage(&[1])]))
+                .collect(),
+        );
+        assert_eq!(
+            expander().with_limit(10).expand_report(&r, None),
+            Err(ExpandError::TooManyIntervals { limit: 10 })
+        );
+    }
+
+    #[test]
+    fn the_now_sentinel_resolves_against_the_expander() {
+        let r = resource(
+            Some(IntervalPeriod::new(StartTime::Now, "PT1H".parse().unwrap())),
+            vec![Interval::new(0, vec![usage(&[1])])],
+        );
+        assert_eq!(
+            expander().expand_report(&r, None).unwrap()[0].start,
+            expander().now()
+        );
     }
 }

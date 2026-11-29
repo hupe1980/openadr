@@ -67,7 +67,7 @@ $ brew install hupe1980/tap/openadr                  # the binary (macOS arm64, 
 $ docker run --rm -p 127.0.0.1:3000:3000 ghcr.io/hupe1980/openadr dev --listen 0.0.0.0:3000 --ephemeral
 $ cargo install openadr --features vtn,client,internal-auth,sqlite,conformance
 
-$ cargo add openadr                                  # model + schema + core, no_std-capable
+$ cargo add openadr --no-default-features -F std    # model + schema + core only
 $ cargo add openadr --features vtn,postgres          # the server
 $ cargo add openadr --features ven                   # the VEN loop, on top of the client
 $ cargo add openadr --features conformance           # measure any VTN
@@ -76,6 +76,10 @@ $ cargo add openadr --features conformance           # measure any VTN
 Features: `std` and `tls-ring` (default) · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
 `internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `mdns` · `tls`. CI
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
+
+Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features the crate depends on
+`serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros` and `thiserror` only, and a
+test keeps it that way. Drop `-F std` for `no_std`.
 
 For a VEN using AWS-LC, see [TLS provider selection](https://hupe1980.github.io/openadr/docs/client/#selecting-a-tls-provider).
 

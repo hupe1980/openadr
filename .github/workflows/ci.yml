@@ -96,12 +96,26 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build the library and CLI on the declared minimum Rust version
+      # A downstream crate never sees our lockfile: its resolver picks versions for its own
+      # rust-version. So each floor is checked against a lockfile resolved for that floor.
+      - name: Every feature but the SQL backends on the declared minimum Rust version
         run: |
-          msrv=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "openadr") | .rust_version')
-          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then msrv="$msrv.0"; fi
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          msrv=$(jq -er '.packages[] | select(.name == "openadr") | .rust_version' <<< "$meta")
+          features=$(jq -er '.packages[] | select(.name == "openadr") | .features | keys - ["default", "sqlite", "postgres"] | join(",")' <<< "$meta")
           rustup toolchain install "$msrv" --profile minimal
-          cargo +"$msrv" check --locked -p openadr --lib --bins --all-features
+          cargo +"$msrv" generate-lockfile
+          cargo +"$msrv" check -p openadr --lib --no-default-features
+          cargo +"$msrv" check -p openadr --lib --no-default-features --features std
+          cargo +"$msrv" check -p openadr --lib --bins --features "$features"
+          git checkout Cargo.lock
+      - name: The SQL backends on Rust 1.94, which sqlx 0.9 requires
+        run: |
+          rustup toolchain install 1.94 --profile minimal
+          sed -i 's/^rust-version = .*/rust-version = "1.94"/' Cargo.toml
+          cargo +1.94 generate-lockfile
+          cargo +1.94 check -p openadr --lib --bins --all-features
+          git checkout Cargo.toml Cargo.lock
       - name: Verify the reviewed public API and feature inventory
         run: python3 .github/compatibility/check.py --install-tools
       - name: Test compatibility check failures

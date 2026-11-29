@@ -21,7 +21,7 @@ current wire model implements OpenADR 3.1.0 and accepts the clarified 3.1.1 reso
 | --- | --- |
 | Rust library | Documented public paths, reexports, fields, variants, traits and their implementations are API, including paths outside the prelude. Breaking a supported use requires a major release. Private items, `#[doc(hidden)]` helpers, example source and contributor tools are internal. |
 | Cargo features | Public feature names, capabilities and default membership are supported. Removing, renaming or weakening a feature, or changing the defaults, requires a major release. New opt-in capabilities can ship in a minor. |
-| Rust compiler | The manifest declares the minimum supported Rust version, currently 1.96. A minor release may raise it with a changelog entry. Patch releases retain the declared floor. |
+| Rust compiler | The manifest declares the minimum supported Rust version, currently 1.88. `sqlite` and `postgres` need 1.94, which `sqlx` requires. CI builds each floor against a lockfile resolved for it. A minor release may raise a floor with a changelog entry. Patch releases retain it. |
 | Embedded builds | The model, schema and core support `no_std` with an allocator on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Dropping either target or requiring `std` for these layers requires a major release. |
 | CLI automation | Documented command names, flags, environment variables, exit statuses and machine-readable output fields retain their meanings for the same enabled features. Removing or changing one incompatibly requires a major release. JSON readers should accept additional fields. Human-readable help, logs and table layouts may evolve. |
 

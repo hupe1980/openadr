@@ -211,7 +211,7 @@ mod tests {
             .unwrap();
         for hour in 0..count {
             let at = now()
-                .checked_sub(StdDuration::from_hours(hour))
+                .checked_sub(StdDuration::from_secs(hour * 60 * 60))
                 .expect("inside the representable range");
             storage
                 .create_report(

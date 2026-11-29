@@ -20,7 +20,7 @@ class CompatibilityCheck(unittest.TestCase):
             manifest = root / "Cargo.toml"
             manifest.write_text(
                 '[package]\nname = "openadr"\nversion = "0.1.0"\nedition = "2024"\n'
-                'rust-version = "1.96"\n[features]\ndefault = ["client"]\nclient = []\n'
+                'rust-version = "1.88"\n[features]\ndefault = ["client"]\nclient = []\n'
             )
             (root / "src").mkdir()
             library = root / "src/lib.rs"

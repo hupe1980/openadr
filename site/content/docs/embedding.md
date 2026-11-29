@@ -12,7 +12,7 @@ compile without `std`.
 
 | Feature | Adds | Pulls in |
 |---|---|---|
-| *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `thiserror` |
+| *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros`, `thiserror` |
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
 | `tls-ring` *(default)* | ring fallback for TLS roles | `rustls/ring` only when rustls is in use |
 | `client` | the HTTP client | `reqwest`, `tokio`, `url` |
@@ -43,8 +43,11 @@ that server's opinion of itself.
 Parsing, validating and rendering OpenADR JSON needs no server and no client:
 
 ```console
-$ cargo add openadr --no-default-features
+$ cargo add openadr --no-default-features --features std
 ```
+
+That build depends on the six crates in the first row and their own dependencies, and
+`tests/footprint.rs` fails if anything else becomes reachable. It needs Rust 1.88.
 
 ```rust
 use openadr::model::{Event, EventRequest};

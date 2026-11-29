@@ -9,6 +9,45 @@
 //! be replayed exactly in a test and nothing here needs to sleep. That, and having no I/O, is what
 //! makes the layer `no_std`-capable.
 //!
+//! # Converting events and reports
+//!
+//! Capacity limits with their unit, and usage as an absolute series, exact throughout:
+//!
+//! ```
+//! use openadr::core::IntervalExpander;
+//! use openadr::model::{Event, Report};
+//!
+//! # let event: Event = serde_json::from_str(r#"{"id": "e1", "programID": "p1",
+//! #   "createdDateTime": "2026-03-13T12:00:00Z", "modificationDateTime": "2026-03-13T12:00:00Z",
+//! #   "payloadDescriptors": [{"payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}],
+//! #   "intervalPeriod": {"start": "2026-03-14T00:00:00Z", "duration": "PT1H"},
+//! #   "intervals": [{"id": 0, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [7.56]}]},
+//! #                 {"id": 1, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [5]}]}]}"#)?;
+//! # let report: Report = serde_json::from_str(r#"{"id": "r1", "eventID": "e1", "clientName": "ven-1",
+//! #   "createdDateTime": "2026-03-14T02:00:00Z", "modificationDateTime": "2026-03-14T02:00:00Z",
+//! #   "resources": [{"resourceName": "meter-1", "intervals": [
+//! #     {"id": 1, "payloads": [{"type": "USAGE", "values": [4.2]}]}]}]}"#)?;
+//! let expander = IntervalExpander::at("2026-03-14T03:00:00Z".parse()?);
+//!
+//! // Limits: one window per interval, the unit from the event's descriptor.
+//! let unit = event.content.payload_descriptor("IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
+//! for window in expander.expand(&event.content)? {
+//!     if let Some(limit) = window.payload("IMPORT_CAPACITY_LIMIT").and_then(|p| p.values[0].as_decimal()) {
+//!         println!("{}..{:?}: {limit} {unit:?}", window.start, window.end);
+//!     }
+//! }
+//!
+//! // Usage: these intervals carry only the event's ids, so pass the event to place them.
+//! for resource in &report.content.resources {
+//!     for window in expander.expand_report(resource, Some(&event.content))? {
+//!         let kwh = window.payload("USAGE").and_then(|p| p.values[0].as_decimal());
+//!         assert_eq!(window.start.to_string(), "2026-03-14T01:00:00Z");
+//!         assert_eq!(kwh, Some("4.2".parse()?));
+//!     }
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! Guide: <https://hupe1980.github.io/openadr/docs/domain-core/>.
 
 use crate::model::Timestamp;

@@ -1,4 +1,4 @@
-rust-version = 1.96
+rust-version = 1.88
 
 [features]
 client = [std]
@@ -516,6 +516,9 @@ pub fn openadr::conformance::checks() -> &'static [openadr::conformance::Check]
 pub mod openadr::core
 pub mod openadr::core::interval
 pub enum openadr::core::interval::ExpandError
+pub openadr::core::interval::ExpandError::AmbiguousOccurrence
+pub openadr::core::interval::ExpandError::AmbiguousOccurrence::id: i32
+pub openadr::core::interval::ExpandError::AmbiguousOccurrence::index: usize
 pub openadr::core::interval::ExpandError::NoDuration
 pub openadr::core::interval::ExpandError::NoDuration::index: usize
 pub openadr::core::interval::ExpandError::NoStart
@@ -525,6 +528,12 @@ pub openadr::core::interval::ExpandError::OutOfRange::detail: alloc::string::Str
 pub openadr::core::interval::ExpandError::OutOfRange::index: usize
 pub openadr::core::interval::ExpandError::TooManyIntervals
 pub openadr::core::interval::ExpandError::TooManyIntervals::limit: usize
+pub openadr::core::interval::ExpandError::Uncorrelated
+pub openadr::core::interval::ExpandError::Uncorrelated::id: i32
+pub openadr::core::interval::ExpandError::Uncorrelated::index: usize
+pub openadr::core::interval::ExpandError::UnknownIntervalId
+pub openadr::core::interval::ExpandError::UnknownIntervalId::id: i32
+pub openadr::core::interval::ExpandError::UnknownIntervalId::index: usize
 impl core::clone::Clone for openadr::core::interval::ExpandError
 pub fn openadr::core::interval::ExpandError::clone(&self) -> Self
 impl core::cmp::Eq for openadr::core::interval::ExpandError
@@ -557,6 +566,7 @@ pub openadr::core::interval::ExpandedInterval::subinterval: u32
 impl openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::contains(&self, openadr::model::time::Timestamp) -> bool
 pub fn openadr::core::interval::ExpandedInterval::has_ended(&self, openadr::model::time::Timestamp) -> bool
+pub fn openadr::core::interval::ExpandedInterval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 impl core::clone::Clone for openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::core::interval::ExpandedInterval
@@ -578,6 +588,7 @@ impl openadr::core::interval::IntervalExpander
 pub const openadr::core::interval::IntervalExpander::DEFAULT_LIMIT: usize
 pub fn openadr::core::interval::IntervalExpander::at(openadr::model::time::Timestamp) -> Self
 pub fn openadr::core::interval::IntervalExpander::expand(&self, &openadr::model::objects::EventRequest) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
+pub fn openadr::core::interval::IntervalExpander::expand_report(&self, &openadr::model::objects::ReportResource, core::option::Option<&openadr::model::objects::EventRequest>) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::expand_window(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp, openadr::model::time::Timestamp) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::lifespan_end(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp) -> core::result::Result<core::option::Option<openadr::model::time::Timestamp>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::new(&dyn openadr::core::Clock) -> Self
@@ -959,6 +970,9 @@ impl core::marker::UnsafeUnpin for openadr::core::report::AggregateError
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::core::report::AggregateError
 impl core::panic::unwind_safe::UnwindSafe for openadr::core::report::AggregateError
 pub enum openadr::core::ExpandError
+pub openadr::core::ExpandError::AmbiguousOccurrence
+pub openadr::core::ExpandError::AmbiguousOccurrence::id: i32
+pub openadr::core::ExpandError::AmbiguousOccurrence::index: usize
 pub openadr::core::ExpandError::NoDuration
 pub openadr::core::ExpandError::NoDuration::index: usize
 pub openadr::core::ExpandError::NoStart
@@ -968,6 +982,12 @@ pub openadr::core::ExpandError::OutOfRange::detail: alloc::string::String
 pub openadr::core::ExpandError::OutOfRange::index: usize
 pub openadr::core::ExpandError::TooManyIntervals
 pub openadr::core::ExpandError::TooManyIntervals::limit: usize
+pub openadr::core::ExpandError::Uncorrelated
+pub openadr::core::ExpandError::Uncorrelated::id: i32
+pub openadr::core::ExpandError::Uncorrelated::index: usize
+pub openadr::core::ExpandError::UnknownIntervalId
+pub openadr::core::ExpandError::UnknownIntervalId::id: i32
+pub openadr::core::ExpandError::UnknownIntervalId::index: usize
 impl core::clone::Clone for openadr::core::interval::ExpandError
 pub fn openadr::core::interval::ExpandError::clone(&self) -> Self
 impl core::cmp::Eq for openadr::core::interval::ExpandError
@@ -1104,6 +1124,7 @@ pub openadr::core::ExpandedInterval::subinterval: u32
 impl openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::contains(&self, openadr::model::time::Timestamp) -> bool
 pub fn openadr::core::interval::ExpandedInterval::has_ended(&self, openadr::model::time::Timestamp) -> bool
+pub fn openadr::core::interval::ExpandedInterval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 impl core::clone::Clone for openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::core::interval::ExpandedInterval
@@ -1190,6 +1211,7 @@ impl openadr::core::interval::IntervalExpander
 pub const openadr::core::interval::IntervalExpander::DEFAULT_LIMIT: usize
 pub fn openadr::core::interval::IntervalExpander::at(openadr::model::time::Timestamp) -> Self
 pub fn openadr::core::interval::IntervalExpander::expand(&self, &openadr::model::objects::EventRequest) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
+pub fn openadr::core::interval::IntervalExpander::expand_report(&self, &openadr::model::objects::ReportResource, core::option::Option<&openadr::model::objects::EventRequest>) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::expand_window(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp, openadr::model::time::Timestamp) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::lifespan_end(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp) -> core::result::Result<core::option::Option<openadr::model::time::Timestamp>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::new(&dyn openadr::core::Clock) -> Self
@@ -2567,6 +2589,7 @@ pub openadr::model::objects::EventRequest::report_descriptors: core::option::Opt
 pub openadr::model::objects::EventRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
+pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
@@ -2597,6 +2620,7 @@ pub openadr::model::objects::Interval::interval_period: core::option::Option<ope
 pub openadr::model::objects::Interval::payloads: alloc::vec::Vec<openadr::model::values::ValuesMap>
 impl openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::new(i32, alloc::vec::Vec<openadr::model::values::ValuesMap>) -> Self
+pub fn openadr::model::objects::Interval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 pub fn openadr::model::objects::Interval::with_period(self, openadr::model::objects::IntervalPeriod) -> Self
 impl core::clone::Clone for openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::clone(&self) -> Self
@@ -2875,7 +2899,7 @@ impl core::marker::UnsafeUnpin for openadr::model::objects::ReportDescriptor
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::ReportDescriptor
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::ReportDescriptor
 pub struct openadr::model::objects::ReportPayloadDescriptor
-pub openadr::model::objects::ReportPayloadDescriptor::accuracy: core::option::Option<f32>
+pub openadr::model::objects::ReportPayloadDescriptor::accuracy: core::option::Option<rust_decimal::decimal::Decimal>
 pub openadr::model::objects::ReportPayloadDescriptor::confidence: core::option::Option<u8>
 pub openadr::model::objects::ReportPayloadDescriptor::object_type: alloc::string::String
 pub openadr::model::objects::ReportPayloadDescriptor::payload_type: openadr::model::values::PayloadType
@@ -2911,6 +2935,7 @@ pub openadr::model::objects::ReportRequest::report_name: core::option::Option<al
 pub openadr::model::objects::ReportRequest::resources: alloc::vec::Vec<openadr::model::objects::ReportResource>
 impl openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::new(openadr::model::ids::ObjectId, openadr::model::ids::ClientName, alloc::vec::Vec<openadr::model::objects::ReportResource>) -> Self
+pub fn openadr::model::objects::ReportRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::ReportRequest
@@ -3549,6 +3574,8 @@ impl core::cmp::PartialEq for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::eq(&self, &Self) -> bool
 impl core::cmp::PartialOrd for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<str> for openadr::model::values::PayloadType
+pub fn openadr::model::values::PayloadType::as_ref(&self) -> &str
 impl core::fmt::Debug for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::PayloadType
@@ -4475,6 +4502,7 @@ pub openadr::model::EventRequest::report_descriptors: core::option::Option<alloc
 pub openadr::model::EventRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
+pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
@@ -4540,6 +4568,7 @@ pub openadr::model::Interval::interval_period: core::option::Option<openadr::mod
 pub openadr::model::Interval::payloads: alloc::vec::Vec<openadr::model::values::ValuesMap>
 impl openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::new(i32, alloc::vec::Vec<openadr::model::values::ValuesMap>) -> Self
+pub fn openadr::model::objects::Interval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 pub fn openadr::model::objects::Interval::with_period(self, openadr::model::objects::IntervalPeriod) -> Self
 impl core::clone::Clone for openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::clone(&self) -> Self
@@ -4833,6 +4862,8 @@ impl core::cmp::PartialEq for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::eq(&self, &Self) -> bool
 impl core::cmp::PartialOrd for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<str> for openadr::model::values::PayloadType
+pub fn openadr::model::values::PayloadType::as_ref(&self) -> &str
 impl core::fmt::Debug for openadr::model::values::PayloadType
 pub fn openadr::model::values::PayloadType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::PayloadType
@@ -5146,7 +5177,7 @@ impl core::marker::UnsafeUnpin for openadr::model::objects::ReportDescriptor
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::ReportDescriptor
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::ReportDescriptor
 pub struct openadr::model::ReportPayloadDescriptor
-pub openadr::model::ReportPayloadDescriptor::accuracy: core::option::Option<f32>
+pub openadr::model::ReportPayloadDescriptor::accuracy: core::option::Option<rust_decimal::decimal::Decimal>
 pub openadr::model::ReportPayloadDescriptor::confidence: core::option::Option<u8>
 pub openadr::model::ReportPayloadDescriptor::object_type: alloc::string::String
 pub openadr::model::ReportPayloadDescriptor::payload_type: openadr::model::values::PayloadType
@@ -5182,6 +5213,7 @@ pub openadr::model::ReportRequest::report_name: core::option::Option<alloc::stri
 pub openadr::model::ReportRequest::resources: alloc::vec::Vec<openadr::model::objects::ReportResource>
 impl openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::new(openadr::model::ids::ObjectId, openadr::model::ids::ClientName, alloc::vec::Vec<openadr::model::objects::ReportResource>) -> Self
+pub fn openadr::model::objects::ReportRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::ReportRequest
@@ -6287,6 +6319,7 @@ pub openadr::prelude::EventRequest::report_descriptors: core::option::Option<all
 pub openadr::prelude::EventRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
+pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
@@ -6323,6 +6356,7 @@ pub openadr::prelude::ExpandedInterval::subinterval: u32
 impl openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::contains(&self, openadr::model::time::Timestamp) -> bool
 pub fn openadr::core::interval::ExpandedInterval::has_ended(&self, openadr::model::time::Timestamp) -> bool
+pub fn openadr::core::interval::ExpandedInterval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 impl core::clone::Clone for openadr::core::interval::ExpandedInterval
 pub fn openadr::core::interval::ExpandedInterval::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::core::interval::ExpandedInterval
@@ -6372,6 +6406,7 @@ pub openadr::prelude::Interval::interval_period: core::option::Option<openadr::m
 pub openadr::prelude::Interval::payloads: alloc::vec::Vec<openadr::model::values::ValuesMap>
 impl openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::new(i32, alloc::vec::Vec<openadr::model::values::ValuesMap>) -> Self
+pub fn openadr::model::objects::Interval::payload(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::values::ValuesMap>
 pub fn openadr::model::objects::Interval::with_period(self, openadr::model::objects::IntervalPeriod) -> Self
 impl core::clone::Clone for openadr::model::objects::Interval
 pub fn openadr::model::objects::Interval::clone(&self) -> Self
@@ -6398,6 +6433,7 @@ impl openadr::core::interval::IntervalExpander
 pub const openadr::core::interval::IntervalExpander::DEFAULT_LIMIT: usize
 pub fn openadr::core::interval::IntervalExpander::at(openadr::model::time::Timestamp) -> Self
 pub fn openadr::core::interval::IntervalExpander::expand(&self, &openadr::model::objects::EventRequest) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
+pub fn openadr::core::interval::IntervalExpander::expand_report(&self, &openadr::model::objects::ReportResource, core::option::Option<&openadr::model::objects::EventRequest>) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::expand_window(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp, openadr::model::time::Timestamp) -> core::result::Result<alloc::vec::Vec<openadr::core::interval::ExpandedInterval>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::lifespan_end(&self, &openadr::model::objects::EventRequest, openadr::model::time::Timestamp) -> core::result::Result<core::option::Option<openadr::model::time::Timestamp>, openadr::core::interval::ExpandError>
 pub fn openadr::core::interval::IntervalExpander::new(&dyn openadr::core::Clock) -> Self
@@ -6716,6 +6752,7 @@ pub openadr::prelude::ReportRequest::report_name: core::option::Option<alloc::st
 pub openadr::prelude::ReportRequest::resources: alloc::vec::Vec<openadr::model::objects::ReportResource>
 impl openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::new(openadr::model::ids::ObjectId, openadr::model::ids::ClientName, alloc::vec::Vec<openadr::model::objects::ReportResource>) -> Self
+pub fn openadr::model::objects::ReportRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::ReportRequest
 pub fn openadr::model::objects::ReportRequest::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::ReportRequest

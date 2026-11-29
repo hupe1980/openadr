@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0] — 2026-11-29
+
+- The minimum Rust version is 1.88, down from 1.96. `sqlite` and `postgres` need 1.94 (`sqlx`).
+  CI builds each floor against a lockfile resolved for it.
+- Without default features the crate depends on `serde`, `serde_json`, `jiff`, `rust_decimal`,
+  `rust_decimal_macros` and `thiserror` only. A test fails if that grows.
+- `IntervalExpander::expand_report` places a report resource's readings in time, from its own
+  `intervalPeriod` or from the event's interval ids.
+- `Interval::payload`, `ExpandedInterval::payload`, `EventRequest::payload_descriptor` and
+  `ReportRequest::payload_descriptor` look up by payload type.
+- **Breaking:** `ReportPayloadDescriptor::accuracy` is `Option<Decimal>`.
+- **Breaking:** `ExpandError` adds `Uncorrelated`, `UnknownIntervalId` and `AmbiguousOccurrence`.
+
 ## [0.8.0] — 2026-11-28
 
 - **Breaking:** `model::Timestamp`, `Duration::Finite` and `Duration::span` use OpenADR types.

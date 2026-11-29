@@ -1022,7 +1022,7 @@ impl<M: Meter> VenRuntime<M> {
 /// How far ahead a timeline is built.
 ///
 /// Far enough to schedule against, not so far that a repeating event expands for ever.
-const TIMELINE_HORIZON: StdDuration = StdDuration::from_hours(48);
+const TIMELINE_HORIZON: StdDuration = StdDuration::from_secs(48 * 60 * 60);
 
 /// How much of that horizon may elapse before the timelines are rebuilt, in seconds.
 ///

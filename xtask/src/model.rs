@@ -470,7 +470,7 @@ fn subjects() -> Vec<Subject> {
                 let mut d = ReportPayloadDescriptor::new("USAGE".parse().expect("literal"));
                 d.reading_type = Some("DIRECT_READ".into());
                 d.units = Some("KWH".parse().expect("literal"));
-                d.accuracy = Some(1.0);
+                d.accuracy = Some(1.into());
                 d.confidence = Some(95);
                 d
             },
