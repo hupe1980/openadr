@@ -172,9 +172,9 @@ pub mod prelude {
         Role, Timeline,
     };
     pub use crate::model::{
-        ClientId, ClientName, Duration, Event, EventPayloadDescriptor, EventRequest, Interval,
-        IntervalPeriod, ObjectId, ObjectType, Priority, Problem, Program, ProgramRequest, Report,
-        ReportDescriptor, ReportRequest, Resource, ResourceName, StartTime, Subscription,
+        ClientId, ClientName, Decimal, Duration, Event, EventPayloadDescriptor, EventRequest,
+        Interval, IntervalPeriod, ObjectId, ObjectType, Priority, Problem, Program, ProgramRequest,
+        Report, ReportDescriptor, ReportRequest, Resource, ResourceName, StartTime, Subscription,
         SubscriptionRequest, Target, Timestamp, Unit, Value, ValuesMap, Ven, VenName,
     };
 }

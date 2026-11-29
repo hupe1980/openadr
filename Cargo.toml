@@ -3,7 +3,7 @@ members = ["xtask", "tests/aws-lc-consumer"]
 resolver = "3"
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -41,7 +41,7 @@ std = [
     "rust_decimal/std",
     "thiserror/std",
 ]
-# `From` between `model::Timestamp` and `jiff::Timestamp`. Ties you to jiff 1; adds no crate.
+# Conversions with jiff: `Timestamp` both ways, `Duration` from `SignedDuration`. Ties you to jiff 1; adds no crate.
 jiff = []
 # --- roles ------------------------------------------------------------------
 client = ["std", "dep:reqwest", "dep:rustls", "dep:tokio", "dep:url", "dep:tracing", "dep:futures-util"]

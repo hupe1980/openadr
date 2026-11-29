@@ -51,6 +51,10 @@ pub use time::{
 };
 pub use values::{PayloadType, Point, ReadingType, Unit, Value, ValuesMap};
 
+/// The exact decimal [`Value::Number`] and [`Point`] hold, re-exported so a payload needs no
+/// `rust_decimal` dependency of its own.
+pub use rust_decimal::Decimal;
+
 /// The page size the schema caps `limit` at `[API /programs limit]`.
 ///
 /// One number for three layers: the VTN clamps a request to it, the client pages with it, and the

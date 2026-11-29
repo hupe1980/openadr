@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.0] — 2026-11-29
+
+- **Breaking:** decimals are exact or refused. Writing one that binary64 does not carry exactly
+  (over ~15 significant digits) fails, naming the value, instead of rounding. Reading yields the
+  shortest decimal for the peer's binary64, so whatever is read writes back. A quoted coordinate
+  binary64 cannot carry, or one above `i64::MAX`, is refused. The client reports a refused body as
+  `ClientError::Encode`, before sending.
+- **Breaking:** `Duration::from_secs` and `from_nanos` write `PT1H` and `PT1H30M0.5S`, not `PT3600S`
+  and `PT5400.5S`. `TryFrom<core::time::Duration>`, and with `jiff` `TryFrom<jiff::SignedDuration>`.
+- `openadr::model::Decimal` (also in the prelude): no `rust_decimal` dependency of your own.
+- `EventRequest::with_event_name`, `with_duration`, `with_payload_descriptors`,
+  `with_report_descriptors`; `ProgramRequest::with_interval_period`, `with_payload_descriptors`;
+  `From` both descriptor flavours into `PayloadDescriptor`.
+
 ## [0.10.0] — 2026-11-29
 
 - `Event::payload_descriptor_in(&program, type)` applies the programme's descriptors as defaults
@@ -363,6 +377,9 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.11.0]: https://github.com/hupe1980/openadr/releases/tag/v0.11.0
+[0.10.0]: https://github.com/hupe1980/openadr/releases/tag/v0.10.0
+[0.9.0]: https://github.com/hupe1980/openadr/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/openadr/releases/tag/v0.8.0
 [0.7.0]: https://github.com/hupe1980/openadr/releases/tag/v0.7.0
 [0.6.0]: https://github.com/hupe1980/openadr/releases/tag/v0.6.0

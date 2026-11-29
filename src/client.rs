@@ -59,6 +59,10 @@ pub enum ClientError {
         /// The problem body.
         problem: Box<Problem>,
     },
+    /// The request body could not be written, such as a decimal JSON cannot carry exactly.
+    /// Nothing was sent; retrying sends nothing either.
+    #[error("could not encode the request: {0}")]
+    Encode(String),
     /// The VTN returned something unparseable.
     #[error("could not decode the response: {0}")]
     Decode(String),
@@ -656,16 +660,21 @@ impl<R: Role> Client<R> {
             request = request.header(header::IF_NONE_MATCH, tag);
         }
         if let Some(body) = body {
-            if self.inner.adapters.is_empty() {
-                request = request.json(body);
+            // Serialised here, not by reqwest, so a refused body is `Encode` rather than a
+            // transport error. Adapters rewrite through `serde_json::Value`, one extra pass paid
+            // only by a client that asked for an adapter.
+            let bytes = if self.inner.adapters.is_empty() {
+                serde_json::to_vec(body)
             } else {
-                // Serialise, let the adapters rewrite, then send. Going through `serde_json::Value`
-                // costs one extra pass and is only paid by a client that asked for an adapter.
-                let mut json =
-                    serde_json::to_value(body).map_err(|e| ClientError::Decode(e.to_string()))?;
-                self.inner.adapters.outbound(&mut json);
-                request = request.json(&json);
+                serde_json::to_value(body).and_then(|mut json| {
+                    self.inner.adapters.outbound(&mut json);
+                    serde_json::to_vec(&json)
+                })
             }
+            .map_err(|e| ClientError::Encode(e.to_string()))?;
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(bytes);
         }
 
         let response = request.send().await?;
@@ -1143,6 +1152,30 @@ mod tests {
             assert!(output.contains("vtn.invalid"));
             assert!(!output.contains("secret"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_body_json_cannot_carry_is_refused_before_sending() {
+        // Port 9 on a reserved name: an `Encode` error proves no connection was attempted.
+        let client = Client::<BusinessLogic>::builder("http://vtn.invalid:9/")
+            .unwrap()
+            .build()
+            .unwrap();
+        let cap = crate::model::Decimal::new(9_007_199_254_740_993, 3);
+        let event = EventRequest::new("p1".parse().unwrap()).with_intervals(vec![
+            crate::model::Interval::new(
+                0,
+                vec![crate::model::ValuesMap::single(
+                    "IMPORT_CAPACITY_LIMIT".parse().unwrap(),
+                    cap,
+                )],
+            ),
+        ]);
+        let err = client.events().create(&event).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Encode(ref m) if m.contains("9007199254740.993")),
+            "{err}"
+        );
     }
 
     #[test]

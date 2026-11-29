@@ -29,6 +29,7 @@ pub openadr::client::ClientError::Api::status: http::status::StatusCode
 pub openadr::client::ClientError::Auth(alloc::string::String)
 pub openadr::client::ClientError::Decode(alloc::string::String)
 pub openadr::client::ClientError::EmptyCaBundle
+pub openadr::client::ClientError::Encode(alloc::string::String)
 pub openadr::client::ClientError::MissingCryptoProvider(openadr::MissingCryptoProvider)
 pub openadr::client::ClientError::Transport(reqwest::error::Error)
 pub openadr::client::ClientError::Url(url::parser::ParseError)
@@ -1500,6 +1501,7 @@ impl core::panic::unwind_safe::UnwindSafe for openadr::discovery::VtnService
 pub const openadr::discovery::SERVICE_TYPE: &str
 pub fn openadr::discovery::discover(core::time::Duration) -> core::result::Result<alloc::vec::Vec<openadr::discovery::VtnService>, openadr::discovery::DiscoveryError>
 pub mod openadr::model
+pub use openadr::model::Decimal
 pub mod openadr::model::adapt
 pub struct openadr::model::adapt::AdapterChain
 impl openadr::model::adapt::AdapterChain
@@ -2376,6 +2378,10 @@ impl core::clone::Clone for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::EventPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::EventPayloadDescriptor) -> Self
+impl core::convert::From<openadr::model::objects::ReportPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::ReportPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::PayloadDescriptor
@@ -2564,6 +2570,8 @@ impl core::clone::Clone for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::EventPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::EventPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::EventPayloadDescriptor
@@ -2593,9 +2601,13 @@ pub openadr::model::objects::EventRequest::targets: alloc::vec::Vec<openadr::mod
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
 pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
+pub fn openadr::model::objects::EventRequest::with_duration(self, openadr::model::time::Duration) -> Self
+pub fn openadr::model::objects::EventRequest::with_event_name(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
+pub fn openadr::model::objects::EventRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::EventPayloadDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
+pub fn openadr::model::objects::EventRequest::with_report_descriptors(self, alloc::vec::Vec<openadr::model::objects::ReportDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::clone(&self) -> Self
@@ -2819,6 +2831,8 @@ impl openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
 pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
+pub fn openadr::model::objects::ProgramRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
+pub fn openadr::model::objects::ProgramRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::PayloadDescriptor>) -> Self
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self
@@ -2916,6 +2930,8 @@ impl core::clone::Clone for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::ReportPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::ReportPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::ReportPayloadDescriptor
@@ -3249,6 +3265,12 @@ impl core::cmp::PartialEq for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::eq(&self, &Self) -> bool
 impl core::convert::From<openadr::model::time::FiniteDuration> for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::from(openadr::model::time::FiniteDuration) -> Self
+impl core::convert::TryFrom<core::time::Duration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(core::time::Duration) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<jiff::signed_duration::SignedDuration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(jiff::signed_duration::SignedDuration) -> core::result::Result<Self, Self::Error>
 impl core::convert::TryFrom<openadr::model::time::Duration> for openadr::model::time::FiniteDuration
 pub type openadr::model::time::FiniteDuration::Error = openadr::model::time::TimeError
 pub fn openadr::model::time::FiniteDuration::try_from(openadr::model::time::Duration) -> core::result::Result<Self, Self::Error>
@@ -3690,6 +3712,12 @@ impl core::cmp::PartialEq for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::eq(&self, &Self) -> bool
 impl core::convert::From<openadr::model::time::FiniteDuration> for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::from(openadr::model::time::FiniteDuration) -> Self
+impl core::convert::TryFrom<core::time::Duration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(core::time::Duration) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<jiff::signed_duration::SignedDuration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(jiff::signed_duration::SignedDuration) -> core::result::Result<Self, Self::Error>
 impl core::convert::TryFrom<openadr::model::time::Duration> for openadr::model::time::FiniteDuration
 pub type openadr::model::time::FiniteDuration::Error = openadr::model::time::TimeError
 pub fn openadr::model::time::FiniteDuration::try_from(openadr::model::time::Duration) -> core::result::Result<Self, Self::Error>
@@ -3899,6 +3927,10 @@ impl core::clone::Clone for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::EventPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::EventPayloadDescriptor) -> Self
+impl core::convert::From<openadr::model::objects::ReportPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::ReportPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::PayloadDescriptor
 pub fn openadr::model::objects::PayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::PayloadDescriptor
@@ -4485,6 +4517,8 @@ impl core::clone::Clone for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::EventPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::EventPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::EventPayloadDescriptor
@@ -4514,9 +4548,13 @@ pub openadr::model::EventRequest::targets: alloc::vec::Vec<openadr::model::ids::
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
 pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
+pub fn openadr::model::objects::EventRequest::with_duration(self, openadr::model::time::Duration) -> Self
+pub fn openadr::model::objects::EventRequest::with_event_name(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
+pub fn openadr::model::objects::EventRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::EventPayloadDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
+pub fn openadr::model::objects::EventRequest::with_report_descriptors(self, alloc::vec::Vec<openadr::model::objects::ReportDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::clone(&self) -> Self
@@ -5105,6 +5143,8 @@ impl openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
 pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
+pub fn openadr::model::objects::ProgramRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
+pub fn openadr::model::objects::ProgramRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::PayloadDescriptor>) -> Self
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self
@@ -5202,6 +5242,8 @@ impl core::clone::Clone for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::ReportPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::ReportPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::ReportPayloadDescriptor
 pub fn openadr::model::objects::ReportPayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::ReportPayloadDescriptor
@@ -5895,6 +5937,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for openadr::mqtt::ConnectionConfig
 impl core::panic::unwind_safe::UnwindSafe for openadr::mqtt::ConnectionConfig
 pub const openadr::mqtt::MAX_PACKET: usize
 pub mod openadr::prelude
+pub use openadr::prelude::Decimal
 pub enum openadr::prelude::Duration
 pub openadr::prelude::Duration::Finite(openadr::model::time::FiniteDuration)
 pub openadr::prelude::Duration::Forever
@@ -5916,6 +5959,12 @@ impl core::cmp::PartialEq for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::eq(&self, &Self) -> bool
 impl core::convert::From<openadr::model::time::FiniteDuration> for openadr::model::time::Duration
 pub fn openadr::model::time::Duration::from(openadr::model::time::FiniteDuration) -> Self
+impl core::convert::TryFrom<core::time::Duration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(core::time::Duration) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<jiff::signed_duration::SignedDuration> for openadr::model::time::Duration
+pub type openadr::model::time::Duration::Error = openadr::model::time::TimeError
+pub fn openadr::model::time::Duration::try_from(jiff::signed_duration::SignedDuration) -> core::result::Result<Self, Self::Error>
 impl core::convert::TryFrom<openadr::model::time::Duration> for openadr::model::time::FiniteDuration
 pub type openadr::model::time::FiniteDuration::Error = openadr::model::time::TimeError
 pub fn openadr::model::time::FiniteDuration::try_from(openadr::model::time::Duration) -> core::result::Result<Self, Self::Error>
@@ -6310,6 +6359,8 @@ impl core::clone::Clone for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::eq(&self, &Self) -> bool
+impl core::convert::From<openadr::model::objects::EventPayloadDescriptor> for openadr::model::objects::PayloadDescriptor
+pub fn openadr::model::objects::PayloadDescriptor::from(openadr::model::objects::EventPayloadDescriptor) -> Self
 impl core::fmt::Debug for openadr::model::objects::EventPayloadDescriptor
 pub fn openadr::model::objects::EventPayloadDescriptor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for openadr::model::objects::EventPayloadDescriptor
@@ -6339,9 +6390,13 @@ pub openadr::prelude::EventRequest::targets: alloc::vec::Vec<openadr::model::ids
 impl openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::new(openadr::model::ids::ObjectId) -> Self
 pub fn openadr::model::objects::EventRequest::payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
+pub fn openadr::model::objects::EventRequest::with_duration(self, openadr::model::time::Duration) -> Self
+pub fn openadr::model::objects::EventRequest::with_event_name(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn openadr::model::objects::EventRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
 pub fn openadr::model::objects::EventRequest::with_intervals(self, alloc::vec::Vec<openadr::model::objects::Interval>) -> Self
+pub fn openadr::model::objects::EventRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::EventPayloadDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_priority(self, openadr::model::objects::Priority) -> Self
+pub fn openadr::model::objects::EventRequest::with_report_descriptors(self, alloc::vec::Vec<openadr::model::objects::ReportDescriptor>) -> Self
 pub fn openadr::model::objects::EventRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::EventRequest
 pub fn openadr::model::objects::EventRequest::clone(&self) -> Self
@@ -6681,6 +6736,8 @@ impl openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
 pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
+pub fn openadr::model::objects::ProgramRequest::with_interval_period(self, openadr::model::objects::IntervalPeriod) -> Self
+pub fn openadr::model::objects::ProgramRequest::with_payload_descriptors(self, alloc::vec::Vec<openadr::model::objects::PayloadDescriptor>) -> Self
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self

@@ -51,7 +51,8 @@ command that describes them. CI holds this quickstart to under 60 seconds.
   each citing the sentence it tests; 51 are proven able to fail against deliberately broken VTNs. It
   writes an HTML report and a badge, runs in your CI as a GitHub Action, and runs weekly here
   against another implementation's current release.
-- **Exact values and schedules.** Prices use decimal arithmetic. `Timestamp` preserves nanoseconds,
+- **Exact values and schedules.** Prices use decimal arithmetic, and a value JSON cannot carry
+  exactly is refused, never rounded. `Timestamp` preserves nanoseconds,
   and `StartTime::Now` and `Duration::Forever` represent the protocol’s scheduling sentinels.
 - **Polling is the normal case**, with `ETag` on every read. Push over webhooks and MQTT wakes the
   VEN loop, which re-reads from the VTN: a broker can cost a VEN latency, never correctness.

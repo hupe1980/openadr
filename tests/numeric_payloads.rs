@@ -84,3 +84,24 @@ fn malformed_points_fail_for_both_public_types() {
         assert!(serde_json::from_str::<Point>(json).is_err(), "{json}");
     }
 }
+
+#[test]
+fn the_codec_is_exact_or_refuses_in_both_builds() {
+    // 035-exact-wire-values/SR-001
+    let o1 = Value::Number(Decimal::new(9_007_199_254_740_993, 3));
+    assert!(serde_json::to_string(&o1).is_err());
+    let exact = Value::Number(Decimal::new(9_007_199_254_740_992, 3));
+    let json = serde_json::to_string(&exact).unwrap();
+    assert_eq!(json, "9007199254740.992");
+    // 035-exact-wire-values/SR-002: what is read writes back, through every entry point.
+    for token in ["9007199254740.992", "0.30000000000000004"] {
+        let parsed: serde_json::Value = serde_json::from_str(token).unwrap();
+        for v in [
+            serde_json::from_str::<Value>(token).unwrap(),
+            serde_json::from_value::<Value>(parsed).unwrap(),
+        ] {
+            assert_eq!(serde_json::to_string(&v).unwrap(), token);
+        }
+    }
+    assert!(serde_json::from_str::<Point>(r#"{"x":"9007199254740.993","y":1}"#).is_err());
+}

@@ -315,32 +315,24 @@ impl Duration {
         Duration::Finite(FiniteDuration(jiff::Span::new()))
     }
 
-    /// A span of whole seconds.
+    /// A span of whole seconds, balanced as the User Guide writes durations: `3600` is `PT1H`.
     pub fn from_secs(secs: i64) -> Result<Self, TimeError> {
-        jiff::Span::new()
-            .try_seconds(secs)
-            .map(|span| Duration::Finite(FiniteDuration(span)))
-            .map_err(|e| TimeError::Duration(e.to_string()))
+        Self::balanced(jiff::SignedDuration::from_secs(secs))
     }
 
-    /// A span of nanoseconds, balanced into seconds plus a sub-second remainder.
-    ///
-    /// Balancing matters for the wire format: an unbalanced nanosecond span renders as an absurd
-    /// `PT3600000000000S` rather than `PT1H`-scale text, and [`Duration::as_secs`] would have to
-    /// know to look at the nanosecond field.
+    /// A span of nanoseconds, balanced into hours, minutes and seconds: `PT1H30M0.5S`.
     pub fn from_nanos(nanos: i128) -> Result<Self, TimeError> {
-        let secs = i64::try_from(nanos / 1_000_000_000)
-            .map_err(|_| TimeError::OutOfRange("duration overflows i64 seconds".to_string()))?;
-        let rem = (nanos % 1_000_000_000) as i64;
-        let mut span = jiff::Span::new()
-            .try_seconds(secs)
-            .map_err(|e| TimeError::Duration(e.to_string()))?;
-        if rem != 0 {
-            span = span
-                .try_nanoseconds(rem)
-                .map_err(|e| TimeError::Duration(e.to_string()))?;
-        }
-        Ok(Duration::Finite(FiniteDuration(span)))
+        let duration = jiff::SignedDuration::try_from_nanos_i128(nanos)
+            .ok_or_else(|| TimeError::OutOfRange("duration overflows i64 seconds".to_string()))?;
+        Self::balanced(duration)
+    }
+
+    /// Hours as the largest unit: no calendar unit, so no anchor is needed to read the length.
+    fn balanced(duration: jiff::SignedDuration) -> Result<Self, TimeError> {
+        jiff::Span::try_from(duration)
+            .and_then(|span| span.round(jiff::SpanRound::new().largest(jiff::Unit::Hour)))
+            .map(|span| Duration::Finite(FiniteDuration(span)))
+            .map_err(out_of_range)
     }
 
     /// Whether this is the unbounded sentinel.
@@ -397,6 +389,25 @@ impl Duration {
     /// Length in nanoseconds, if bounded and free of years and months.
     pub fn as_nanos(&self) -> Option<i128> {
         self.span()?.as_nanos()
+    }
+}
+
+/// Balanced like [`Duration::from_nanos`]; fails beyond the span range (about 20 000 years).
+impl TryFrom<core::time::Duration> for Duration {
+    type Error = TimeError;
+
+    fn try_from(elapsed: core::time::Duration) -> Result<Self, Self::Error> {
+        Self::balanced(jiff::SignedDuration::try_from(elapsed).map_err(out_of_range)?)
+    }
+}
+
+/// Balanced like [`Duration::from_nanos`]; fails beyond the span range (about 20 000 years).
+#[cfg(feature = "jiff")]
+impl TryFrom<jiff::SignedDuration> for Duration {
+    type Error = TimeError;
+
+    fn try_from(duration: jiff::SignedDuration) -> Result<Self, Self::Error> {
+        Self::balanced(duration)
     }
 }
 
@@ -599,6 +610,44 @@ mod tests {
         }
         assert_eq!(Timestamp::from(jiff::Timestamp::MIN), Timestamp::MIN);
         assert_eq!(Timestamp::from(jiff::Timestamp::MAX), Timestamp::MAX);
+    }
+
+    #[test]
+    fn built_durations_read_as_the_user_guide_writes_them() {
+        use super::Duration;
+        // Hours largest, as the User Guide writes them: never PT3600S.
+        for (nanos, text) in [
+            (3_600_000_000_000_i128, "PT1H"),
+            (900_000_000_000, "PT15M"),
+            (5_400_500_000_000, "PT1H30M0.5S"),
+            (-90_000_000_000, "-PT1M30S"),
+            (0, "PT0S"),
+            (259_200_000_000_001, "PT72H0.000000001S"),
+        ] {
+            let d = Duration::from_nanos(nanos).unwrap();
+            assert_eq!(d.to_string(), text);
+            assert_eq!(d.as_nanos(), Some(nanos));
+        }
+        assert_eq!(Duration::from_secs(3600).unwrap().to_string(), "PT1H");
+        let elapsed = core::time::Duration::from_millis(5_400_500);
+        assert_eq!(
+            Duration::try_from(elapsed).unwrap().to_string(),
+            "PT1H30M0.5S"
+        );
+        assert!(matches!(
+            Duration::from_secs(i64::MAX),
+            Err(super::TimeError::OutOfRange(_))
+        ));
+        assert!(Duration::try_from(core::time::Duration::MAX).is_err());
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn a_jiff_duration_converts_balanced() {
+        use super::Duration;
+        let d = Duration::try_from(jiff::SignedDuration::from_mins(-15)).unwrap();
+        assert_eq!(d.to_string(), "-PT15M");
+        assert!(Duration::try_from(jiff::SignedDuration::MAX).is_err());
     }
 
     #[test]

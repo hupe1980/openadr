@@ -24,7 +24,7 @@ A normal installation uses ring. To run a VEN with AWS-LC as its only rustls pro
 
 ```toml
 [dependencies]
-openadr = { version = "0.10", default-features = false, features = ["ven"] }
+openadr = { version = "0.11", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 
@@ -187,6 +187,9 @@ match ven.events().get(&id).await {
 
 `ClientError::Api` carries the full `problem` body. A peer that returns something else gets a
 synthetic one, so the variant is always usable.
+
+`ClientError::Encode` means the request was never sent: the body holds a value JSON cannot carry
+exactly ([numeric precision](@/docs/spec-notes.md#numeric-precision)). Retrying won't help.
 
 ## Profile adapters
 

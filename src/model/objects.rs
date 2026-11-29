@@ -335,6 +335,18 @@ pub enum PayloadDescriptor {
     Report(ReportPayloadDescriptor),
 }
 
+impl From<EventPayloadDescriptor> for PayloadDescriptor {
+    fn from(descriptor: EventPayloadDescriptor) -> Self {
+        Self::Event(descriptor)
+    }
+}
+
+impl From<ReportPayloadDescriptor> for PayloadDescriptor {
+    fn from(descriptor: ReportPayloadDescriptor) -> Self {
+        Self::Report(descriptor)
+    }
+}
+
 /// Which intervals a report should carry relative to the event's intervals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -512,6 +524,18 @@ impl ProgramRequest {
         self.payload_descriptors.iter().flatten()
     }
 
+    /// Set the programme's temporal span.
+    pub fn with_interval_period(mut self, period: IntervalPeriod) -> Self {
+        self.interval_period = Some(period);
+        self
+    }
+
+    /// Set the default descriptors for the programme's events and reports `[UG §7.6]`.
+    pub fn with_payload_descriptors(mut self, descriptors: Vec<PayloadDescriptor>) -> Self {
+        self.payload_descriptors = Some(descriptors);
+        self
+    }
+
     /// Set the targets.
     pub fn with_targets(mut self, targets: Vec<Target>) -> Self {
         self.targets = targets;
@@ -645,6 +669,30 @@ impl EventRequest {
             interval_period: None,
             intervals: None,
         }
+    }
+
+    /// Set the name.
+    pub fn with_event_name(mut self, name: impl Into<String>) -> Self {
+        self.event_name = Some(name.into());
+        self
+    }
+
+    /// Set the overall duration, which may extend or truncate the intervals.
+    pub fn with_duration(mut self, duration: Duration) -> Self {
+        self.duration = Some(duration);
+        self
+    }
+
+    /// Set the descriptors giving the payloads their units and currency.
+    pub fn with_payload_descriptors(mut self, descriptors: Vec<EventPayloadDescriptor>) -> Self {
+        self.payload_descriptors = Some(descriptors);
+        self
+    }
+
+    /// Set the reports requested from VENs.
+    pub fn with_report_descriptors(mut self, descriptors: Vec<ReportDescriptor>) -> Self {
+        self.report_descriptors = Some(descriptors);
+        self
     }
 
     /// Set the intervals.
@@ -1152,6 +1200,44 @@ mod tests {
 
     use super::*;
     use crate::std_shim::vec;
+
+    #[test]
+    fn a_fractional_event_builds_in_one_chain() {
+        let kw = || {
+            EventPayloadDescriptor::new("IMPORT_CAPACITY_LIMIT".parse().unwrap())
+                .with_units(Unit::Kw)
+        };
+        let event = EventRequest::new("p1".parse().unwrap())
+            .with_event_name("site cap")
+            .with_duration(Duration::from_secs(3600).unwrap())
+            .with_payload_descriptors(vec![kw()])
+            .with_report_descriptors(vec![ReportDescriptor::new("USAGE".parse().unwrap())])
+            .with_intervals(vec![Interval::new(
+                0,
+                vec![ValuesMap::single(
+                    "IMPORT_CAPACITY_LIMIT".parse().unwrap(),
+                    crate::model::Decimal::new(756, 2),
+                )],
+            )]);
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["eventName"], "site cap");
+        assert_eq!(json["duration"], "PT1H");
+        assert_eq!(json["payloadDescriptors"][0]["units"], "KW");
+        assert_eq!(json["reportDescriptors"][0]["payloadType"], "USAGE");
+        assert_eq!(json["intervals"][0]["payloads"][0]["values"][0], 7.56);
+
+        let program = ProgramRequest::new("p".parse().unwrap())
+            .with_interval_period(IntervalPeriod::new(StartTime::Now, Duration::Forever))
+            .with_payload_descriptors(vec![kw().into()]);
+        assert_eq!(
+            program
+                .event_payload_descriptor("IMPORT_CAPACITY_LIMIT")
+                .unwrap()
+                .units,
+            Some(Unit::Kw)
+        );
+        assert!(program.interval_period.is_some());
+    }
 
     #[test]
     fn every_object_type_announces_itself() {

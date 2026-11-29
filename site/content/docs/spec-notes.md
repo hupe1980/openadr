@@ -304,11 +304,13 @@ objects with their full targets and without naming any.
 one `x` and one `y`. Use signed 64-bit values for integer payloads. A top-level quoted
 `"7.56"` is a string payload.
 
-Cargo can enable `serde_json/arbitrary_precision` through another dependency, including
-`cls-eedi`. Both builds use the same payload API and binary64 conversion for fractional values.
-The wire carries decimal text. Binary64 provides roughly 15 significant digits, and
-`Decimal` can store up to 28 fractional digits. Additional digits can round during conversion.
-Arithmetic on the decoded value uses `Decimal`. In arbitrary-precision mode
+Fractional values cross as binary64, as most peers parse them, and the crate is exact or it
+refuses. A value binary64 does not carry exactly (more than about 15 significant digits, such as
+`9007199254740.993`) fails to serialize, naming the value. A number read becomes the shortest decimal
+that rounds to the peer's binary64, so `0.1` stays `0.1` and everything read writes back unchanged.
+Digits a peer sends beyond binary64 are lost in its own parse and cannot be detected. The rule is
+the same when Cargo enables `serde_json/arbitrary_precision` through another dependency, such as
+`cls-eedi`. Arithmetic on the decoded value uses `Decimal`. In arbitrary-precision mode
 serde_json reserves the singleton object with the key `$serde_json::private::Number` for its own
 number representation. Avoid this spelling in extensions.
 

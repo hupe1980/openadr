@@ -104,7 +104,20 @@ and nothing for a programme the event does not belong to. `USAGE` is energy, `DE
 
 To refuse a payload in the specification's words, quote `schema::lookup(type)?.description`.
 
-Values, `accuracy` included, are `Decimal`. The [`openadr::core` API docs](https://docs.rs/openadr/latest/openadr/core/)
+Values, `accuracy` included, are `Decimal` (`openadr::model::Decimal`). The other direction, for a
+VTN, is one chain:
+
+```rust
+let event = EventRequest::new(program_id)
+    .with_payload_descriptors(vec![EventPayloadDescriptor::new(cap.clone()).with_units(Unit::Kw)])
+    .with_interval_period(IntervalPeriod::new(start, Duration::from_secs(900)?)) // PT15M
+    .with_intervals(vec![Interval::new(0, vec![ValuesMap::single(cap, Decimal::new(756, 2))])]);
+```
+
+A value JSON cannot carry exactly fails to serialize rather than arriving rounded
+([numeric precision](@/docs/spec-notes.md#numeric-precision)).
+
+The [`openadr::core` API docs](https://docs.rs/openadr/latest/openadr/core/)
 carry a compiled converter: capacity limits with units, and usage as a series.
 
 ## `Timeline` — many events, one schedule

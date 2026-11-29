@@ -4,12 +4,12 @@
 //!
 //! Payload values are prices, fees, capacities and percentages. Adding them up in binary floating
 //! point produces the classic `0.1 + 0.2 != 0.3` artefacts, which in this domain means a settlement
-//! discrepancy. [`Value::Number`] therefore holds a [`rust_decimal::Decimal`] so payload calculations
+//! discrepancy. [`Value::Number`] therefore holds a [`Decimal`] so payload calculations
 //! use base-10 arithmetic.
 //!
 //! On the wire a value stays a JSON number (never a string — that would break every other
-//! implementation). The bridge uses binary64 for fractional numbers. [`Value::Number`] describes
-//! the precision and range of that conversion.
+//! implementation). Fractional numbers cross as binary64, exactly or not at all; [`Value::Number`]
+//! states the rule.
 
 use crate::std_shim::{String, ToString, Vec, format};
 use core::{fmt, str::FromStr};
@@ -56,10 +56,16 @@ pub enum Value {
     Integer(i64),
     /// A JSON number, held as an exact decimal.
     ///
-    /// JSON carries decimal text. This crate exchanges fractional values through `f64`, with
-    /// about 15 significant digits of precision. [`Decimal`] also limits the scale to 28
-    /// fractional digits. Further digits can round during conversion. The same policy applies
-    /// when another dependency enables `serde_json/arbitrary_precision`.
+    /// Fractional values travel as binary64, as every JSON parser without arbitrary precision
+    /// reads them. So the codec is exact or it refuses:
+    ///
+    /// - **Writing** fails, naming the value, unless binary64 carries it exactly. Every decimal of
+    ///   up to 15 significant digits does; `9007199254740.993` does not.
+    /// - **Reading** yields the shortest decimal that rounds to the peer's binary64 (`0.1`, not
+    ///   `0.1000000000000000055…`), so anything read writes back as the same number.
+    ///
+    /// Digits beyond binary64 in a peer's token are lost in its parse, not detectable here.
+    /// The rule holds unchanged when another dependency enables `serde_json/arbitrary_precision`.
     Number(Decimal),
     /// A JSON boolean.
     Boolean(bool),
@@ -252,8 +258,37 @@ fn decimal_from_json_fraction<E: de::Error>(n: &serde_json::Number) -> Result<De
     decimal_from_f64(f)
 }
 
+/// The decimal a binary64 means: the shortest one that rounds to it.
+///
+/// `Decimal::try_from(f64)` keeps fewer digits (`9007199254740.992` becomes `…99`), so a value read
+/// that way would not write back as the same number.
 fn decimal_from_f64<E: de::Error>(v: f64) -> Result<Decimal, E> {
-    Decimal::try_from(v).map_err(|_| E::custom(format!("{v} is not representable as a decimal")))
+    shortest_decimal(v).ok_or_else(|| E::custom(format!("{v} is not representable as a decimal")))
+}
+
+fn shortest_decimal(v: f64) -> Option<Decimal> {
+    // `Display` for f64 prints the shortest round-trip digits, without an exponent.
+    Decimal::from_str_exact(&format!("{v}")).ok()
+}
+
+/// Whether a decimal travels as a JSON number unchanged: an `i64`, or a value equal to the
+/// shortest form of its nearest binary64.
+fn is_wire_exact(d: &Decimal) -> bool {
+    if d.fract().is_zero() && d.to_i64().is_some() {
+        return true;
+    }
+    // `Decimal::to_f64` is not correctly rounded in rust_decimal 1.43; parsing the text is.
+    format!("{d}")
+        .parse::<f64>()
+        .ok()
+        .and_then(shortest_decimal)
+        == Some(*d)
+}
+
+fn not_wire_exact(d: &Decimal) -> String {
+    format!(
+        "{d} has more significant digits than a JSON number carries exactly (binary64, about 15)"
+    )
 }
 
 /// Serialize a [`Decimal`] as a JSON number.
@@ -262,8 +297,8 @@ fn decimal_from_f64<E: de::Error>(v: f64) -> Result<Decimal, E> {
 /// accept, so every decimal field routes through here.
 ///
 /// A value with no fractional part is emitted as an integer, because that is what the worked
-/// examples show; anything else goes through `f64`, which is where the fifteen-digit bound in
-/// [`Value::Number`] comes from.
+/// examples show; anything else goes through `f64` and is refused unless it survives the trip
+/// unchanged — the rule [`Value::Number`] states.
 pub(crate) mod decimal_as_number {
     use super::*;
 
@@ -273,9 +308,13 @@ pub(crate) mod decimal_as_number {
         {
             return s.serialize_i64(i);
         }
-        let f = d.to_f64().ok_or_else(|| {
-            serde::ser::Error::custom(format!("{d} is not representable in JSON"))
-        })?;
+        if !is_wire_exact(d) {
+            return Err(serde::ser::Error::custom(not_wire_exact(d)));
+        }
+        let f = d
+            .to_string()
+            .parse::<f64>()
+            .map_err(serde::ser::Error::custom)?;
         s.serialize_f64(f)
     }
 
@@ -290,7 +329,12 @@ pub(crate) mod decimal_as_number {
                 Ok(Decimal::from(v))
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Decimal, E> {
-                Ok(Decimal::from(v))
+                // The same bound as a payload integer: a stored value must write back unchanged.
+                i64::try_from(v).map(Decimal::from).map_err(|_| {
+                    E::custom(format!(
+                        "integer {v} does not fit in a signed 64-bit integer"
+                    ))
+                })
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Decimal, E> {
                 decimal_from_f64(v)
@@ -310,8 +354,13 @@ pub(crate) mod decimal_as_number {
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Decimal, E> {
                 // Tolerated on input for interoperability with implementations that quote numbers.
-                Decimal::from_str_exact(v)
-                    .map_err(|_| E::custom(format!("{v:?} is not a decimal number")))
+                let d = Decimal::from_str_exact(v)
+                    .map_err(|_| E::custom(format!("{v:?} is not a decimal number")))?;
+                if is_wire_exact(&d) {
+                    Ok(d)
+                } else {
+                    Err(E::custom(not_wire_exact(&d)))
+                }
             }
         }
         d.deserialize_any(V)
@@ -686,6 +735,64 @@ mod tests {
                 "round trip of {literal}"
             );
         }
+    }
+
+    #[test]
+    fn a_value_binary64_cannot_carry_is_refused_not_rounded() {
+        // Binary64 holds 9007199254740.992 here; sending that instead would be a silent change.
+        let v = Value::Number(Decimal::new(9_007_199_254_740_993, 3));
+        let err = serde_json::to_string(&v).unwrap_err().to_string();
+        assert!(err.contains("9007199254740.993"), "{err}");
+        let p = Point::new(Decimal::new(9_007_199_254_740_993, 3), Decimal::ONE);
+        assert!(serde_json::to_string(&p).is_err());
+        // Beyond i64 an integral decimal follows the same rule.
+        let big = Value::Number(Decimal::from(i128::from(i64::MAX) + 2));
+        assert!(serde_json::to_string(&big).is_err());
+        let exact = Value::Number(Decimal::from(100_000_000_000_000_000_000_u128));
+        assert_eq!(serde_json::to_string(&exact).unwrap(), "1e+20");
+    }
+
+    #[test]
+    fn what_is_written_reads_back_equal() {
+        for (mantissa, scale) in [
+            (9_007_199_254_740_992_i64, 3),
+            (30_000_000_000_000_004, 17),
+            (1, 1),
+            (1_230_000_000_000_123, 3),
+            (-225, 2),
+            (1, 7),
+        ] {
+            let d = Decimal::new(mantissa, scale);
+            let json = serde_json::to_string(&Value::Number(d)).unwrap();
+            let back: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.as_decimal(), Some(d), "{d} via {json}");
+        }
+    }
+
+    #[test]
+    fn a_peers_binary64_reads_as_its_shortest_decimal() {
+        let v: Value = serde_json::from_str("0.30000000000000004").unwrap();
+        assert_eq!(
+            v.as_decimal(),
+            Some(Decimal::new(30_000_000_000_000_004, 17))
+        );
+        assert_eq!(serde_json::to_string(&v).unwrap(), "0.30000000000000004");
+        // Too small or too large for Decimal: refused, not rounded to zero.
+        assert!(serde_json::from_str::<Value>("5e-324").is_err());
+        assert!(serde_json::from_str::<Value>("1.5e300").is_err());
+    }
+
+    #[test]
+    fn nothing_is_read_that_cannot_be_written_back() {
+        // A stored value the encoder refuses would fail every listing that includes it.
+        for json in [
+            r#"{"x":"9007199254740.993","y":1}"#,
+            r#"{"x":18446744073709551615,"y":1}"#,
+        ] {
+            assert!(serde_json::from_str::<Point>(json).is_err(), "{json}");
+        }
+        let quoted: Point = serde_json::from_str(r#"{"x":"1.5","y":"-2.25"}"#).unwrap();
+        assert!(serde_json::to_string(&quoted).is_ok());
     }
 
     #[test]

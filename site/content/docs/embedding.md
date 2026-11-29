@@ -15,7 +15,7 @@ compile without `std`.
 | *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros`, `thiserror` |
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
 | `tls-ring` *(default)* | ring fallback for TLS roles | `rustls/ring` only when rustls is in use |
-| `jiff` | `From` between `model::Timestamp` and `jiff::Timestamp` — `no_std`-capable | — |
+| `jiff` | `Timestamp` to and from `jiff::Timestamp`, `Duration` from `jiff::SignedDuration` — `no_std`-capable | — |
 | `client` | the HTTP client | `reqwest`, `tokio`, `url` |
 | `ven` | the VEN runtime loop, on top of `client` | `async-trait` |
 | `conformance` | the black-box suite, on top of `client` | — |
@@ -70,8 +70,9 @@ formed.
 **Requests and responses as distinct types.** `ProgramRequest` has no `id` field, so a `POST` body
 cannot name one.
 
-**Decimal values.** `Value::Number` holds a `rust_decimal::Decimal`, serialised as a JSON *number*
-(`rust_decimal` defaults to strings, which no other implementation would accept). `Value` equality is
+**Decimal values.** `Value::Number` holds a `Decimal` (`openadr::model::Decimal`, no `rust_decimal`
+dependency needed), serialised as a JSON *number*. A fractional value is written only if binary64
+carries it exactly, and refused otherwise ([numeric precision](@/docs/spec-notes.md#numeric-precision)). `Value` equality is
 semantic, not representational: `Integer(60)` equals `Number(60)`, because JSON has one number type
 and which variant a parse produces depends only on how the peer wrote it.
 
@@ -81,6 +82,10 @@ refused here and accepted by a general-purpose parser.
 
 **Time from your own library.** With `jiff`, `jiff::Timestamp::from(window.start)` and back, with no
 error to handle; the feature ties you to jiff 1. Otherwise, `as_nanosecond` and `from_nanosecond`.
+
+**Durations that read like the User Guide.** `Duration::from_secs(3600)` writes `PT1H` and
+`from_nanos` writes `PT1H30M0.5S`. `TryFrom` takes a `core::time::Duration`, and with `jiff` a
+`jiff::SignedDuration`.
 
 `Duration` equality is *fieldwise*: `PT60M` and `PT1H` are different values, because they render
 differently and a round trip must be lossless. Compare lengths with `as_secs` or `as_nanos`.

@@ -391,7 +391,9 @@ proptest! {
             text.starts_with('P') || text.starts_with("-P"),
             "{text} is not an ISO 8601 duration"
         );
-        prop_assert_eq!(text.parse::<Duration>().unwrap(), d);
+        prop_assert_eq!(text.parse::<Duration>().unwrap(), d.clone());
+        prop_assert_eq!(d.as_secs(), Some(secs));
+        prop_assert!(!text.contains('D') && !text.contains('W'), "{text} uses a calendar unit");
     }
 
     /// Decimal payload values survive JSON in both directions.
@@ -400,6 +402,32 @@ proptest! {
         let value = Value::Number(Decimal::new(units, scale));
         let json = serde_json::to_string(&value).unwrap();
         prop_assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), value);
+    }
+
+    /// Whatever the codec writes reads back as the same decimal, and every decimal of up to
+    /// 15 significant digits is written (035-exact-wire-values/SR-001).
+    #[test]
+    fn written_decimals_read_back_equal(mantissa in any::<i64>(), scale in 0u32..=28) {
+        let d = Decimal::new(mantissa, scale);
+        match serde_json::to_string(&Value::Number(d)) {
+            Ok(json) => {
+                let back = serde_json::from_str::<Value>(&json).unwrap().as_decimal();
+                prop_assert_eq!(back, Some(d), "{} via {}", d, json);
+            }
+            Err(e) => {
+                prop_assert!(mantissa.unsigned_abs() >= 1_000_000_000_000_000, "{d}: {e}");
+            }
+        }
+    }
+
+    /// Whatever the codec reads it can write back, to the same value (035-exact-wire-values/SR-002).
+    #[test]
+    fn read_numbers_write_back_unchanged(f in any::<f64>().prop_filter("finite", |f| f.is_finite())) {
+        let token = serde_json::to_string(&f).unwrap();
+        if let Ok(value) = serde_json::from_str::<Value>(&token) {
+            let json = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(serde_json::from_str::<Value>(&json).unwrap().as_decimal(), value.as_decimal());
+        }
     }
 
     /// An event survives serialization unchanged, whatever it holds.
