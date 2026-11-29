@@ -222,6 +222,17 @@ pub(crate) fn find_payload<'a>(payloads: &'a [ValuesMap], wanted: &str) -> Optio
 // Descriptors
 // ---------------------------------------------------------------------------
 
+/// The first descriptor of a payload type. Shared by the event, report and programme lookups.
+fn find_descriptor<'a, T: 'a>(
+    descriptors: impl IntoIterator<Item = &'a T>,
+    wanted: &str,
+    payload_type: impl Fn(&T) -> &PayloadType,
+) -> Option<&'a T> {
+    descriptors
+        .into_iter()
+        .find(|d| payload_type(d).as_str() == wanted)
+}
+
 /// Context needed to interpret event payload values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -473,6 +484,34 @@ impl ProgramRequest {
         }
     }
 
+    /// The default event descriptor of a payload type, if the programme declares one.
+    pub fn event_payload_descriptor(
+        &self,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&EventPayloadDescriptor> {
+        let events = self.descriptors().filter_map(|d| match d {
+            PayloadDescriptor::Event(d) => Some(d),
+            PayloadDescriptor::Report(_) => None,
+        });
+        find_descriptor(events, payload_type.as_ref(), |d| &d.payload_type)
+    }
+
+    /// The default report descriptor of a payload type, if the programme declares one.
+    pub fn report_payload_descriptor(
+        &self,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&ReportPayloadDescriptor> {
+        let reports = self.descriptors().filter_map(|d| match d {
+            PayloadDescriptor::Report(d) => Some(d),
+            PayloadDescriptor::Event(_) => None,
+        });
+        find_descriptor(reports, payload_type.as_ref(), |d| &d.payload_type)
+    }
+
+    fn descriptors(&self) -> impl Iterator<Item = &PayloadDescriptor> {
+        self.payload_descriptors.iter().flatten()
+    }
+
     /// Set the targets.
     pub fn with_targets(mut self, targets: Vec<Target>) -> Self {
         self.targets = targets;
@@ -633,15 +672,17 @@ impl EventRequest {
     }
 
     /// The descriptor of a payload type — its unit and currency — if the event declares one.
+    ///
+    /// The programme's descriptors are its defaults; [`Event::payload_descriptor_in`] applies them.
     pub fn payload_descriptor(
         &self,
         payload_type: impl AsRef<str>,
     ) -> Option<&EventPayloadDescriptor> {
-        let wanted = payload_type.as_ref();
-        self.payload_descriptors
-            .iter()
-            .flatten()
-            .find(|d| d.payload_type.as_str() == wanted)
+        find_descriptor(
+            self.payload_descriptors.iter().flatten(),
+            payload_type.as_ref(),
+            |d| &d.payload_type,
+        )
     }
 }
 
@@ -665,6 +706,26 @@ pub struct Event {
 
 fn event_type() -> ObjectType {
     ObjectType::Event
+}
+
+impl Event {
+    /// The descriptor of a payload type: the event's own, else its programme's default
+    /// `[UG §7.6]`.
+    ///
+    /// An event's descriptor wins whole, even without `units`; fields are not merged. A programme
+    /// whose `id` is not this event's `programID` contributes nothing.
+    pub fn payload_descriptor_in<'a>(
+        &'a self,
+        program: &'a Program,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&'a EventPayloadDescriptor> {
+        let wanted = payload_type.as_ref();
+        self.content.payload_descriptor(wanted).or_else(|| {
+            (program.id == self.content.program_id)
+                .then(|| program.content.event_payload_descriptor(wanted))
+                .flatten()
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -724,11 +785,11 @@ impl ReportRequest {
         &self,
         payload_type: impl AsRef<str>,
     ) -> Option<&ReportPayloadDescriptor> {
-        let wanted = payload_type.as_ref();
-        self.payload_descriptors
-            .iter()
-            .flatten()
-            .find(|d| d.payload_type.as_str() == wanted)
+        find_descriptor(
+            self.payload_descriptors.iter().flatten(),
+            payload_type.as_ref(),
+            |d| &d.payload_type,
+        )
     }
 }
 
@@ -1225,6 +1286,75 @@ mod converter_tests {
     fn accuracy_out_of_range_or_not_a_number_is_refused() {
         assert!(descriptor("1e100").is_err());
         assert!(descriptor(r#""abc""#).is_err());
+    }
+
+    fn program_and_event(program_id: &str, event_descriptors: &str) -> (Program, Event) {
+        let program: Program = serde_json::from_str(&format!(
+            r#"{{"id": "{program_id}", "createdDateTime": "2026-03-13T12:00:00Z",
+                "modificationDateTime": "2026-03-13T12:00:00Z", "programName": "caps",
+                "payloadDescriptors": [
+                  {{"objectType": "REPORT_PAYLOAD_DESCRIPTOR", "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KWH"}},
+                  {{"objectType": "EVENT_PAYLOAD_DESCRIPTOR", "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}},
+                  {{"objectType": "REPORT_PAYLOAD_DESCRIPTOR", "payloadType": "USAGE", "units": "KWH"}}]}}"#
+        ))
+        .unwrap();
+        let event: Event = serde_json::from_str(&format!(
+            r#"{{"id": "e1", "programID": "p1", "createdDateTime": "2026-03-13T12:00:00Z",
+                "modificationDateTime": "2026-03-13T12:00:00Z"{event_descriptors}}}"#
+        ))
+        .unwrap();
+        (program, event)
+    }
+
+    #[test]
+    fn the_program_supplies_default_descriptors_ug_7_6() {
+        let (program, event) = program_and_event("p1", "");
+        let limit = event
+            .payload_descriptor_in(&program, "IMPORT_CAPACITY_LIMIT")
+            .unwrap();
+        assert_eq!(
+            limit.units,
+            Some(Unit::Kw),
+            "the event flavour, not the report one before it"
+        );
+        assert!(
+            event.payload_descriptor_in(&program, "USAGE").is_none(),
+            "a report default never answers an event"
+        );
+        assert_eq!(
+            program
+                .content
+                .report_payload_descriptor("USAGE")
+                .unwrap()
+                .units,
+            Some(Unit::Kwh)
+        );
+        assert!(program.content.event_payload_descriptor("PRICE").is_none());
+    }
+
+    #[test]
+    fn a_program_the_event_does_not_belong_to_contributes_nothing() {
+        let (other, event) = program_and_event("p2", "");
+        assert!(
+            event
+                .payload_descriptor_in(&other, "IMPORT_CAPACITY_LIMIT")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_events_own_descriptor_wins_whole() {
+        let (program, event) = program_and_event(
+            "p1",
+            r#", "payloadDescriptors": [{"payloadType": "IMPORT_CAPACITY_LIMIT"}]"#,
+        );
+        let limit = event
+            .payload_descriptor_in(&program, "IMPORT_CAPACITY_LIMIT")
+            .unwrap();
+        assert_eq!(
+            limit.units, None,
+            "fields are not merged from the programme"
+        );
     }
 
     #[test]

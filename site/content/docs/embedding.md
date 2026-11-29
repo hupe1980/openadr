@@ -15,6 +15,7 @@ compile without `std`.
 | *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros`, `thiserror` |
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
 | `tls-ring` *(default)* | ring fallback for TLS roles | `rustls/ring` only when rustls is in use |
+| `jiff` | `From` between `model::Timestamp` and `jiff::Timestamp` — `no_std`-capable | — |
 | `client` | the HTTP client | `reqwest`, `tokio`, `url` |
 | `ven` | the VEN runtime loop, on top of `client` | `async-trait` |
 | `conformance` | the black-box suite, on top of `client` | — |
@@ -77,6 +78,9 @@ and which variant a parse produces depends only on how the peer wrote it.
 **A duration parser that follows the schema, not ISO 8601.** The specification's pattern forbids
 fractional hours and minutes and mutually excludes days and weeks; ISO 8601 does not. `PT1.5H` is
 refused here and accepted by a general-purpose parser.
+
+**Time from your own library.** With `jiff`, `jiff::Timestamp::from(window.start)` and back, with no
+error to handle; the feature ties you to jiff 1. Otherwise, `as_nanosecond` and `from_nanosecond`.
 
 `Duration` equality is *fieldwise*: `PT60M` and `PT1H` are different values, because they render
 differently and a round trip must be lossless. Compare lengths with `as_secs` or `as_nanos`.

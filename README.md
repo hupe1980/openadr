@@ -73,7 +73,7 @@ $ cargo add openadr --features ven                   # the VEN loop, on top of t
 $ cargo add openadr --features conformance           # measure any VTN
 ```
 
-Features: `std` and `tls-ring` (default) · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
+Features: `std` and `tls-ring` (default) · `jiff` · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
 `internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `mdns` · `tls`. CI
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
 
@@ -155,9 +155,10 @@ Every ambiguity and departure is in
 [Reading the specification](https://hupe1980.github.io/openadr/docs/spec-notes/).
 
 The specification is published by the [OpenADR Alliance](https://www.openadr.org/specification),
-free with registration. Its **OpenAPI document** is Apache-2.0, and the VTN serves a transcoded copy
-with attribution; the Definition and User Guide are the Alliance's copyright and are not
-redistributed. `cargo xtask spec-sync` fetches the
+free with registration. Its **OpenAPI document** and **enumeration files** are Apache-2.0: the VTN
+serves a transcoded copy of the first, and `schema` is generated from the second, both attributed.
+The Definition and User Guide are the Alliance's copyright and are not redistributed.
+`cargo xtask spec-sync` fetches the
 [public mirror](https://github.com/grid-coordination/openadr3-specification) at the commit
 `spec.lock` pins. This project is independent of the Alliance.
 

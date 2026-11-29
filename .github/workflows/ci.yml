@@ -138,6 +138,12 @@ jobs:
       - name: WebAssembly
         run: cargo check --no-default-features --target wasm32-unknown-unknown
 
+      # A converter on bare metal may exchange instants with jiff.
+      - name: jiff conversions, bare metal and WebAssembly
+        run: |
+          cargo check --no-default-features --features jiff --target thumbv7em-none-eabihf
+          cargo check --no-default-features --features jiff --target wasm32-unknown-unknown
+
       # A webhook receiver may be an appliance too, and the signature scheme carries no HTTP stack.
       - name: Webhook signature verification, bare metal
         run: cargo check --no-default-features --features webhook-signature --target thumbv7em-none-eabihf

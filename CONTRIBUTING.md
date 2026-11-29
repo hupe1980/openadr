@@ -60,7 +60,8 @@ another's topic. Worth running for any change to MQTT or object privacy. Set `OP
 git-ignored reference directory (set `OPENADR_REFERENCE` to choose one); it is not vendored here.
 Some tests and the payload-table generator need it. `cargo xtask spec-sync --update` moves the pin
 to the mirror's head and prints what changed — commit that one-line diff on its own, after reading
-the output. Only the OpenAPI document is Apache-2.0; never commit the Definition or User Guide.
+the output. The OpenAPI document and the enumeration files are Apache-2.0; never commit the
+Definition or User Guide.
 `cargo xtask inputs` reports which other inputs — peer releases, profile validators, the Fluvius
 PDF — have moved since `inputs.lock` recorded them; CI runs it weekly and files an issue.
 

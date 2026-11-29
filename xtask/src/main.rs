@@ -472,6 +472,7 @@ struct Spec {
     min_length: Option<u64>,
     max_length: Option<u64>,
     allowed: Vec<String>,
+    description: String,
 }
 
 /// A `definitions`-style enumeration file, and the [`PayloadGroup`] its entries belong to.
@@ -533,6 +534,7 @@ fn generate_table() -> Result<String> {
          //!\n\
          //! All six enumeration files are read: the four that describe a `valuesMap` become\n\
          //! [`PAYLOAD_SPECS`], and the two that constrain a descriptor field become string tables.\n\
+         //! The descriptions are the Alliance's text: © OpenADR Alliance, Apache License 2.0.\n\
          \n\
          use super::{{PayloadGroup, PayloadSpec, ValueKinds}};\n\
          use rust_decimal_macros::dec;\n\
@@ -552,6 +554,7 @@ fn generate_table() -> Result<String> {
         writeln!(out, "        min_length: {},", opt(&spec.min_length))?;
         writeln!(out, "        max_length: {},", opt(&spec.max_length))?;
         writeln!(out, "        allowed: {},", allowed_expr(&spec.allowed))?;
+        writeln!(out, "        description: {:?},", spec.description)?;
         writeln!(out, "    }},")?;
     }
     writeln!(out, "];")?;
@@ -688,9 +691,19 @@ fn read_schema(path: &Path, group: &'static str) -> Result<Vec<Spec>> {
             min_length,
             max_length,
             allowed,
+            description: collapse(
+                body.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
         });
     }
     Ok(out)
+}
+
+/// A YAML block scalar on one line: runs of whitespace become one space.
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Read a bare `enum:` file — the two that constrain a descriptor field rather than a `valuesMap`.
@@ -775,6 +788,15 @@ fn number_of(value: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptions_are_collapsed_and_emitted_as_literals() {
+        let text = collapse("Payload is \"a float\"\n    in C:\\units.\n");
+        assert_eq!(text, r#"Payload is "a float" in C:\units."#);
+        // `{:?}` is the literal codegen writes; for ASCII it is also a JSON string, so it reads back.
+        let literal = format!("{text:?}");
+        assert_eq!(serde_json::from_str::<String>(&literal).unwrap(), text);
+    }
 
     #[test]
     fn kind_expressions_compose() {

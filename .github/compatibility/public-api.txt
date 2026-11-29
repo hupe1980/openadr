@@ -6,6 +6,7 @@ conformance = [client]
 default = [std, tls-ring]
 external-auth = [vtn]
 internal-auth = [vtn]
+jiff = []
 mdns = [std]
 mqtt = [std]
 postgres = [vtn]
@@ -2528,6 +2529,8 @@ pub openadr::model::objects::Event::created_date_time: openadr::model::time::Tim
 pub openadr::model::objects::Event::id: openadr::model::ids::ObjectId
 pub openadr::model::objects::Event::modification_date_time: openadr::model::time::Timestamp
 pub openadr::model::objects::Event::object_type: openadr::model::objects::ObjectType
+impl openadr::model::objects::Event
+pub fn openadr::model::objects::Event::payload_descriptor_in<'a>(&'a self, &'a openadr::model::objects::Program, impl core::convert::AsRef<str>) -> core::option::Option<&'a openadr::model::objects::EventPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::Event
 pub fn openadr::model::objects::Event::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::Event
@@ -2813,7 +2816,9 @@ pub openadr::model::objects::ProgramRequest::program_descriptions: core::option:
 pub openadr::model::objects::ProgramRequest::program_name: openadr::model::ids::ProgramName
 pub openadr::model::objects::ProgramRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::ProgramRequest
+pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
+pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self
@@ -3394,6 +3399,10 @@ impl core::cmp::PartialEq for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::eq(&self, &Self) -> bool
 impl core::cmp::PartialOrd for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::From<jiff::timestamp::Timestamp> for openadr::model::time::Timestamp
+pub fn openadr::model::time::Timestamp::from(jiff::timestamp::Timestamp) -> Self
+impl core::convert::From<openadr::model::time::Timestamp> for jiff::timestamp::Timestamp
+pub fn jiff::timestamp::Timestamp::from(openadr::model::time::Timestamp) -> Self
 impl core::convert::From<openadr::model::time::Timestamp> for openadr::model::time::StartTime
 pub fn openadr::model::time::StartTime::from(openadr::model::time::Timestamp) -> Self
 impl core::fmt::Debug for openadr::model::time::Timestamp
@@ -4441,6 +4450,8 @@ pub openadr::model::Event::created_date_time: openadr::model::time::Timestamp
 pub openadr::model::Event::id: openadr::model::ids::ObjectId
 pub openadr::model::Event::modification_date_time: openadr::model::time::Timestamp
 pub openadr::model::Event::object_type: openadr::model::objects::ObjectType
+impl openadr::model::objects::Event
+pub fn openadr::model::objects::Event::payload_descriptor_in<'a>(&'a self, &'a openadr::model::objects::Program, impl core::convert::AsRef<str>) -> core::option::Option<&'a openadr::model::objects::EventPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::Event
 pub fn openadr::model::objects::Event::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::Event
@@ -5091,7 +5102,9 @@ pub openadr::model::ProgramRequest::program_descriptions: core::option::Option<a
 pub openadr::model::ProgramRequest::program_name: openadr::model::ids::ProgramName
 pub openadr::model::ProgramRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::ProgramRequest
+pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
+pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self
@@ -5454,6 +5467,10 @@ impl core::cmp::PartialEq for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::eq(&self, &Self) -> bool
 impl core::cmp::PartialOrd for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::From<jiff::timestamp::Timestamp> for openadr::model::time::Timestamp
+pub fn openadr::model::time::Timestamp::from(jiff::timestamp::Timestamp) -> Self
+impl core::convert::From<openadr::model::time::Timestamp> for jiff::timestamp::Timestamp
+pub fn jiff::timestamp::Timestamp::from(openadr::model::time::Timestamp) -> Self
 impl core::convert::From<openadr::model::time::Timestamp> for openadr::model::time::StartTime
 pub fn openadr::model::time::StartTime::from(openadr::model::time::Timestamp) -> Self
 impl core::fmt::Debug for openadr::model::time::Timestamp
@@ -6258,6 +6275,8 @@ pub openadr::prelude::Event::created_date_time: openadr::model::time::Timestamp
 pub openadr::prelude::Event::id: openadr::model::ids::ObjectId
 pub openadr::prelude::Event::modification_date_time: openadr::model::time::Timestamp
 pub openadr::prelude::Event::object_type: openadr::model::objects::ObjectType
+impl openadr::model::objects::Event
+pub fn openadr::model::objects::Event::payload_descriptor_in<'a>(&'a self, &'a openadr::model::objects::Program, impl core::convert::AsRef<str>) -> core::option::Option<&'a openadr::model::objects::EventPayloadDescriptor>
 impl core::clone::Clone for openadr::model::objects::Event
 pub fn openadr::model::objects::Event::clone(&self) -> Self
 impl core::cmp::PartialEq for openadr::model::objects::Event
@@ -6659,7 +6678,9 @@ pub openadr::prelude::ProgramRequest::program_descriptions: core::option::Option
 pub openadr::prelude::ProgramRequest::program_name: openadr::model::ids::ProgramName
 pub openadr::prelude::ProgramRequest::targets: alloc::vec::Vec<openadr::model::ids::Target>
 impl openadr::model::objects::ProgramRequest
+pub fn openadr::model::objects::ProgramRequest::event_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::EventPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::new(openadr::model::ids::ProgramName) -> Self
+pub fn openadr::model::objects::ProgramRequest::report_payload_descriptor(&self, impl core::convert::AsRef<str>) -> core::option::Option<&openadr::model::objects::ReportPayloadDescriptor>
 pub fn openadr::model::objects::ProgramRequest::with_targets(self, alloc::vec::Vec<openadr::model::ids::Target>) -> Self
 impl core::clone::Clone for openadr::model::objects::ProgramRequest
 pub fn openadr::model::objects::ProgramRequest::clone(&self) -> Self
@@ -7024,6 +7045,10 @@ impl core::cmp::PartialEq for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::eq(&self, &Self) -> bool
 impl core::cmp::PartialOrd for openadr::model::time::Timestamp
 pub fn openadr::model::time::Timestamp::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::From<jiff::timestamp::Timestamp> for openadr::model::time::Timestamp
+pub fn openadr::model::time::Timestamp::from(jiff::timestamp::Timestamp) -> Self
+impl core::convert::From<openadr::model::time::Timestamp> for jiff::timestamp::Timestamp
+pub fn jiff::timestamp::Timestamp::from(openadr::model::time::Timestamp) -> Self
 impl core::convert::From<openadr::model::time::Timestamp> for openadr::model::time::StartTime
 pub fn openadr::model::time::StartTime::from(openadr::model::time::Timestamp) -> Self
 impl core::fmt::Debug for openadr::model::time::Timestamp
@@ -7291,6 +7316,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for openadr::schema::Validity
 impl core::panic::unwind_safe::UnwindSafe for openadr::schema::Validity
 pub struct openadr::schema::PayloadSpec
 pub openadr::schema::PayloadSpec::allowed: &'static [&'static str]
+pub openadr::schema::PayloadSpec::description: &'static str
 pub openadr::schema::PayloadSpec::group: openadr::schema::PayloadGroup
 pub openadr::schema::PayloadSpec::kinds: openadr::schema::ValueKinds
 pub openadr::schema::PayloadSpec::max_items: core::option::Option<usize>

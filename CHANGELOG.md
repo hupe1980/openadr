@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.0] — 2026-11-29
+
+- `Event::payload_descriptor_in(&program, type)` applies the programme's descriptors as defaults
+  `[UG §7.6]`: the event's own descriptor wins whole; a programme with another id contributes nothing.
+- `ProgramRequest::event_payload_descriptor` and `report_payload_descriptor` look up by payload type.
+- The `jiff` feature adds `From` both ways between `model::Timestamp` and `jiff::Timestamp`. It adds
+  no crate and builds without `std`.
+- **Breaking:** `PayloadSpec` adds `description`, the definition's text from the Alliance's
+  enumeration files (Apache-2.0).
+
 ## [0.9.0] — 2026-11-29
 
 - The minimum Rust version is 1.88, down from 1.96. `sqlite` and `postgres` need 1.94 (`sqlx`).

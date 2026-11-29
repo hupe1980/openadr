@@ -1,21 +1,18 @@
-//! Payload typing: what values a payload type may carry.
+//! Payload typing: what values a payload type may carry, and what the specification says it means.
 //!
-//! The Definitions document tabulates, for every enumerated payload type, how many values it takes
-//! and of what kind — `SIMPLE` is one integer in `0..=3`, `PRICE` is one number, `CURVE` is a list of
-//! points, `DATA_QUALITY` is one of four strings. The Alliance ships that table as JSON Schema
-//! files; the `table` module is those files compiled into Rust by `cargo xtask codegen`.
+//! The Alliance publishes six enumeration files as JSON Schema; `cargo xtask codegen` compiles them
+//! into this module, and CI fails when the pinned files and the table differ. Four describe a
+//! `valuesMap` — event interval payloads, report payloads, programme attributes, VEN and resource
+//! attributes — and become [`PayloadSpec`]s keyed by [`PayloadGroup`]. Two constrain a descriptor
+//! field and become [`units`] and [`reading_types`].
 //!
-//! All six enumeration files are read, not two. Four of them describe a `valuesMap` — event
-//! interval payloads, report payloads, programme attributes, and the attributes a `ven` or
-//! `resource` carries — and become [`PayloadSpec`]s in one table keyed by [`PayloadGroup`]. The
-//! other two constrain a *descriptor field* rather than a payload, and become the string tables
-//! behind [`units`] and [`reading_types`]. Nothing here is hand-maintained: a value the Alliance
-//! adds or a bound it tightens reaches this crate through `cargo xtask codegen`, and CI fails if it
-//! has not.
+//! Each [`PayloadSpec::description`] is the definition's own text, so a converter can refuse a
+//! payload in the specification's words. The enumeration files are © OpenADR Alliance, released
+//! under the Apache License 2.0.
 //!
-//! Validation is deliberately *not* mandatory. The Definitions say content validation is the
-//! client's business, and privately agreed payload types are explicitly legal. So an unknown type is
-//! [`Validity::Unknown`], never an error, and a VTN chooses its own [`Policy`].
+//! Validation is not mandatory: the Definitions leave content validation to the client, and private
+//! payload types are legal. An unknown type is [`Validity::Unknown`], never an error, and a VTN
+//! chooses its own [`Policy`].
 
 use crate::std_shim::{String, ToString, Vec, format};
 use core::fmt;
@@ -137,6 +134,8 @@ pub struct PayloadSpec {
     pub max_length: Option<usize>,
     /// Permitted string values, when the payload is an enumeration.
     pub allowed: &'static [&'static str],
+    /// The definition's description, whitespace collapsed: quote it when refusing a payload.
+    pub description: &'static str,
 }
 
 impl PayloadSpec {
@@ -484,6 +483,35 @@ mod tests {
         // And the descriptor enumerations, which constrain a field rather than a `valuesMap`.
         assert!(units().contains(&"KWH"));
         assert!(reading_types().contains(&"DIRECT_READ"));
+    }
+
+    #[test]
+    fn every_definition_carries_the_specifications_words() {
+        assert_eq!(
+            lookup("IMPORT_CAPACITY_LIMIT").unwrap().description,
+            "The maximum import level for the site. Payload is a float and meaning is indicated by \
+             units in associated eventPayloadDescriptor."
+        );
+        assert!(
+            lookup("USAGE")
+                .unwrap()
+                .description
+                .starts_with("Energy usage over an interval.")
+        );
+        assert!(
+            lookup("DEMAND")
+                .unwrap()
+                .description
+                .starts_with("Power usage for an interval")
+        );
+        for spec in all() {
+            assert!(
+                !spec.description.is_empty(),
+                "{} has no description",
+                spec.name
+            );
+            assert!(!spec.description.contains("  ") && !spec.description.contains('\n'));
+        }
     }
 
     #[test]

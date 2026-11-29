@@ -94,9 +94,15 @@ or repeats, giving one id many windows (`AmbiguousOccurrence`).
 ### Reading values
 
 ```rust
-let unit = event.payload_descriptor("IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
+let unit = event.payload_descriptor_in(&program, "IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
 let limit = window.payload("IMPORT_CAPACITY_LIMIT").and_then(|p| p.values[0].as_decimal());
 ```
+
+The specification names no default unit. A payload's unit is in the event's descriptor, else in its
+programme's `[UG §7.6]`; `payload_descriptor_in` returns the event's whole, else the programme's,
+and nothing for a programme the event does not belong to. `USAGE` is energy, `DEMAND` power.
+
+To refuse a payload in the specification's words, quote `schema::lookup(type)?.description`.
 
 Values, `accuracy` included, are `Decimal`. The [`openadr::core` API docs](https://docs.rs/openadr/latest/openadr/core/)
 carry a compiled converter: capacity limits with units, and usage as a series.

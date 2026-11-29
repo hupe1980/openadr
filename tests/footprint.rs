@@ -62,7 +62,13 @@ fn tree(features: &[&str]) -> String {
 
 #[test]
 fn the_data_model_pulls_in_only_the_allowed_crates() {
-    for features in [&[][..], &["--features", "std"]] {
+    let sets: [&[&str]; 4] = [
+        &[],
+        &["--features", "std"],
+        &["--features", "jiff"],
+        &["--features", "std,jiff"],
+    ];
+    for features in sets {
         let tree = tree(features);
         let extra = unexpected(tree.lines().filter_map(|l| l.split(' ').next()), ALLOWED);
         assert!(

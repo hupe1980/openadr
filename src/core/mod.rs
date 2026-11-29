@@ -11,15 +11,20 @@
 //!
 //! # Converting events and reports
 //!
-//! Capacity limits with their unit, and usage as an absolute series, exact throughout:
+//! Capacity limits with their unit, and usage as an absolute series, exact throughout. The
+//! specification names no default unit; a payload's unit is in the event's descriptor, else in its
+//! programme's `[UG §7.6]`:
 //!
 //! ```
 //! use openadr::core::IntervalExpander;
-//! use openadr::model::{Event, Report};
+//! use openadr::model::{Event, Program, Report, Unit};
 //!
+//! # let program: Program = serde_json::from_str(r#"{"id": "p1", "programName": "caps",
+//! #   "createdDateTime": "2026-03-01T00:00:00Z", "modificationDateTime": "2026-03-01T00:00:00Z",
+//! #   "payloadDescriptors": [{"objectType": "EVENT_PAYLOAD_DESCRIPTOR",
+//! #                           "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}]}"#)?;
 //! # let event: Event = serde_json::from_str(r#"{"id": "e1", "programID": "p1",
 //! #   "createdDateTime": "2026-03-13T12:00:00Z", "modificationDateTime": "2026-03-13T12:00:00Z",
-//! #   "payloadDescriptors": [{"payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}],
 //! #   "intervalPeriod": {"start": "2026-03-14T00:00:00Z", "duration": "PT1H"},
 //! #   "intervals": [{"id": 0, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [7.56]}]},
 //! #                 {"id": 1, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [5]}]}]}"#)?;
@@ -29,15 +34,17 @@
 //! #     {"id": 1, "payloads": [{"type": "USAGE", "values": [4.2]}]}]}]}"#)?;
 //! let expander = IntervalExpander::at("2026-03-14T03:00:00Z".parse()?);
 //!
-//! // Limits: one window per interval, the unit from the event's descriptor.
-//! let unit = event.content.payload_descriptor("IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
+//! // Limits: one window per interval. This event has no descriptor; its programme's applies.
+//! let unit = event.payload_descriptor_in(&program, "IMPORT_CAPACITY_LIMIT").and_then(|d| d.units.as_ref());
+//! assert_eq!(unit, Some(&Unit::Kw));
 //! for window in expander.expand(&event.content)? {
 //!     if let Some(limit) = window.payload("IMPORT_CAPACITY_LIMIT").and_then(|p| p.values[0].as_decimal()) {
-//!         println!("{}..{:?}: {limit} {unit:?}", window.start, window.end);
+//!         println!("{}..{:?}: {limit} kW", window.start, window.end);
 //!     }
 //! }
 //!
-//! // Usage: these intervals carry only the event's ids, so pass the event to place them.
+//! // Usage is energy (kWh); `DEMAND` is power. These intervals carry only the event's ids, so pass
+//! // the event to place them.
 //! for resource in &report.content.resources {
 //!     for window in expander.expand_report(resource, Some(&event.content))? {
 //!         let kwh = window.payload("USAGE").and_then(|p| p.values[0].as_decimal());

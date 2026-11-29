@@ -24,7 +24,7 @@ A normal installation uses ring. To run a VEN with AWS-LC as its only rustls pro
 
 ```toml
 [dependencies]
-openadr = { version = "0.9", default-features = false, features = ["ven"] }
+openadr = { version = "0.10", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 

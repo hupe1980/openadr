@@ -9,8 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Unexpected};
 
 /// An instant on the wire, RFC 3339 with an offset.
 ///
-/// Parsing accepts an offset and formatting emits UTC. Use Unix nanoseconds to
-/// exchange an instant with another time library without losing precision.
+/// Parsing accepts an offset and formatting emits UTC. To exchange an instant with jiff, enable
+/// the `jiff` feature for `From` both ways; with any other library, use
+/// [`as_nanosecond`](Self::as_nanosecond) and [`from_nanosecond`](Self::from_nanosecond).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Timestamp(pub(crate) jiff::Timestamp);
@@ -69,6 +70,21 @@ impl Timestamp {
     /// Go back by an elapsed duration.
     pub fn checked_sub(self, elapsed: core::time::Duration) -> Result<Self, TimeError> {
         self.0.checked_sub(elapsed).map(Self).map_err(out_of_range)
+    }
+}
+
+/// Total: `Timestamp` spans exactly jiff's range.
+#[cfg(feature = "jiff")]
+impl From<jiff::Timestamp> for Timestamp {
+    fn from(instant: jiff::Timestamp) -> Self {
+        Self(instant)
+    }
+}
+
+#[cfg(feature = "jiff")]
+impl From<Timestamp> for jiff::Timestamp {
+    fn from(instant: Timestamp) -> Self {
+        instant.0
     }
 }
 
@@ -566,6 +582,25 @@ pub(crate) fn is_schema_duration(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn every_jiff_instant_round_trips() {
+        use super::Timestamp;
+        let nanos = jiff::Timestamp::from_nanosecond(1_773_446_400_123_456_789).unwrap();
+        for instant in [
+            jiff::Timestamp::MIN,
+            jiff::Timestamp::MAX,
+            jiff::Timestamp::UNIX_EPOCH,
+            nanos,
+        ] {
+            let ours = Timestamp::from(instant);
+            assert_eq!(ours.as_nanosecond(), instant.as_nanosecond());
+            assert_eq!(jiff::Timestamp::from(ours), instant);
+        }
+        assert_eq!(Timestamp::from(jiff::Timestamp::MIN), Timestamp::MIN);
+        assert_eq!(Timestamp::from(jiff::Timestamp::MAX), Timestamp::MAX);
+    }
+
     #[test]
     fn a_normalised_forever_is_still_forever() {
         // `P9999Y` is a magic string, and a peer that normalises durations sends the same value
