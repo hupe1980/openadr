@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.1] — 2026-11-29
+
+- **Fixed:** a peer's number could read as a neighbouring decimal (`122412415864951.39` as `…951.4`):
+  `serde_json`'s default float parser is not correctly rounded. `serde_json/float_roundtrip` is now
+  enabled, which Cargo enables for your build too.
+- `sha2` 0.11 and `hmac` 0.13. A build on the current RustCrypto line, or with `sqlite`/`postgres`,
+  compiles one copy of each. Signatures and `ETag`s are unchanged, pinned by known-answer tests.
+
 ## [0.11.0] — 2026-11-29
 
 - **Breaking:** decimals are exact or refused. Writing one that binary64 does not carry exactly
@@ -8,7 +16,7 @@
   binary64 cannot carry, or one above `i64::MAX`, is refused. The client reports a refused body as
   `ClientError::Encode`, before sending.
 - **Breaking:** `Duration::from_secs` and `from_nanos` write `PT1H` and `PT1H30M0.5S`, not `PT3600S`
-  and `PT5400.5S`. `TryFrom<core::time::Duration>`, and with `jiff` `TryFrom<jiff::SignedDuration>`.
+  and `PT5400.5S`. Adds `TryFrom<core::time::Duration>` and, with `jiff`, `TryFrom<jiff::SignedDuration>`.
 - `openadr::model::Decimal` (also in the prelude): no `rust_decimal` dependency of your own.
 - `EventRequest::with_event_name`, `with_duration`, `with_payload_descriptors`,
   `with_report_descriptors`; `ProgramRequest::with_interval_period`, `with_payload_descriptors`;
@@ -377,6 +385,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.11.1]: https://github.com/hupe1980/openadr/releases/tag/v0.11.1
 [0.11.0]: https://github.com/hupe1980/openadr/releases/tag/v0.11.0
 [0.10.0]: https://github.com/hupe1980/openadr/releases/tag/v0.10.0
 [0.9.0]: https://github.com/hupe1980/openadr/releases/tag/v0.9.0

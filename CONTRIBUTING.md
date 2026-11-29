@@ -15,8 +15,7 @@ $ cargo run --features vtn,client,conformance -- conformance \
 
 The suite runs black-box over HTTP against any OpenADR 3.1 VTN and cites the sentence of the
 specification behind every check. Some failures will be your VTN's; some will be this suite's, and
-those are the most useful of all — the first time it was pointed at another implementation it found
-three divergences there and two defects here.
+those are the most useful of all.
 
 `cargo test --all-features --test interop -- --ignored --nocapture` does the same against another
 implementation, in containers it starts itself.

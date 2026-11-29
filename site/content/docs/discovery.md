@@ -14,7 +14,7 @@ the VTN on the same network without an installer typing a URL into it, and a VTN
 **should** advertise itself `[Def §Discovery and Configuration of Local VTNs]`.
 
 This is the half of the single-binary deployment that [SQLite](@/docs/storage.md) starts: one
-process, one file, and now a VEN that finds it.
+process, one file, and a VEN that finds it.
 
 ```console
 $ openadr vtn --database ./vtn.db --mdns --mdns-name site-gateway \

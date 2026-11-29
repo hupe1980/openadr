@@ -129,8 +129,8 @@ backwards compatible with 3.0.1 — endpoints, request bodies and query paramete
 the 3.1.0 changelog says so outright.
 
 **We track 3.1 only.** Carrying 3.0 in the same model would mean two shapes for `targets`, two
-locations for `/resources`, and flat programme fields alongside `attributes`. Older peers are served
-by adapters at the edge (`model::adapt`), not by weakening the model.
+locations for `/resources`, and flat programme fields alongside `attributes`. Profile deviations are
+handled by adapters at the edge (`model::adapt`), not by weakening the model.
 
 ---
 
@@ -261,7 +261,7 @@ None of these change a specified shape, and a client that ignores them sees a co
 | `problem.instance` and `X-Request-Id` | The same id on both, so a client quoting one is quoting the other and an operator can find the request in the log. An id supplied by a proxy is kept. |
 | gzip and brotli response compression | "Support for a given compression format is optional for VTNs, although gzip is encouraged." |
 | A request body size limit and a request timeout | The security chapter delegates rate limiting to an API gateway. Not every deployment has one. |
-| `X-OpenADR-Signature` on webhook deliveries | The security chapter recommends HMAC-signing payloads but defines no header. Ours is HMAC-SHA256 over the exact body, hex-encoded. |
+| `X-OpenADR-Signature` on webhook deliveries | The security chapter recommends HMAC-signing payloads but defines no header. Ours is `v1=<hex>`: HMAC-SHA256 over `v1.<unix seconds>.<body>`, the instant in `X-OpenADR-Timestamp`. |
 | `X-OpenADR-Attempt` on webhook deliveries | The dispatcher's durable attempt count, so a receiver can recognise a retry and stay idempotent. |
 | `POST /auth/token` | Optional in the specification, and `501` unless the VTN is configured to issue tokens. With `internal-auth` it is a real client-credentials grant. |
 | `GET /health` | Not a specification endpoint, and outside the API's base path. Reports storage reachability and the notification backlog — pending, abandoned, and the age of the oldest undelivered entry. A subscriber that has stopped answering is otherwise invisible. |
@@ -321,8 +321,9 @@ so one broker can serve several VTNs.
 
 **Broker access control.** The specification says a VTN "MUST" enforce topic access "by any means
 necessary" and declares the mechanism out of scope. Publishing a private per-VEN copy is only half
-the job; the broker must also refuse cross-VEN subscriptions. That is deployment configuration —
-EMQX's HTTP authorizer or `mosquitto-go-auth` — and belongs with the deployment, not the binary.
+the job; the broker must also refuse cross-VEN subscriptions. The VTN answers the broker's
+authorization callbacks at `POST /internal/mqtt/auth` and `/internal/mqtt/acl`, in the shape EMQX
+and `mosquitto-go-auth` call; pointing the broker at them is deployment configuration.
 
 **Which objects a VEN's private topic carries.** `program` and `event` copies are filtered by
 targeting and carry only that VEN's own targets. `ven`, `resource`, `report` and `subscription` are
@@ -357,7 +358,7 @@ which try this is. Exactly-once would need a two-phase commit with the receiver,
 does not offer.
 
 **Callback address checks.** Refused: plain HTTP, and any host that is or resolves to a loopback,
-private, link-local, carrier-grade-NAT, multicast, reserved or IPv4-mapped-IPv6 private address. The
+private, link-local, carrier-grade-NAT, multicast, reserved, IPv6 unique-local, IPv4-mapped-IPv6, NAT64 or `localhost` address. The
 URL as written is checked when the subscription is created and again before each delivery; what a
 *name* resolves to is checked inside the HTTP client's own resolver, so the answer that is inspected
 is the answer the socket is opened against. A subscription is not created at all until its endpoint

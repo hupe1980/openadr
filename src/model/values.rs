@@ -777,6 +777,12 @@ mod tests {
             Some(Decimal::new(30_000_000_000_000_004, 17))
         );
         assert_eq!(serde_json::to_string(&v).unwrap(), "0.30000000000000004");
+        // serde_json's default parser reads this as `…951.4`; the codec needs the correct binary64.
+        let v: Value = serde_json::from_str("122412415864951.39").unwrap();
+        assert_eq!(
+            v.as_decimal(),
+            Some(Decimal::new(12_241_241_586_495_139, 2))
+        );
         // Too small or too large for Decimal: refused, not rounded to zero.
         assert!(serde_json::from_str::<Value>("5e-324").is_err());
         assert!(serde_json::from_str::<Value>("1.5e300").is_err());

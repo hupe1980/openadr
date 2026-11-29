@@ -22,7 +22,7 @@ weight = 110
 | Deployment — EMQX and Mosquitto configurations, Docker Compose and a broker integration test | — |
 | Local discovery — `_openadr3._tcp` advertised by the VTN, browsed by `openadr discover` | `mdns` |
 | VEN runtime — registration, conditional sync, timelines, reports, clock-skew guard, push hints | `ven` |
-| Command line — `openadr vtn`, `dev`, `trigger`, `explain`, and `get`/`post`/`put`/`delete`/`watch` | `vtn`, `client` |
+| Command line — `openadr vtn`, `dev`, `trigger`, `conformance`, `discover`, `explain`, `hash-secret`, and `get`/`post`/`put`/`delete`/`watch` | `vtn`, `client`, `conformance`, `mdns`, `internal-auth` |
 | Inspector — timeline, who sees what, deliveries; `/_inspect` | `vtn` |
 | Observability — `GET /metrics`, dead-letter and subscriber-health views, retry | `vtn` |
 | Transport security — TLS 1.2+ with ALPN, and a client CA that gates the connection | `tls` |

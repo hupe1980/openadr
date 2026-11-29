@@ -195,7 +195,7 @@ $ curl -s localhost:3000/admin/outbox -H "Authorization: Bearer $BL_TOKEN" | jq 
 
 # once the receiver is fixed:
 $ curl -sX POST localhost:3000/admin/outbox/retry -H "Authorization: Bearer $BL_TOKEN"
-{"revived":4}
+{"revived":4,"subscribersRestored":1}
 ```
 
 Reviving resets the attempt counters with the entries: those attempts were spent against a receiver
@@ -366,10 +366,7 @@ owner and nobody else, so the snapshot is one indexed lookup — which is why `P
 highest-rate write in the system, costs the same whether the VTN has ten VENs or ten thousand.
 
 The topic a copy is published to comes from the **same function** the discovery endpoints render, so
-a VEN cannot be told to watch a name the VTN never publishes to. That is not a hypothetical: for the
-VEN object itself, the two were computed separately and produced `vens/{venID}` and
-`vens/vens/{venID}` respectively. Every VEN subscribed correctly and received nothing, for ever, with
-no error anywhere.
+a VEN cannot be told to watch a name the VTN never publishes to.
 
 ### Delivery is confirmed, not fired
 

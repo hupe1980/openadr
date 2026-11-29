@@ -88,7 +88,7 @@ Tokens are cached and refreshed at 90 % of the stated lifetime. `Credentials` ha
 
 `auth_server()` deliberately bypasses the token path — the endpoint is unauthenticated, because it is
 how a client learns where to get a token in the first place. Routing it through token acquisition
-would be a cycle, and the compiler said so before the specification did.
+would be a cycle.
 
 `access_token()` hands the current token out, and `client_id()` the identity it was minted for.
 OpenADR itself needs both somewhere other than an HTTP header: the MQTT binding presents the access
@@ -216,7 +216,7 @@ pays nothing.
 
 ## A VEN loop
 
-The shape of every real VEN, and what `examples/ven` does:
+The shape of every real VEN, written by hand:
 
 ```rust
 let mut etag = None;

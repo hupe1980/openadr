@@ -76,10 +76,8 @@ withdrawn.
 
 Timelines are rebuilt when something changed — and when they are about to run out. They reach 48
 hours ahead of the moment they were built, and a tariff that loops for ever never changes: every poll
-after the first is a `304`. Rebuilding only on change meant that after two quiet days `active_at`
-returned `None` and the VEN silently stopped following a signal the VTN was still publishing. The
-runtime now rebuilds once half the horizon has elapsed, on the `304` path as well, which is
-arithmetic over events it already holds.
+after the first is a `304`. So a timeline is also rebuilt once half its horizon has elapsed, on the
+`304` path too: arithmetic over events already held.
 
 **A `0001-01-01` start is anchored where it was read.** "Now" in the User Guide means "now from the
 reader's point of view", and the reader's point of view is the moment the event arrived — not
@@ -184,7 +182,7 @@ arithmetic is specified, so it is the runtime's: report per resource as usual, a
 summed interval by interval and payload by payload — exactly, because `Value::Number` is a decimal,
 so a thousand meters at 0.1 kWh come to 100.
 
-A payload addition is not defined on rides along rather than blocking the report: §7.8 puts a
+A payload with no defined sum rides along rather than blocking the report: §7.8 puts a
 `DATA_QUALITY` of `"MISSING"` beside the usage it characterises. Where every resource reported the
 same value it is carried through, and where they disagree there is no consistent answer, so it is a
 refusal naming the payload type.
@@ -290,6 +288,6 @@ first place. `Waker` is public, so wiring your own handler to it is three lines.
 [Push, as a hint](#push-as-a-hint).
 
 **A customer-override state machine.** AHRI 1380 wants one, reporting `OPERATING_STATE`. It is
-arguably the appliance's rather than the runtime's, and it can be reported through `Meter` today.
+arguably the appliance's rather than the runtime's, and it can be reported through `Meter`.
 
 **Anything that decides what the load does.** That is the whole point of the split.

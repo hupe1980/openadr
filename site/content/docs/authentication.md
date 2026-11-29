@@ -4,10 +4,9 @@ description = "OAuth2 scopes, the VTN's own token endpoint, JWT validation again
 weight = 40
 +++
 
-Deployments disagree about identity, and the disagreement is not academic. Belgian Fluvius'
-NetFlex profile authenticates through Microsoft Entra ID with a certificate credential — and its
-previous version forbade OAuth2 and required mutual TLS. Californian price servers are anonymous. Dutch grid-aware charging uses Keycloak. A VTN that assumes one of those cannot serve the
-others.
+Deployments disagree about identity. Belgian Fluvius' NetFlex profile authenticates through
+Microsoft Entra ID with a certificate credential, Californian price servers are anonymous, and Dutch
+grid-aware charging uses Keycloak. A VTN that assumes one of those cannot serve the others.
 
 So authentication is a trait. `Authenticator` resolves a credential to a `Principal` — a client id
 and a set of scopes — and nothing else in the VTN knows how that happened.
@@ -150,8 +149,8 @@ that is not secret cannot authenticate anybody.
 be using a key outside the purpose its owner declared. A key stating neither is accepted, because
 most authorization servers publish a signing-only set and say nothing.
 
-**`nbf` is checked.** The JWT library does not validate "not before" unless asked, so a token whose
-validity begins tomorrow was accepted today. Clock-skew leeway still applies, so a small difference
+**`nbf` is checked**, which the JWT library skips unless asked: a token valid from tomorrow is
+refused today. Clock-skew leeway still applies, so a small difference
 between the two servers is not a refusal.
 
 **Rotation is a cache miss, not a timer.** An unknown `kid` refetches the key set, rate-limited so

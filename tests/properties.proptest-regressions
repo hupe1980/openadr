@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc bcd429fac6a948ad3abea7cd758415c50e65fcc9ce72adbe4de10f07139c40d0 # shrinks to units = 0, scale = 0
 cc 1a184bfcd198ef3e3073f861c6898e512e21b1ea3fc3f2342805e9aeff6870a6 # shrinks to count = 1, secs = 1, priority = 0
+cc 16d3f5eac59ee9763bd3b0154fe081898d9c5e184e779d7f43d18b10831a064d # shrinks to mantissa = 122412415864951390, scale = 3

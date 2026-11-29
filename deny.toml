@@ -1,13 +1,7 @@
 # `cargo deny check` — the licence, advisory and duplication policy.
 #
-# A utility deploying this has to produce a bill of materials and a licence review anyway. Doing it
-# in CI means the answer is a build artefact rather than a spreadsheet somebody assembled by hand
-# once, and it means a dependency that changes its licence is a failing build rather than a
-# discovery during procurement.
-#
-# `cargo audit` already runs in CI and covers advisories alone; this covers what it does not:
-# licences, banned crates, and the duplicate-version sprawl that makes a bill of materials
-# unreadable.
+# The licence review and bill of materials are a build artefact: a dependency that changes its
+# licence, gains an advisory, or adds a duplicate version fails CI.
 
 [graph]
 all-features = true

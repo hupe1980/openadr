@@ -62,7 +62,7 @@
 use crate::std_shim::{String, ToString};
 use core::fmt;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::model::Timestamp;
@@ -119,7 +119,7 @@ pub enum SignatureError {
 fn mac(key: &[u8], at: Timestamp, body: &[u8]) -> Hmac<Sha256> {
     // `new_from_slice` on HMAC accepts a key of any length — it is defined for all of them — so
     // this cannot fail and there is nothing for a caller to handle.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(VERSION.as_bytes());
     mac.update(b".");
     mac.update(at.as_second().to_string().as_bytes());
@@ -133,15 +133,10 @@ fn mac(key: &[u8], at: Timestamp, body: &[u8]) -> Hmac<Sha256> {
 /// `at` must be sent alongside, in [`TIMESTAMP_HEADER`], or the receiver cannot reconstruct the
 /// signed material.
 pub fn sign(key: &[u8], at: Timestamp, body: &[u8]) -> String {
-    let bytes = mac(key, at, body).finalize().into_bytes();
-    let mut out = String::with_capacity(VERSION.len() + 1 + bytes.len() * 2);
-    out.push_str(VERSION);
-    out.push('=');
-    for byte in &bytes {
-        out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-        out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    Signature {
+        digest: mac(key, at, body).finalize().into_bytes().into(),
     }
-    out
+    .to_string()
 }
 
 /// A parsed [`SIGNATURE_HEADER`] value.
@@ -167,14 +162,9 @@ impl Signature {
         }
         let mut digest = [0u8; 32];
         let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-        for (slot, pair) in digest.iter_mut().zip(pairs) {
-            let hi = (pair[0] as char)
-                .to_digit(16)
-                .ok_or(SignatureError::Malformed)?;
-            let lo = (pair[1] as char)
-                .to_digit(16)
-                .ok_or(SignatureError::Malformed)?;
-            *slot = (hi * 16 + lo) as u8;
+        for (slot, &[hi, lo]) in digest.iter_mut().zip(pairs) {
+            *slot = (self::hex(hi).ok_or(SignatureError::Malformed)? << 4)
+                | self::hex(lo).ok_or(SignatureError::Malformed)?;
         }
         Ok(Self { digest })
     }
@@ -329,6 +319,16 @@ mod tests {
     const SENT: &str = "2026-01-01T00:00:00Z";
 
     #[test]
+    fn the_signature_is_hmac_sha256_over_the_versioned_material() {
+        // Pinned against Python's `hmac`, so a crypto upgrade cannot move the wire format
+        // (rustcrypto-011/SR-001).
+        assert_eq!(
+            sign(KEY, ts(SENT), b"{}"),
+            "v1=3ac27b7bc527ab4aa470257d5c22173261bf321a13417b16fc9f13ad12e95174"
+        );
+    }
+
+    #[test]
     fn a_signature_round_trips() {
         let header = sign(KEY, ts(SENT), b"{}");
         assert!(header.starts_with("v1="));
@@ -418,6 +418,12 @@ mod tests {
         assert_eq!(Signature::parse("v1=short"), Err(SignatureError::Malformed));
         assert_eq!(
             Signature::parse(&format!("v1={}", "z".repeat(64))),
+            Err(SignatureError::Malformed)
+        );
+        // 64 bytes, but not 64 hex characters: a multi-byte character straddles a pair
+        // (rustcrypto-011/SR-002).
+        assert_eq!(
+            Signature::parse(&format!("v1=é{}", "a".repeat(62))),
             Err(SignatureError::Malformed)
         );
         assert!(matches!(

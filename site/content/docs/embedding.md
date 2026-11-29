@@ -16,19 +16,19 @@ compile without `std`.
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
 | `tls-ring` *(default)* | ring fallback for TLS roles | `rustls/ring` only when rustls is in use |
 | `jiff` | `Timestamp` to and from `jiff::Timestamp`, `Duration` from `jiff::SignedDuration` — `no_std`-capable | — |
-| `client` | the HTTP client | `reqwest`, `tokio`, `url` |
+| `client` | the HTTP client | `reqwest`, `rustls`, `tokio`, `url` |
 | `ven` | the VEN runtime loop, on top of `client` | `async-trait` |
 | `conformance` | the black-box suite, on top of `client` | — |
-| `vtn` | the server | `axum`, `tower-http`, `tokio`, `uuid` |
-| `sqlite` | SQLite storage | `sqlx` |
-| `postgres` | PostgreSQL storage | `sqlx` |
+| `vtn` | the server | `axum`, `tower`, `tower-http`, `tokio`, `uuid`, `sha2`, `base64` |
+| `sqlite` | SQLite storage | `sqlx`, `ring` |
+| `postgres` | PostgreSQL storage | `sqlx`, `ring` |
 | `internal-auth` | the VTN's own `/auth/token` | `jsonwebtoken`, `argon2`, `rand` |
-| `external-auth` | JWT validation against a JWKS | `jsonwebtoken`, `reqwest` |
-| `webhook` | webhook delivery | `reqwest`, `hmac`, `sha2` |
+| `external-auth` | JWT validation against a JWKS | `jsonwebtoken`, `reqwest`, `rustls` |
+| `webhook` | webhook delivery | `reqwest`, `rustls`, `rand`, `hmac`, `sha2` |
 | `webhook-signature` | verifying a delivery's signature — **`no_std`-capable**, builds for `thumbv7em-none-eabihf` | `hmac`, `sha2` |
 | `mqtt` | standalone MQTT client, OpenADR publisher with `vtn`, subscriber with `ven` | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
 | `mdns` | advertising a local VTN (with `vtn`) and browsing for one (with `ven`) | `mdns-sd` |
-| `tls` | the VTN's own TLS listener, and an optional client-certificate gate | `tokio-rustls`, `hyper`, `hyper-util` |
+| `tls` | the VTN's own TLS listener, and an optional client-certificate gate | `rustls`, `tokio-rustls`, `hyper`, `hyper-util` |
 
 Every one of those flags is read by a `cfg` somewhere. A feature flag nothing reads is a claim the
 manifest makes and nothing keeps, and CI builds each feature separately as well as the all-features configuration.
@@ -97,8 +97,7 @@ $ cargo add openadr --no-default-features
 ```
 
 Verified in CI for `thumbv7em-none-eabihf` (Cortex-M4F) and `wasm32-unknown-unknown`. The
-specification's own security chapter has the appliance-class VEN in mind, and no other
-implementation targets it.
+specification's own security chapter has the appliance-class VEN in mind.
 
 **`no_std` here means no operating system, not no heap.** The wire model is `String`s and `Vec`s —
 there is no version of OpenADR that works without an allocator — so the crate always does
@@ -163,10 +162,11 @@ change, and a backend cannot work out the recipients from inside its own write.
 Time and randomness are injected, so a schedule can be replayed exactly:
 
 ```rust
+let notifier = RecordingNotifier::shared();
 let vtn = Vtn::builder()
     .storage(MemoryStorage::shared())
     .clock(Arc::new(FixedClock::new("2026-02-11T06:00:00Z".parse()?)))
-    .notifier(RecordingNotifier::shared())
+    .notifier(notifier.clone())
     .build();
 
 // Drain the outbox instead of sleeping: `drain` runs until nothing is due, so
@@ -183,5 +183,5 @@ historical, and there are no migrations — a schema change is a reason to recre
 The crate tracks OpenADR **3.1.0**, accepting the resource request bodies of both 3.1.0 and the
 3.1.1 development copy. There is no 3.0 compatibility: 3.1 is not backwards compatible, and carrying
 both would mean two shapes for `targets`, two locations for `/resources`, and flat programme fields
-alongside `attributes` — permanently, in the middle of the model. Older peers are served by adapters
-at the edge instead.
+alongside `attributes` — permanently, in the middle of the model. Profile deviations are handled by
+adapters at the edge (`model::adapt`).

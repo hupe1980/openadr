@@ -191,8 +191,8 @@ them; a partly-granted request still fills the first page.
 **A test against a real broker.** An event targeted at `group1` is published, over a socket, and the
 assertion is on the topics it reached: `group1`'s VEN got a copy carrying only `group1`, and
 `group2`'s VEN topic is empty. A report gets the same treatment from the other gate — it reaches its
-owner's topic and no other VEN's. A mock notifier proves neither half — the fan-out was computed
-correctly and published nowhere for as long as this crate had topic endpoints and no publisher.
+owner's topic and no other VEN's. A mock notifier proves neither half: a fan-out can be computed
+correctly and published nowhere.
 
 ## MQTT: both halves
 

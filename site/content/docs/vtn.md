@@ -180,18 +180,10 @@ walked. The ordering holds to the nanosecond.
 Every `GET` carries an `ETag`, and `If-None-Match` produces a `304` with no body. `*`,
 comma-separated lists and either form of the tag are all handled.
 
-The tag is **weak** — `W/"…"` — and deliberately. It is computed over the JSON, and the response
-then passes through a compression layer that rewrites the body; a strong validator has to change
-whenever the representation changes, and a content-coding is part of the representation (RFC 9110
-§8.8.1). The same strong tag on a 7 kB body and on the 650-byte gzip of it is a validator that lies,
-and `Vary: Accept-Encoding` only helps a cache that implements it — not a client that stores the
-compressed bytes and later revalidates asking for identity. nginx weakens its tags when it
-compresses, for the same reason. Nothing is lost: `If-None-Match` is defined to compare weakly
-(§13.1.2), so every `304` still happens.
-
-This is not decoration. OpenADR has no delta-sync mechanism, so a client that wants to know whether
-anything changed re-fetches the collection — and every large deployment does exactly that on a
-timer. A `304` is the difference between a kilobyte and a megabyte per client per poll.
+The tag is **weak** (`W/"…"`): it is computed over the JSON, and compression then rewrites the body,
+so a strong tag would lie (RFC 9110 §8.8.1). `If-None-Match` compares weakly (§13.1.2), so every
+`304` still happens. OpenADR has no delta sync, so a `304` is the difference between a kilobyte and a
+megabyte per client per poll.
 
 The tag is computed over the **rendered, privacy-filtered** body, so two readers with different
 visibility of the same URL get different tags. A shared tag would let one reader validate another's
@@ -402,5 +394,5 @@ commits rather than on a poll interval.
 write requires one, so the VTN is read-only by construction rather than by configuration. Put a CDN
 in front of it and the `ETag`s do the rest.
 
-TLS termination is the deployment's job — a reverse proxy or a load balancer. The binary does not
-speak TLS itself.
+Terminate TLS at a reverse proxy or load balancer, or serve it directly with `--tls-cert` and
+`--tls-key` (feature `tls`).

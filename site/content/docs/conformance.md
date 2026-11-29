@@ -104,7 +104,7 @@ run, and the report says so on every line.
 
 ## What it checks
 
-Forty-eight checks, in the order they run — discovery first, because a VTN that fails those will
+Fifty-two checks, in the order they run — discovery first, because a VTN that fails those will
 fail everything else for the same reason.
 
 - **Discovery** — `/auth/server` answers without credentials; `/notifiers` carries the `WEBHOOK`
@@ -151,7 +151,7 @@ fail everything else for the same reason.
 
 ## A suite that cannot fail is not a suite
 
-Forty-eight checks that all returned `pass` unconditionally would also pass against this VTN. So the
+Checks that all returned `pass` unconditionally would also pass against this VTN. So the
 suite is also run against **deliberately broken** ones: a table of faults — a switch on the VTN, or a
 proxy rewriting the request, status, headers or JSON body — each naming exactly the checks that must
 catch it.
@@ -172,9 +172,6 @@ is correct; it does not tell you whether it has any data.
 
 So every check seeds what it is about: `targets-accept-both-forms` creates two differently-targeted
 events, and the ownership checks plant an object belonging to somebody else.
-
-Self-agreement is the mistake this page exists to prevent, and building the instrument is not an
-exemption from it.
 
 ## Sharing the result
 
@@ -197,9 +194,9 @@ reported as *not measured* and exits `2`. A connection that fails is a skip, nev
 
 {% raw %}
 ```yaml
-- uses: hupe1980/openadr@v0.11.0
+- uses: hupe1980/openadr@v0.11.1
   with:
-    version: v0.11.0
+    version: v0.11.1
     url: http://localhost:3000/openadr3/3.1.0
     bl-client: bl-1:${{ secrets.BL_SECRET }}
     ven-client: ven-1:${{ secrets.VEN_SECRET }}
@@ -248,12 +245,9 @@ $ OPENADR_PEER_IMAGE='ghcr.io/openleadr/openleadr-rs@sha256:<digest>' OPENADR_IN
 
 Omit `OPENADR_PEER_IMAGE` to use the default peer tag. Omit `OPENADR_INTEROP_JSON` to print the findings in the terminal.
 
-The disagreements it has surfaced are the kind worth a pull request on either side: a
+The disagreements it surfaces are worth a pull request on either side: a
 `GET /notifiers` with no `WEBHOOK` key, the `P9999Y` infinity sentinel returned with a different wire spelling, an
-`intervalPeriod` without `start` refused, a token endpoint without `Cache-Control: no-store`. It has
-found defects here too — a sentinel recognised by spelling rather than by value, and a check that
-filed this project's choice as the specification's requirement. Both are fixed; the second is why
-recommended and extension checks are separate severities.
+`intervalPeriod` without `start` refused, a token endpoint without `Cache-Control: no-store`.
 
 ## If you run it
 

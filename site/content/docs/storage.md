@@ -24,9 +24,8 @@ Anything that is not a `postgres://` or `postgresql://` URL is a SQLite file pat
 
 ## Choosing
 
-**SQLite is the deployment with no competition.** A site controller, a pilot, a home gateway: one
-binary and one file, no cluster, no operator. The reference Rust implementation is PostgreSQL-only
-and refuses to compile otherwise, so that deployment had nowhere to go.
+**SQLite is the single-binary deployment.** A site controller, a pilot, a home gateway: one binary
+and one file, no cluster, no operator.
 
 **PostgreSQL is what a utility-scale VTN wants**, and the notification queue is where the difference
 becomes concrete rather than a preference. SQLite takes a database-wide write lock. A single
@@ -79,7 +78,7 @@ would put interval arithmetic inside the storage layer where SQL cannot follow.
 **Timestamps are stored fixed-width**, nine fractional digits, always. `Timestamp`'s own `Display`
 prints the fewest digits it needs, so a timestamp half a second past the minute is `…:00.5Z` and one
 at 0.55 seconds is `…:00.55Z` — and compared as text the *longer* one sorts first, because `5` is
-below `Z` in ASCII. Two objects created 50 ms apart came back in the wrong order. Every collection is
+below `Z` in ASCII. Every collection is
 ordered by `(created_at, id)` precisely so that offset pagination is repeatable, so a comparison that
 is wrong for sub-second differences breaks exactly that, silently.
 
@@ -166,12 +165,9 @@ The other two are the [subscriber circuit breaker](@/docs/notifications.md) — 
 decides when an endpoint has stopped answering, and the reset behind
 `POST /admin/outbox/retry`.
 
-**And a suite bounds only the divergences it names.** A behaviour nobody writes down is one no
-backend has to have, and the gap is silent: every backend passes everything it was asked. One
-backend once let any authenticated VEN read every subscription in the VTN, `bearerToken` included,
-simply because no behaviour said otherwise. Growing the suite is not maintenance; it is the
-coverage — which is why the count above is checked by `cargo xtask check-suite` rather than aspired
-to.
+**A suite bounds only the divergences it names.** A behaviour nobody writes down is one no backend
+has to have, and every backend still passes. `cargo xtask check-suite` fails on a behaviour left out
+of the list.
 
 The PostgreSQL run starts its own container when no server is configured, so an ordinary
 `cargo test` exercises all three backends. `OPENADR_TEST_POSTGRES` points it at one you already

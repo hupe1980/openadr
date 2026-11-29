@@ -34,7 +34,7 @@ explicitly delegated to an API gateway and is not.
 
 ## Supported versions
 
-Pre-1.0: fixes land on `main` and in the next release. There are no maintained release branches yet.
+Pre-1.0: fixes land on `main` and in the next release. There are no maintained release branches.
 
 ## Scope
 

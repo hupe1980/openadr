@@ -50,8 +50,8 @@ $ cargo install openadr --features vtn,client,internal-auth,sqlite
 ```
 
 Those features are the "one binary, one file" build: the server, its own OAuth2 token endpoint,
-SQLite storage and the client commands. Other combinations are on the
-[status page](@/docs/status.md); the crate compiles down to just the wire model and domain core if
+SQLite storage and the client commands. Other combinations are in the
+[feature matrix](@/docs/embedding.md#the-feature-matrix); the crate compiles down to just the wire model and domain core if
 that is all you need.
 
 ### Start a VTN

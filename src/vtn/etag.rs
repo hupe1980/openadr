@@ -190,6 +190,9 @@ mod tests {
         let tag = entity_tag(b"body");
         assert!(tag.starts_with('"') && tag.ends_with('"'));
         assert_eq!(tag.len(), 34);
+        // Pinned against Python's `hashlib`: a crypto upgrade must not invalidate every cached
+        // validator (rustcrypto-011/SR-001).
+        assert_eq!(entity_tag(b"{}"), "\"44136fa355b3678a1146ad16f7e8649e\"");
     }
 
     #[test]

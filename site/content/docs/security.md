@@ -188,8 +188,8 @@ Stated plainly, because a reader who assumes otherwise will not configure it:
 - **Broker ACLs** must be pointed at the callback endpoints; the VTN answers them but cannot install
   them.
 - **A key-management service.** `--storage-key` takes the key; where it comes from, how it is
-  rotated and who may read it are yours. Rotation today means re-writing the subscriptions under the
-  new key, which is a `PUT` per subscription rather than a supported operation.
+  rotated and who may read it are yours. Rotating it means re-writing each subscription under the new
+  key, a `PUT` per subscription; there is no rotation operation.
 - **Certification.** Nothing here has been through the Alliance test tool.
   [Status](@/docs/status.md) is the full list.
 
