@@ -1,0 +1,3093 @@
+---
+openapi: 3.0.0
+info:
+  title: OpenADR 3 API
+  version: 1.1.0
+  description: |
+    The OpenADR 3 API supports energy retailer to energy customer Demand Response programs.
+    See OpenADR 3 User Guide and Definitions for detailed descriptions of usage.
+    The API includes the following capabilities and operations:
+
+    __Manage programs:__
+
+    * Create/Update/Delete a program
+    * Search programs
+
+    __Manage events:__
+
+    * Create/Update/Delete an event
+    * Search events
+
+    __Manage reports:__
+
+    * Create/Update/Delete a report
+    * Search reports
+
+    __Manage subscriptions:__
+
+    * Create/Update/Delete subscriptions to programs, events, and reports
+    * Search subscriptions
+    * Subscriptions allows clients to register a callback URL (webhook), or to select the
+      WebSocket mechanism, to be notified on the change of state of a resource
+
+    __Manage vens:__
+
+    * Create/Update/Delete vens
+    * Search vens
+    * A ven object represents a VEN client
+
+    __Manage resources:__
+
+    * Create/Update/Delete resources
+    * Search resources
+    * resources represent systems or devices managed by a VEN client and are associated with a ven object
+
+    __List notifiers:__
+
+    * List all notification protocols, and for each notifier, usage details
+
+    __List MQTT notifier object topic names:__
+
+    * List all MQTT broker topic names for an object and the operations upon the object
+
+    __WebSocket notifier:__
+
+    * Upgrade an HTTP connection to a WebSocket connection for receiving notifications
+
+    __Manage tokens:__
+
+    * Obtain an access token
+    * This endpoint is provided as a convenience and may be neglected in a commercial implementation
+  contact:
+    email: info@openadr.org
+  license:
+    name: Apache 2.0
+    url: 'http://www.apache.org/licenses/LICENSE-2.0.html'
+tags:
+  - name: programs
+    description: Demand response programs
+  - name: reports
+    description: Reports
+  - name: events
+    description: Events
+  - name: subscriptions
+    description: Subscriptions (webhook and WebSocket notification)
+  - name: vens
+    description: Virtual end nodes
+  - name: resources
+    description: VEN resources
+  - name: Auth
+    description: Authorization server and token endpoints
+  - name: notifiers
+    description: Notification bindings (e.g. webhooks, MQTT, WebSocket)
+  - name: WebSocket_notifier
+    description: WebSocket notifier connection upgrade
+  - name: MQTT_notifier
+    description: MQTT notifier topic listings
+paths:
+  /programs:
+    get:
+      tags:
+        - programs
+      summary: searches all programs
+      operationId: searchAllPrograms
+      description: |
+        List all programs known to the server.
+        - May filter results by targets params.
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_targets]
+        # bearerAuth added here and elsewhere to support RI /ui service. See RI README for description of /ui
+        - bearerAuth: []
+      parameters:
+        - name: programName
+          in: query
+          schema:
+            $ref: '#/components/schemas/programName'
+          required: false
+          description: |
+            Filter results to the program with this programName.
+            Because programName is unique per VTN instance, at most one program will be returned.
+          example: PROGRAM_0999
+        - name: targets
+          in: query
+          description: Indicates targets
+          required: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/target'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 50
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/program'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - programs
+      summary: create a program
+      operationId: createProgram
+      description: Create a new program in the server.
+      security:
+        - oAuth2ClientCredentials: [write_programs]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/programRequest'
+        description: program item to add.
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/program'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /programs/{programID}:
+    parameters:
+      - name: programID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: Object ID of the program object.
+    get:
+      tags:
+        - programs
+      summary: searches programs by program ID
+      operationId: searchProgramByProgramId
+      description: Fetch the program specified by the `programID` in path.
+      security:
+        - oAuth2ClientCredentials: [read_targets]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/program'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - programs
+      summary: update a program
+      operationId: updateProgram
+      description: Update an existing program with the `programID` in path.
+      security:
+        - oAuth2ClientCredentials: [write_programs]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/programRequest'
+        description: program item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/program'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - programs
+      summary: delete a program
+      operationId: deleteProgram
+      description: Delete an existing program with the `programID` in path.
+      security:
+        - oAuth2ClientCredentials: [write_programs]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/program'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /reports:
+    get:
+      tags:
+        - reports
+      summary: searches all reports
+      operationId: searchAllReports
+      description: |
+        List all reports known to the server.
+        - May filter results by `programID`, `eventID`, and `clientName` as query param.
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      parameters:
+        - name: programID
+          in: query
+          schema:
+            $ref: '#/components/schemas/objectID'
+          required: false
+          description: filter results to reports with `programID`.
+          example: program-999
+        - name: eventID
+          in: query
+          schema:
+            $ref: '#/components/schemas/objectID'
+          required: false
+          description: filter results to reports with `eventID`.
+          example: event-999
+        - name: clientName
+          in: query
+          schema:
+            $ref: '#/components/schemas/clientName'
+          required: false
+          description: filter results to reports with `clientName`.
+          example: '999'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 50
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/report'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - reports
+      summary: add a report
+      operationId: createReport
+      description: Create a new report in the server.
+      security:
+        - oAuth2ClientCredentials: [write_reports]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/reportRequest'
+        description: report item to add.
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/report'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /reports/{reportID}:
+    parameters:
+      - name: reportID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: object ID of a report.
+    get:
+      tags:
+        - reports
+      summary: searches reports by reportID
+      operationId: searchReportsByReportID
+      description: Fetch the report specified by the `reportID` in path.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/report'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - reports
+      summary: update a report
+      operationId: updateReport
+      description: Update the report specified by the reportID in path.
+      security:
+        - oAuth2ClientCredentials: [write_reports]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/reportRequest'
+        description: Report item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/report'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - reports
+      summary: delete a report
+      operationId: deleteReport
+      description: Delete the report specified by the reportID in path.
+      security:
+        - oAuth2ClientCredentials: [delete_reports]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/report'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /events:
+    get:
+      tags:
+        - events
+      summary: searches all events
+      operationId: searchAllEvents
+      description: |
+        List all events known to the server.
+        - May filter results by programID query param.
+        - May filter results by targets params.
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_targets]
+        - bearerAuth: []
+      parameters:
+        - name: programID
+          in: query
+          schema:
+            $ref: '#/components/schemas/objectID'
+          required: false
+          description: filter results to events with `programID`.
+          example: program-999
+        - name: targets
+          in: query
+          description: Indicates targets
+          required: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/target'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 50
+        - name: active
+          in: query
+          description: ignore events that have transpired.
+          required: false
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/event'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - events
+      summary: create an event
+      operationId: createEvent
+      description: Create a new event in the server.
+      security:
+        - oAuth2ClientCredentials: [write_events]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/eventRequest'
+        description: Event item to add.
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/event'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /events/{eventID}:
+    parameters:
+      - name: eventID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        description: object ID of event.
+        required: true
+    get:
+      tags:
+        - events
+      summary: search events by ID
+      operationId: searchEventsByID
+      description: Fetch event associated with the eventID in path.
+      security:
+        - oAuth2ClientCredentials: [read_targets]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/event'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - events
+      summary: update an event
+      operationId: updateEvent
+      description: Update the event specified by the eventID in path.
+      security:
+        - oAuth2ClientCredentials: [write_events]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/eventRequest'
+        description: event item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/event'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - events
+      summary: delete an event
+      operationId: deleteEvent
+      description: Delete the event specified by the eventID in path.
+      security:
+        - oAuth2ClientCredentials: [write_events]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/event'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /subscriptions:
+    get:
+      tags:
+        - subscriptions
+      summary: search subscriptions
+      operationId: searchSubscriptions
+      description: |
+        List all subscriptions.
+        - May filter results by programID and clientName as query params.
+        - May filter results by objects as query param (see objectTypes schema).
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      parameters:
+        - name: programID
+          in: query
+          schema:
+            $ref: '#/components/schemas/objectID'
+          description: filter results to subscriptions with programID.
+          required: false
+        - name: clientName
+          in: query
+          schema:
+            $ref: '#/components/schemas/clientName'
+          description: filter results to subscriptions with clientName.
+          required: false
+        - name: objects
+          in: query
+          description: list of objects to subscribe to.
+          required: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/objectTypes'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            type: integer
+            format: int32
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            default: 50
+            type: integer
+            format: int32
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/subscription'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - subscriptions
+      summary: create subscription
+      operationId: createSubscription
+      description: Create a new subscription.
+      security:
+        - oAuth2ClientCredentials: [write_subscriptions]
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/subscriptionRequest'
+      callbacks:  # Callback definition
+        notifyEvent:  # callback Event name
+          '{$request.body#/callbackUrl}':  # The callback URL. Refers to the passed URL
+            post:
+              summary: Sending the notification to the receiver (WEBHOOK mechanism)
+              description: |
+                Applies to objectOperations entries whose mechanism is WEBHOOK.
+                Notifications for entries whose mechanism is WEBSOCKET are
+                delivered over the connection established at GET /notifiers/ws.
+              security:
+                - {}
+              requestBody:  # Contents of the callback message
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      $ref: '#/components/schemas/notification'
+              responses:  # Expected responses to the callback message
+                '200':
+                  description: Your server returns this code if it accepts the callback.
+                '400':
+                  $ref: '#/components/responses/badRequest'
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/subscription'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /subscriptions/{subscriptionID}:
+    parameters:
+      - name: subscriptionID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        description: object ID of the associated subscription.
+        required: true
+    get:
+      tags:
+        - subscriptions
+      summary: search subscriptions by ID
+      operationId: searchSubscriptionByID
+      description: Return the subscription specified by `subscriptionID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/subscription'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - subscriptions
+      summary: update  subscription
+      operationId: updateSubscription
+      description: Update the subscription specified by `subscriptionID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_subscriptions]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/subscriptionRequest'
+        description: subscription item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/subscription'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - subscriptions
+      summary: delete  subscription
+      operationId: deleteSubscription
+      description: Delete the subscription specified by `subscriptionID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_subscriptions]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/subscription'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /vens:
+    get:
+      tags:
+        - vens
+      summary: search vens
+      operationId: searchVens
+      description: |
+        List all vens.
+        - May filter results by venName as query param.
+        - May filter results by targets params.
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      parameters:
+        - name: venName
+          in: query
+          description: Indicates ven objects with `venName`
+          required: false
+          schema:
+            $ref: '#/components/schemas/venName'
+        - name: targets
+          in: query
+          description: Indicates targets
+          required: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/target'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            type: integer
+            format: int32
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            default: 50
+            type: integer
+            format: int32
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ven'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - vens
+      summary: create ven
+      operationId: createVen
+      description: Create a new ven.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/venRequest'
+            examples:
+              bl:
+                $ref: '#/components/examples/venRequestBl'
+              ven:
+                $ref: '#/components/examples/venRequestVen'
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ven'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /vens/{venID}:
+    parameters:
+      - name: venID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        description: object ID of ven.
+        required: true
+    get:
+      tags:
+        - vens
+      summary: search vens by ID
+      operationId: searchVenByID
+      description: Return the ven specified by `venID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ven'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - vens
+      summary: update  ven
+      operationId: updateVen
+      description: Update the ven specified by `venID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/venRequest'
+            examples:
+              bl:
+                $ref: '#/components/examples/venRequestBl'
+              ven:
+                $ref: '#/components/examples/venRequestVen'
+        description: ven item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ven'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - vens
+      summary: delete  ven
+      operationId: deleteVen
+      description: Delete the ven specified by `venID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ven'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /resources:
+    get:
+      tags:
+        - resources
+      summary: search ven resources
+      operationId: searchVenResources
+      description: |
+        List all ven resources associated with ven with specified `venID`.
+        - May filter results by `resourceName` as query params.
+        - May filter results by targets params.
+        - Use skip and pagination query params to limit response size.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      parameters:
+        - name: resourceName
+          in: query
+          description: Indicates resource objects with `resourceName`
+          required: false
+          schema:
+            $ref: '#/components/schemas/resourceName'
+        - name: venID
+          in: query
+          description: Indicates resource objects with `venID`
+          required: false
+          schema:
+            $ref: '#/components/schemas/objectID'
+        - name: targets
+          in: query
+          description: Indicates targets
+          required: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/target'
+        - name: skip
+          in: query
+          description: number of records to skip for pagination.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            type: integer
+            format: int32
+        - name: limit
+          in: query
+          description: maximum number of records to return. VTN caps this to its own maximum page size.
+          required: false
+          style: form
+          explode: true
+          schema:
+            minimum: 0
+            default: 50
+            type: integer
+            format: int32
+      responses:
+        '200':
+          description: OK.
+          headers:
+            Link:
+              $ref: '#/components/headers/link'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/resource'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    post:
+      tags:
+        - resources
+      summary: create resource
+      operationId: createResource
+      description: Create a new resource.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/resourceRequest'
+            examples:
+              bl:
+                $ref: '#/components/examples/resourceRequestBl'
+              ven:
+                $ref: '#/components/examples/resourceRequestVen'
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/resource'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /resources/{resourceID}:
+    parameters:
+      - name: resourceID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        description: object ID of the resource.
+        required: true
+    get:
+      tags:
+        - resources
+      summary: search ven resources by ID
+      operationId: searchVenResourceByID
+      description: Return the ven resource specified by `venID` and `resourceID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/resource'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    put:
+      tags:
+        - resources
+      summary: update  ven resource
+      operationId: updateVenResource
+      description: Update the ven resource specified by `venID` and `resourceID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/resourceRequest'
+            examples:
+              bl:
+                $ref: '#/components/examples/resourceRequestBl'
+              ven:
+                $ref: '#/components/examples/resourceRequestVen'
+        description: resource item to update.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/resource'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '409':
+          $ref: '#/components/responses/conflict'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+    delete:
+      tags:
+        - resources
+      summary: delete  ven resource
+      operationId: deleteVenResource
+      description: Delete the ven resource specified by `venID` and `resourceID` specified in path.
+      security:
+        - oAuth2ClientCredentials: [write_vens]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/resource'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /auth/server:
+    get:
+      tags:
+        - Auth
+      summary: fetch server info
+      security:
+        - {}
+      operationId: getAuthServerInfo
+      description: Return the URL of the token endpoint.
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/authServerInfo'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /auth/token:  # this is an optional endpoint
+    post:
+      tags:
+        - Auth
+      summary: fetch a token
+      security:
+        - {}
+      operationId: fetchToken
+      description: Return an access token based on clientID and clientSecret.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/clientCredentialRequest'
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/clientCredentialResponse'
+        '400':
+          $ref: '#/components/responses/badRequestOAuth'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+        '501':
+          $ref: '#/components/responses/notImplemented'
+  /notifiers:
+    get:
+      tags:
+        - notifiers
+      summary: List all notifier bindings
+      operationId: listAllNotifiers
+      description: List all notifier bindings supported by the server.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/notifiersResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+  /notifiers/ws:
+    get:
+      tags:
+        - WebSocket_notifier
+      summary: Upgrade to WebSocket for receiving notifications
+      operationId: upgradeToWebSocket
+      description: |
+        Upgrade an HTTP connection to a WebSocket connection for receiving
+        notifications. The upgrade is requested per RFC 6455 over WSS, and is
+        authenticated with the OAuth2 bearer token provided in the request.
+        The VTN pushes notifications over the WebSocket for subscriptions
+        created with mechanism WEBSOCKET.
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '101':
+          description: Switching Protocols. WebSocket connection established.
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+  /notifiers/mqtt/topics/programs:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT notifier topic names for operations on programs.
+      description: List all MQTT notifier topic names for operations on programs.
+      operationId: listAllMqttNotifierTopicsPrograms
+      security:
+        - oAuth2ClientCredentials: [read_all]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/programs/{programID}:
+    parameters:
+      - name: programID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: '`objectID` of the program object'
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on a program.
+      description: List all MQTT binding topic names for operations on a program.
+      operationId: listAllMqttNotifierTopicsProgram
+      security:
+        - oAuth2ClientCredentials: [read_all]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/events:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on all events.
+      description: List all MQTT binding topic names for operations on all events.
+      operationId: listAllMqttNotifierTopicsEvents
+      security:
+        - oAuth2ClientCredentials: [read_bl]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/programs/{programID}/events:
+    parameters:
+      - name: programID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: Object ID of the program object
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on events for a program.
+      description: List all MQTT binding topic names for operations on events for a program.
+      operationId: listAllMqttNotifierTopicsProgramEvents
+      security:
+        - oAuth2ClientCredentials: [read_all]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/reports:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on all reports.
+      description: List all MQTT binding topic names for operations on all reports.
+      operationId: listAllMqttNotifierTopicsReports
+      security:
+        - oAuth2ClientCredentials: [read_bl]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/subscriptions:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on all subscriptions.
+      description: List all MQTT binding topic names for operations on all subscriptions.
+      operationId: listAllMqttNotifierTopicsSubscriptions
+      security:
+        - oAuth2ClientCredentials: [read_bl]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/vens:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on vens.
+      description: List all MQTT binding topic names for operations on vens.
+      operationId: listAllMqttNotifierTopicsVens
+      security:
+        - oAuth2ClientCredentials: [read_bl]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/vens/{venID}:
+    parameters:
+      - name: venID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: '`venID` of the vens object'
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on a ven.
+      description: List all MQTT binding topic names for operations on a ven.
+      operationId: listAllMqttNotifierTopicsVen
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/resources:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on resources.
+      description: List all MQTT binding topic names for operations on resources.
+      operationId: listAllMqttNotifierTopicsResources
+      security:
+        - oAuth2ClientCredentials: [read_bl]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/vens/{venID}/events:
+    parameters:
+      - name: venID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: 'object ID of the ven object'
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on events targeted for a ven.
+      description: List all MQTT binding topic names for operations on events targated for a ven.
+      operationId: listAllMqttNotifierTopicsVenEvents
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/vens/{venID}/programs:
+    parameters:
+      - name: venID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: 'object ID of the ven object'
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on programs targeted for a ven.
+      description: List all MQTT binding topic names for operations on programs targeted for a ven.
+      operationId: listAllMqttNotifierTopicsVenPrograms
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/vens/{venID}/resources:
+    parameters:
+      - name: venID
+        in: path
+        schema:
+          $ref: '#/components/schemas/objectID'
+        required: true
+        description: 'object ID of the ven object'
+    get:
+      tags:
+        - MQTT_notifier
+      summary: List all MQTT binding topic names for operations on resources for a ven.
+      description: List all MQTT binding topic names for operations on resources for a ven.
+      operationId: listAllMqttNotifierTopicsVenResources
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+  /notifiers/mqtt/topics/upload/report:
+    get:
+      tags:
+        - MQTT_notifier
+      summary: |
+        List all MQTT notifier topic names for uploading reports
+      description: |
+        List all MQTT notifier topic names for uploading reports
+      operationId: listAllMqttNotifierTopicsUploadReport
+      security:
+        - oAuth2ClientCredentials: [read_ven_objects]
+        - bearerAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/notifiersTopicsResponse'
+        '400':
+          $ref: '#/components/responses/badRequest'
+        '401':
+          $ref: '#/components/responses/unauthorized'
+        '403':
+          $ref: '#/components/responses/forbidden'
+        '404':
+          $ref: '#/components/responses/notFound'
+        '500':
+          $ref: '#/components/responses/internalServerError'
+components:
+  headers:
+    link:
+      description: Links as defined in RFC 8288. See OpenADR 3 Definitions:Pagination.
+      schema:
+        type: string
+      example: '<https://vtn.example.com/openadr3/3.1.1/events?limit=50&cursor=eyJpZCI6IjQyIn0>; rel="next"'
+  examples:
+    venRequestBl:
+      summary: BL request
+      description: BL provides a clientID and can provide targets. See OpenADR 3 Definitions section Object Privacy.
+      value:
+        venName: VEN-999
+        clientID: 249rj49jiej
+        targets:
+          - group-1
+    venRequestVen:
+      summary: VEN request
+      description: >-
+        A VEN sends no clientID or targets. The VTN writes clientID from the request's token.
+        See OpenADR 3 Definitions section Object Privacy.
+      value:
+        venName: VEN-999
+    resourceRequestBl:
+      summary: BL request
+      description: BL can provide targets. See OpenADR 3 Definitions section Object Privacy.
+      value:
+        resourceName: RESOURCE-999
+        venID: object-999
+        targets:
+          - group-1
+    resourceRequestVen:
+      summary: VEN request
+      description: >-
+        A VEN sends no clientID, venID or targets. The VTN writes clientID and venID
+        from the request's token. See OpenADR 3 Definitions section Object Privacy.
+      value:
+        resourceName: RESOURCE-999
+  responses:
+    # 400
+    badRequest:
+      description: The request is malformed or invalid
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 400 OAuth token endpoint (RFC 6749)
+    badRequestOAuth:
+      description: OAuth 2.0 token error response (RFC 6749)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/authError'
+    # 401
+    unauthorized:
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 403
+    forbidden:
+      description: Forbidden
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 404
+    notFound:
+      description: The specified resource was not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 409
+    conflict:
+      description: Conflict. Could for example be a violation of a foreign key constraint
+        or of a unique constraint on a name or id.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 500
+    internalServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 501
+    notImplemented:
+      description: Not implemented
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/problem'
+    # 200 /notifiers/{notifierBinding}/topics/FOO
+    notifiersTopicsResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/notifierTopicsResponse'
+  schemas:
+    # examples are provided at the element level to aid readability and to support Reference Implementation UI
+    program:
+      type: object
+      description: Server provided representation of program
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/programRequest'
+    programRequest:
+      type: object
+      description: Client provided description of program
+      required:
+        - programName
+      properties:
+        programName:
+          type: string
+          description: Short name to uniquely identify program.
+          minLength: 1
+          maxLength: 128
+          example: ResTOU
+        intervalPeriod:
+          # The temporal span of the program, which could be years-long.
+          $ref: '#/components/schemas/intervalPeriod'
+        programDescriptions:
+          type: array
+          description: A list of programDescriptions
+          items:
+            $ref: '#/components/schemas/programDescription'
+          nullable: true
+          default: null
+        eventPayloadDescriptors:
+          type: array
+          description: A list of eventPayloadDescriptors.
+          items:
+            $ref: '#/components/schemas/eventPayloadDescriptor'
+          nullable: true
+          default: null
+        reportPayloadDescriptors:
+          type: array
+          description: A list of reportPayloadDescriptors.
+          items:
+            $ref: '#/components/schemas/reportPayloadDescriptor'
+          nullable: true
+          default: null
+        attributes:
+          type: array
+          description: A list of valuesMap objects describing attributes.
+          items:
+            $ref: '#/components/schemas/valuesMap'
+          nullable: true
+          default: null
+        targets:
+          type: array
+          description: A list of targets.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+        nestedTargets:
+          type: array
+          description: A list of target lists.
+          maxItems: 128
+          items:
+            type: array
+            description: A list of targets.
+            minItems: 1
+            maxItems: 128
+            items:
+              $ref: '#/components/schemas/target'
+          nullable: true
+    report:
+      type: object
+      description: Server provided representation of report
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/reportRequest'
+        - type: object
+          required:
+            - clientID
+          properties:
+            clientID:
+              $ref: '#/components/schemas/clientID'
+    reportRequest:
+      type: object
+      description: report object.
+      required:
+        - eventID
+        - clientName
+        - resources
+      properties:
+        eventID:
+          # ID attribute of the event object this report is associated with.
+          $ref: '#/components/schemas/objectID'
+        clientName:
+          # User generated identifier; may be VEN ID provisioned out-of-band.
+          $ref: '#/components/schemas/clientName'
+        reportName:
+          type: string
+          description: User defined string for use in debugging or User Interface.
+          example: Battery_usage_04112023
+          minLength: 1
+          maxLength: 128
+          nullable: true
+          default: null
+        payloadDescriptors:
+          # An optional list of objects that provide context to payload types.
+          type: array
+          description: A list of reportPayloadDescriptors.
+          items:
+            $ref: '#/components/schemas/reportPayloadDescriptor'
+          nullable: true
+          default: null
+        resources:
+          type: array
+          description: A list of objects containing report data for a set of resources.
+          items:
+            $ref: '#/components/schemas/reportResource'
+    event:
+      type: object
+      description: Server provided representation of event
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/eventRequest'
+    eventRequest:
+      type: object
+      description: |
+        Event object to communicate a Demand Response request to VEN.
+        If intervalPeriod is present, sets default start time and duration of intervals.
+      required:
+        - programID
+      properties:
+        programID:
+          # ID attribute of the program object this event is associated with.
+          $ref: '#/components/schemas/objectID'
+        eventName:
+          type: string
+          description: User defined string for use in debugging or User Interface.
+          example: price event 11-18-2022
+          minLength: 1
+          maxLength: 128
+          nullable: true
+          default: null
+        duration:
+          #  Optional duration of event. May be used to loop intervals. See User Guide.
+          $ref: '#/components/schemas/duration'
+        priority:
+          type: integer
+          minimum: 0
+          description: Relative priority of event. A lower number is a higher priority.
+          example: 0
+          nullable: true
+          default: null
+        attributes:
+          type: array
+          description: A list of valuesMap objects describing attributes.
+          items:
+            $ref: '#/components/schemas/valuesMap'
+          nullable: true
+          default: null
+        targets:
+          type: array
+          description: A list of targets.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+        nestedTargets:
+          type: array
+          description: A list of target lists.
+          maxItems: 128
+          items:
+            type: array
+            description: A list of targets.
+            minItems: 1
+            maxItems: 128
+            items:
+              $ref: '#/components/schemas/target'
+          nullable: true
+        reportDescriptors:
+          type: array
+          description: A list of reportDescriptor objects. Used to request reports from VEN.
+          items:
+            $ref: '#/components/schemas/reportDescriptor'
+          nullable: true
+          default: null
+        payloadDescriptors:
+          type: array
+          description: A list of payloadDescriptor objects.
+          items:
+            $ref: '#/components/schemas/eventPayloadDescriptor'
+          nullable: true
+          default: null
+        intervalPeriod:
+          # Defines default start and durations of intervals.
+          $ref: '#/components/schemas/intervalPeriod'
+        intervals:
+          type: array
+          description: A list of interval objects.
+          items:
+            $ref: '#/components/schemas/interval'
+    subscription:
+      type: object
+      description: Server provided representation of subscription
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/subscriptionRequest'
+        - type: object
+          required:
+            - clientID
+          properties:
+            clientID:
+              $ref: '#/components/schemas/clientID'
+    subscriptionRequest:
+      type: object
+      description: |
+        An object created by a client to receive notification of operations on objects.
+        Clients may subscribe to be notified when a type of object is:
+        - Created
+        - Updated
+        - Deleted
+      required:
+        - clientName
+        - objectOperations
+      properties:
+        clientName:
+          # User generated identifier, may be VEN identifier provisioned out-of-band.
+          $ref: '#/components/schemas/clientName'
+        programID:
+          # ID attribute of the program object this subscription is associated with.
+          $ref: '#/components/schemas/objectID'
+        objectOperations:
+          type: array
+          description: list of objects and operations to subscribe to.
+          items:
+            $ref: '#/components/schemas/objectOperation'
+        targets:
+          type: array
+          description: A list of targets.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+        nestedTargets:
+          type: array
+          description: A list of target lists.
+          maxItems: 128
+          items:
+            type: array
+            description: A list of targets.
+            minItems: 1
+            maxItems: 128
+            items:
+              $ref: '#/components/schemas/target'
+          nullable: true
+    ven:
+      type: object
+      description: Server provided representation of ven
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/venRequest'
+        - type: object
+          required:
+            - clientID
+    venRequest:
+      type: object
+      description: |
+        Client provided representation of ven.
+        Only BL provides clientID and targets. VEN clients do not use clientID or targets:
+        the VTN writes clientID from the request's token and responds with 403 to a VEN
+        request that includes clientID or non-empty targets.
+      required:
+        - venName
+      properties:
+        clientID:
+          description: >-
+            Provided by BL only; for a VEN request the VTN writes clientID from
+            the request's token and responds with 403 if the VEN sends it.
+          allOf:
+            - $ref: '#/components/schemas/clientID'
+        targets:
+          type: array
+          description: >-
+            A list of targets. Provided by BL only; the VTN responds with 403
+            to a VEN request that includes non-empty targets.
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+          default: null
+        venName:
+          $ref: '#/components/schemas/venName'
+        attributes:
+          type: array
+          description: A list of valuesMap objects describing attributes.
+          items:
+            $ref: '#/components/schemas/valuesMap'
+          nullable: true
+          default: null
+    resource:
+      type: object
+      description: Server provided representation of resource
+      allOf:
+        - $ref: '#/components/schemas/objectMetadata'
+        - $ref: '#/components/schemas/resourceRequest'
+        - type: object
+          required:
+            - venID
+    resourceRequest:
+      type: object
+      description: |
+        Client provided representation of ven resource.
+        Only BL provides clientID, venID and targets. VEN clients do not use them:
+        the VTN writes clientID and venID from the request's token and responds with 403
+        to a VEN request that includes clientID, venID or non-empty targets.
+      required:
+        - resourceName
+      properties:
+        clientID:
+          description: >-
+            Provided by BL only; for a VEN request the VTN writes clientID from
+            the request's token and responds with 403 if the VEN sends it.
+          allOf:
+            - $ref: '#/components/schemas/clientID'
+        targets:
+          type: array
+          description: >-
+            A list of targets. Provided by BL only; the VTN responds with 403
+            to a VEN request that includes non-empty targets.
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+        resourceName:
+          $ref: '#/components/schemas/resourceName'
+        venID:
+          description: >-
+            Provided by BL only; for a VEN request the VTN writes the venID of the
+            VEN's ven object and responds with 403 if the VEN sends it.
+          allOf:
+            - $ref: '#/components/schemas/objectID'
+        attributes:
+          type: array
+          description: A list of valuesMap objects describing attributes.
+          items:
+            $ref: '#/components/schemas/valuesMap'
+          nullable: true
+          default: null
+    objectMetadata:
+      type: object
+      description: Metadata common to all addressable objects. Values provided by VTN on object creation.
+      required:
+        - id
+        - createdDateTime
+        - modificationDateTime
+        - objectType
+      properties:
+        id:
+          # VTN provisioned on object creation.
+          $ref: '#/components/schemas/objectID'
+        createdDateTime:
+          #  VTN provisioned on object creation.
+          $ref: '#/components/schemas/dateTime'
+        modificationDateTime:
+          #  VTN provisioned on object modification.
+          $ref: '#/components/schemas/dateTime'
+        objectType:
+          # VTN provisioned on object creation.
+          $ref: '#/components/schemas/objectTypes'
+    interval:
+      type: object
+      description: |
+        An object defining a temporal window and a list of valuesMaps.
+        if intervalPeriod present may set temporal aspects of interval or override event.intervalPeriod.
+      required:
+        - id
+        - payloads
+      properties:
+        id:
+          type: integer
+          format: int32
+          description: A client generated number assigned an interval object. Not a sequence number.
+          example: 0
+        intervalPeriod:
+          # Defines start and duration of the interval.
+          $ref: '#/components/schemas/intervalPeriod'
+        payloads:
+          type: array
+          description: A list of valuesMap objects.
+          items:
+            $ref: '#/components/schemas/valuesMap'
+    intervalPeriod:
+      type: object
+      description: |
+        Defines temporal aspects of intervals.
+        - A start of `0001-01-01T00:00:00Z` may indicate 'now' (see User Guide).
+        - A duration of `P9999Y` may indicate infinity (see User Guide).
+        - A `randomizeStart` indicates absolute range of client applied offset to start (see User Guide).
+      properties:
+        start:
+          #  The start time of an interval or set of intervals.
+          $ref: '#/components/schemas/dateTime'
+        duration:
+          #  The duration of an interval or set of intervals.
+          $ref: '#/components/schemas/duration'
+        randomizeStart:
+          #  Indicates a randomization time that may be applied to start.
+          $ref: '#/components/schemas/duration'
+    valuesMap:
+      type: object
+      description: |
+        Represents one or more values associated with a type.
+
+        See OpenADR 3 Definitions:enumerations for description of usage.
+      required:
+        - type
+        - values
+      properties:
+        type:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: |
+            Indicates the nature of values.
+
+            See OpenADR 3 Definitions:enumerations for description of usage.
+          example: PRICE
+        values:
+          type: array
+          description: |
+            A list of data points. Most often a singular value such as a price.
+
+            Note strings have lower and upper bounds. JSON may be encoded as a string
+          example: [0.17]
+          items:
+            anyOf:
+              - type: number
+              - type: integer
+              - type: string
+                minLength: 0
+                maxLength: 8000
+              - type: boolean
+              - $ref: '#/components/schemas/point'
+    point:
+      type: object
+      description: A pair of floats typically used as a point on a 2 dimensional grid.
+      required:
+        - x
+        - y
+      properties:
+        x:
+          type: number
+          format: float
+          description: A value on an x axis.
+          example: 1.0
+        y:
+          type: number
+          format: float
+          description: A value on a y axis.
+          example: 2.0
+    eventPayloadDescriptor:
+      type: object
+      description: |
+        Contextual information used to interpret event `valuesMap` values.
+        E.g. a PRICE payload simply contains a price value, an
+        associated descriptor provides necessary context such as units and currency.
+      required:
+        - payloadType
+      properties:
+        payloadType:
+          type: string
+          description: |
+            Represents the nature of values.
+
+            See OpenADR 3 Definitions:enumerations for description of usage.
+          minLength: 1
+          maxLength: 128
+          example: PRICE
+        units:
+          $ref: '#/components/schemas/units'
+        currency:
+          type: string
+          description: Currency of price payload.
+          example: USD
+          minLength: 1
+          maxLength: 128
+          nullable: true
+          default: null
+        payloadLabel:
+          type: string
+          description: A string used to disambiguate the payload type if the payloadType value is not unique.
+          minLength: 1
+          maxLength: 128
+          example: PRICE_KWH
+        curveUnits:
+          $ref: "#/components/schemas/curveUnits"
+    reportPayloadDescriptor:
+      type: object
+      description: |
+        Contextual information used to interpret report payload values.
+        E.g. a USAGE payload simply contains a usage value, an
+        associated descriptor provides necessary context such as units and data quality.
+      required:
+        - payloadType
+      properties:
+        payloadType:
+          type: string
+          description: |
+            Represents the nature of values.
+
+            See OpenADR 3 Definitions:enumerations for description of usage.
+          minLength: 1
+          maxLength: 128
+          example: USAGE
+        readingType:
+          $ref: '#/components/schemas/readingType'
+        units:
+          $ref: '#/components/schemas/units'
+        accuracy:
+          type: number
+          format: float
+          description: A quantification of the accuracy of a set of payload values.
+          example: 0.0
+          nullable: true
+          default: null
+        confidence:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100
+          description: A quantification of the confidence in a set of payload values.
+          example: 100
+          nullable: true
+          default: null
+        payloadLabel:
+          type: string
+          description: A string used to disambiguate the payload type if the payloadType value is not unique.
+          minLength: 1
+          maxLength: 128
+          example: USAGE_DIRECT_READ_KWH
+    reportDescriptor:
+      type: object
+      description: An object that may be used to request a report from a `VEN`.
+      required:
+        - payloadType
+      properties:
+        payloadType:
+          type: string
+          description: |
+            Represents the nature of values.
+
+            See OpenADR 3 Definitions:enumerations for description of usage.
+          minLength: 1
+          maxLength: 128
+          example: USAGE
+        readingType:
+          $ref: '#/components/schemas/readingType'
+        units:
+          $ref: '#/components/schemas/units'
+        payloadLabel:
+          type: string
+          description: |
+            A string used to disambiguate the payload type if the payloadType value is not unique.
+            The VEN uses it as `payloadLabel` in the matching reportPayloadDescriptor
+            and as `type` of the corresponding payloads.
+          minLength: 1
+          maxLength: 128
+          example: USAGE_DIRECT_READ_KWH
+        targets:
+          type: array
+          description: A list of targets.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/target'
+          nullable: true
+        nestedTargets:
+          type: array
+          description: A list of target lists.
+          maxItems: 128
+          items:
+            type: array
+            description: A list of targets.
+            minItems: 1
+            maxItems: 128
+            items:
+              $ref: '#/components/schemas/target'
+          nullable: true
+        aggregate:
+          type: boolean
+          description: |
+            - `true`: Aggregate results from all targeted resources.
+            - `false`: Include results for each resource.
+          example: false
+          default: false
+        startInterval:
+          type: integer
+          format: int32
+          description: |
+            The interval on which to generate a report.
+            -1 indicates generate report at end of last interval.
+          example: -1
+          default: -1
+        numIntervals:
+          type: integer
+          format: int32
+          description: |
+            The number of intervals to include in a report.
+            -1 indicates that all intervals are to be included.
+          example: -1
+          default: -1
+        historical:
+          type: boolean
+          description: |
+            - `true`: Report on intervals preceding `startInterval`.
+            - `false`: Report on intervals following `startInterval` (e.g. forecast).
+          example: true
+          default: true
+        frequency:
+          type: integer
+          format: int32
+          description: |
+            Number of intervals that elapse between reports.
+            -1 indicates same as numIntervals.
+          example: -1
+          default: -1
+        repeat:
+          type: integer
+          format: int32
+          description: |
+            Number of times to repeat report.
+            - `1`: Generate one report.
+            - `-1`: Repeat indefinitely.
+          example: 1
+          default: 1
+        reportIntervals:
+          type: string
+          description: Indicates VEN report interval options (`INTERVALS`, `SUB_INTERVALS`,
+            `OPEN_INTERVALS`). See User Guide.
+          example: INTERVALS
+          enum: [INTERVALS, SUB_INTERVALS, OPEN_INTERVALS]
+          default: INTERVALS
+        conditions:
+          type: array
+          description: |
+            Represents a list of valuesMap objects defining the mathematical triggers under which
+            an ad-hoc report must be generated
+          items:
+            $ref: '#/components/schemas/valuesMap'
+    objectID:
+      type: string
+      pattern: '^[a-zA-Z0-9_-]*$'
+      minLength: 1
+      maxLength: 128
+      description: URL safe VTN assigned object ID.
+      example: object-999
+    clientID:
+      type: string
+      description: '`clientID` as provisioned by Auhtentication Service and associated with client''s bearer token.'
+      minLength: 1
+      maxLength: 128
+      example: 249rj49jiej
+    programName:
+      type: string
+      description: User generated identifier, programName is expected to be unique within the scope of a VTN.
+      minLength: 1
+      maxLength: 128
+      example: PROGRAM-999
+    venName:
+      type: string
+      description: User generated identifier, may be VEN identifier provisioned out-of-band.
+        `venName` is expected to be unique within the scope of a VTN.
+      minLength: 1
+      maxLength: 128
+      example: VEN-999
+    clientName:
+      type: string
+      description: User generated identifier, may be VEN identifier provisioned out-of-band.
+      minLength: 1
+      maxLength: 128
+      example: VEN-999
+    target:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: User generated target string.
+      example: group-1
+    resourceName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: User generated identifier. A value of `AGGREGATED_REPORT` indicates
+        an aggregation of more that one resource's data.
+      example: RESOURCE-999
+    units:
+      type: string
+      description: Units of measure.
+      example: KWH
+      nullable: true
+      default: null
+      minLength: 1
+      maxLength: 128  # this may be excessive
+    readingType:
+      type: string
+      description: |
+        Represents the type of reading.
+
+        See OpenADR 3 Definitions:enumerations for description of usage.
+        If absent, DIRECT_READ is assumed.
+      example: DIRECT_READ
+      minLength: 1
+      maxLength: 128
+      nullable: true
+      default: null
+    notification:
+      type: object
+      description: |
+        VTN generated object sent to the subscription `callbackUrl` (WEBHOOK mechanism)
+        or over the client's WebSocket connection (WEBSOCKET mechanism).
+      required:
+        - objectType
+        - operation
+        - object
+      properties:
+        objectType:
+          $ref: '#/components/schemas/objectTypes'
+        operation:
+          $ref: '#/components/schemas/operation'
+        object:
+          type: object
+          description: the object that is the subject of the notification.
+          oneOf:
+            - $ref: '#/components/schemas/program'
+            - $ref: '#/components/schemas/report'
+            - $ref: '#/components/schemas/event'
+            - $ref: '#/components/schemas/subscription'
+            - $ref: '#/components/schemas/ven'
+            - $ref: '#/components/schemas/resource'
+          discriminator:
+            propertyName: objectType
+            mapping:
+              PROGRAM: '#/components/schemas/program'
+              REPORT: '#/components/schemas/report'
+              EVENT: '#/components/schemas/event'
+              SUBSCRIPTION: '#/components/schemas/subscription'
+              VEN: '#/components/schemas/ven'
+              RESOURCE: '#/components/schemas/resource'
+          example:
+            id: object-999
+            objectType: PROGRAM
+            createdDateTime: '2023-06-15T09:30:00Z'
+            modificationDateTime: '2023-06-15T09:30:00Z'
+            programName: ResTOU
+    objectTypes:
+      type: string
+      description: Types of objects addressable through API.
+      example: EVENT
+      enum: [PROGRAM, EVENT, REPORT, SUBSCRIPTION, VEN, RESOURCE]
+    dateTime:
+      type: string
+      format: date-time
+      minLength: 20
+      maxLength: 25
+      description: datetime in RFC 3339 format. Time zone offset allowed but no fractional seconds
+      example: 2023-06-15T09:30:00Z
+    duration:
+      type: string
+      pattern: "^(-?)P(?=\\d|T\\d)(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)([DW]))?(?:T(?:(\\d+)H)?\
+        (?:(\\d+)M)?(?:(\\d+(?:\\.\\d+)?)S)?)?$"
+      description: duration in ISO 8601 format
+      example: PT1H
+      nullable: true
+      default: null
+    clientCredentialRequest:
+      type: object
+      description: Body of POST request to /auth/token. Note snake case per https://www.rfc-editor.org/rfc/rfc6749.
+      required:
+        - grant_type
+        - client_id
+        - client_secret
+      properties:
+        grant_type:
+          type: string
+          description: OAuth2 grant type, must be 'client_credentials'
+          example: client_credentials
+          enum: [client_credentials]
+        client_id:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: client ID to exchange for bearer token.
+          example: ven_client_99
+        client_secret:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: client secret to exchange for bearer token.
+          example: ven_secret_99
+        scope:
+          type: string
+          minLength: 0
+          maxLength: 4096
+          description: application defined scope.
+          example: read_all
+    clientCredentialResponse:
+      type: object
+      description: Body response from /auth/token. Note snake case per https://www.rfc-editor.org/rfc/rfc6749.
+      required:
+        - access_token
+        - token_type
+      properties:
+        access_token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: access token provided by Authorization service
+          example: MTQ0NjJkZmQ5OTM2NDE1ZTZjNGZmZjI3
+        token_type:
+          type: string
+          description: token type, must be Bearer.
+          example: Bearer
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          description: expiration period in seconds.
+          example: 3600
+        refresh_token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: refresh token provided by Authorization service
+          example: IwOGYzYTlmM2YxOTQ5MGE3YmNmMDFkNTVk
+        scope:
+          type: string
+          minLength: 0
+          maxLength: 4096
+          description: application defined scope.
+          example: read_all
+    authError:
+      type: object
+      description: error response on HTTP 400 or 401 from auth/token per https://www.rfc-editor.org/rfc/rfc6749
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: |
+            As described in [rfc6749](https://www.rfc-editor.org/rfc/rfc6749):
+
+            - **invalid_request** - The request is missing a parameter so the server can’t proceed.
+              May also be returned if the request includes an unsupported parameter or repeats a parameter.
+            - **invalid_client** - Client authentication failed, e.g. invalid client ID or secret.
+              Send an HTTP 401 response in this case.
+            - **invalid_grant** - The authorization code (or user’s password for the password grant type) is
+              invalid or expired. Also returned if the redirect URL in the authorization grant does not match
+              the URL provided in this access token request.
+            - **invalid_scope** - For access token requests that include a scope (password or
+              client_credentials grants), this error indicates an invalid scope value in the request.
+            - **unauthorized_client** - This client is not authorized to use the requested grant type.
+            - **unsupported_grant_type** - The authorization server doesn’t recognize the requested grant type.
+              Unknown grant types also use this code rather than invalid_request.
+          example: invalid_request
+          enum:
+            [
+              invalid_request,
+              invalid_client,
+              invalid_grant,
+              invalid_scope,
+              unauthorized_client,
+              unsupported_grant_type,
+            ]
+        error_description:
+          type: string
+          description: Should be a sentence or two at most describing the circumstance of the error
+          minLength: 1
+          maxLength: 256
+          example: Request was missing the 'client_id' parameter.
+        error_uri:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: Optional reference to more detailed error description
+          example: 'https://example.com/docs/oauth-errors'
+    authServerInfo:
+      type: object
+      required:
+        - tokenURL
+      properties:
+        tokenURL:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: URL of the token endpoint.
+    problem:
+      type: object
+      description: Reusable error response. From https://opensource.zalando.com/problem/schema.yaml.
+      properties:
+        type:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: |
+            An absolute URI that identifies the problem type.
+            When dereferenced, it SHOULD provide human-readable documentation for the problem type
+            (e.g., using HTML).
+          default: 'about:blank'
+          example: 'https://zalando.github.io/problem/constraint-violation'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: |
+            A short, summary of the problem type. Written in english and readable
+            for engineers (usually not suited for non technical stakeholders and
+            not localized); example: Service Unavailable.
+        status:
+          type: integer
+          format: int32
+          description: |
+            The HTTP status code generated by the origin server for this occurrence
+            of the problem.
+          minimum: 100
+          maximum: 600
+          exclusiveMaximum: true
+          example: 503
+        detail:
+          type: string
+          description: |
+            A human readable explanation specific to this occurrence of the
+            problem.
+          minLength: 1
+          maxLength: 256
+          example: Connection to database timed out
+        instance:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: |
+            An absolute URI that identifies the specific occurrence of the problem.
+            It may or may not yield further information if dereferenced.
+    notifiersResponse:
+      type: object
+      description: Provides details of each notifier binding supported
+      required:
+        - WEBHOOK
+      properties:
+        WEBHOOK:
+          type: boolean
+          description: 'Currently MUST be true'
+          example: true
+        WEBSOCKET:
+          type: boolean
+          description: 'true if VTN supports WebSocket notifier binding'
+          example: true
+        MQTT:
+          $ref: '#/components/schemas/mqttNotifierBindingObject'
+    mqttNotifierBindingObject:
+      type: object
+      description: Details of MQTT binding for messaging protocol support
+      required:
+        - URIS
+        - serialization
+        - authentication
+      properties:
+        URIS:
+          type: array
+          items:
+            type: string
+            format: uri
+            minLength: 2
+            maxLength: 8000
+            description: URIs for connection to MQTT broker
+            example: 'mqtts://broker.vtn.company.com'
+        serialization:
+          type: string
+          description: Currently always JSON, perhaps other formats supported in future
+          enum: [JSON]
+        authentication:
+          oneOf:
+            - $ref: '#/components/schemas/mqttNotifierAuthenticationAnonymous'
+            - $ref: '#/components/schemas/mqttNotifierAuthenticationOauth2BearerToken'
+            - $ref: '#/components/schemas/mqttNotifierAuthenticationCertificate'
+          description: Authentication method supported for connection to MQTT broker
+        upstreamSupported:
+          type: boolean
+          description: Indicates whether VTN allows clients to publish notifications
+          example: false
+    # Surpress oas3-unused-component error, see .spectral.yaml
+    mqttUploadRequest:
+      type: object
+      required: [objectType, operation, object]
+      properties:
+        objectType:
+          $ref: '#/components/schemas/objectTypes'
+        operation:
+          type: string
+          enum: [POST, PUT, DELETE]
+        object:
+          oneOf:
+            - $ref: '#/components/schemas/reportRequest'
+    mqttNotifierAuthenticationAnonymous:
+      type: object
+      description: MQTT broker anonymous authentication details
+      required:
+        - method
+      properties:
+        method:
+          type: string
+          enum: [ANONYMOUS]
+          description: Specifies anonymous authentication
+    mqttNotifierAuthenticationOauth2BearerToken:
+      type: object
+      description: MQTT broker OAuth2 Bearer Token authentication details
+      required:
+        - method
+        - username
+      properties:
+        method:
+          type: string
+          enum: [OAUTH2_BEARER_TOKEN]
+          description: |
+            Specifies OAuth2 bearer token authentication.
+            Use token as password and specified username as username.
+        username:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 'Either the distinguished string `{clientID}`, or any other literal string'
+    mqttNotifierAuthenticationCertificate:
+      type: object
+      description: MQTT broker mTLS client certificate authentication details
+      required:
+        - method
+        - caCert
+        - clientCert
+        - clientKey
+      properties:
+        method:
+          type: string
+          enum: [CERTIFICATE]
+          description: Specifies certificate authentication
+        caCert:
+          type: string
+          minLength: 2
+          maxLength: 8000
+          description: String containing the Certificate Authority certificate
+        clientCert:
+          type: string
+          minLength: 2
+          maxLength: 8000
+          description: String containing the Client certificate
+        clientKey:
+          type: string
+          minLength: 2
+          maxLength: 8000
+          description: String containing the client certificate private key
+    notifierOperationsTopics:
+      type: object
+      description: MQTT notifier topic names for notifications of subscribable-object operations
+      required:
+        - UPDATE
+        - DELETE
+      properties:
+        CREATE:
+          type: string
+          minLength: 1
+          maxLength: 256 # typical cloud provider limit on topic name length
+          description: |
+            Topic path for `CREATE` operations.
+            Not provided for notifications for a specific object ID,
+            e.g. until `programID` foo is created, clients unable to
+            request notifications of its creation.
+          example: '{objectType}s/create'
+        UPDATE:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Topic path for `UPDATE` operations
+          example: '{objectType}s/update'
+        DELETE:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Topic path for `DELETE` operations
+          example: '{objectType}s/delete'
+        ALL:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Topic path for ALL operations, if supported by VTN
+          example: '{objectType}s/+'
+    notifierTopicsResponse:
+      type: object
+      required:
+        - topics
+      properties:
+        topics:
+          $ref: '#/components/schemas/notifierOperationsTopics'
+    programDescription:
+      type: object
+      required:
+        - URL
+      properties:
+        URL:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: A human or machine readable program description
+          example: https://www.myCorporation.com/myProgramDescription
+    reportResource:
+      type: object
+      description: Report data associated with a resource.
+      required:
+        - resourceName
+        - intervals
+      properties:
+        resourceName:
+          $ref: '#/components/schemas/resourceName'
+        intervalPeriod:
+          $ref: '#/components/schemas/intervalPeriod'
+        intervals:
+          type: array
+          description: A list of interval objects.
+          items:
+            $ref: '#/components/schemas/interval'
+    objectOperation:
+      type: object
+      description: object type, operations, delivery mechanism, and callbackUrl.
+      required:
+        - objects
+        - operations
+      properties:
+        objects:
+          type: array
+          description: list of objects to subscribe to.
+          items:
+            $ref: '#/components/schemas/objectTypes'
+        operations:
+          type: array
+          description: list of operations to subscribe to.
+          items:
+            $ref: '#/components/schemas/operation'
+        mechanism:
+          type: string
+          description: |
+            Notification delivery mechanism. Defaults to WEBHOOK for
+            backward compatibility. When WEBHOOK, callbackUrl MUST be
+            provided. When WEBSOCKET, callbackUrl MUST NOT be provided.
+          enum: [WEBHOOK, WEBSOCKET]
+          default: WEBHOOK
+        callbackUrl:
+          type: string
+          format: uri
+          minLength: 2
+          maxLength: 8000
+          description: |
+            User provided webhook URL.
+            Required when mechanism is WEBHOOK (the default).
+            Must not be provided when mechanism is WEBSOCKET.
+          example: https://myserver.com/send/callback/here
+        bearerToken:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: |
+            User provided token.
+            To avoid custom integrations, callback endpoints
+            should accept the provided bearer token to authenticate VTN requests.
+            Only applicable when mechanism is WEBHOOK.
+            Must not be provided when mechanism is WEBSOCKET.
+          example: NCEJGI9E8ER9802UT9HUG
+          nullable: true
+          default: null
+    operation:
+      type: string
+      description: Object operation.
+      example: CREATE
+      enum: [CREATE, READ, UPDATE, DELETE]
+    curveUnits:
+      type: object
+      description: |
+            Declares the unit of measurement for the x and y terms contained in a payload of type CURVE.
+            See enumerations in Definitions for defined string values, or use privately defined strings.
+            CURVE can be used to express Volt-Var and other 2-dimensional information.
+      required:
+        - xUnits
+        - yUnits
+      properties:
+        xUnits:
+          type: string
+          description: units of x axis
+          minLength: 1
+          maxLength: 128
+          example: VOLTS
+        yUnits:
+          type: string
+          description: units of y axis
+          minLength: 1
+          maxLength: 128
+          example: KVAR
+  securitySchemes:
+    oAuth2ClientCredentials:
+      type: oauth2
+      description: Client credential flow.
+      flows:
+        clientCredentials:
+          tokenUrl: auth/token
+          scopes:
+            read_all: BL can read all resources
+            read_bl: BL can read BL-scoped notifier topic metadata
+            read_targets: VENs may only read objects with targets by having granted targets
+            read_ven_objects: VENs may only read objects whose clientID matches their own
+            write_programs: Only BL can write to programs
+            write_events: Only BL can write to events
+            write_reports: VENs can write to reports
+            delete_reports: BL and VENs can delete reports
+            write_subscriptions: VENs and BL can write to subscriptions
+            write_vens: VENS and BL can write to vens and resources
+    bearerAuth:  # arbitrary name for the security scheme
+      type: http
+      scheme: bearer
+      bearerFormat: JWT  # optional, arbitrary value for documentation purposes
+servers:
+  # Added by API Auto Mocking Plugin
+  - description: SwaggerHub API Auto Mocking
+    url: https://virtserver.swaggerhub.com/OPENADR3/1.1.0

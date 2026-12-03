@@ -66,6 +66,20 @@ pub enum OAuthErrorKind {
     UnsupportedGrantType,
 }
 
+impl OAuthErrorKind {
+    /// The wire spelling, as RFC 6749 §5.2 writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidGrant => "invalid_grant",
+            Self::InvalidScope => "invalid_scope",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedGrantType => "unsupported_grant_type",
+        }
+    }
+}
+
 /// Error body of the token endpoint (RFC 6749 §5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthError {
@@ -106,6 +120,23 @@ mod tests {
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("access_token"));
         assert!(json.contains("expires_in"));
+    }
+
+    #[test]
+    fn every_error_kind_spells_as_it_serialises() {
+        for kind in [
+            OAuthErrorKind::InvalidRequest,
+            OAuthErrorKind::InvalidClient,
+            OAuthErrorKind::InvalidGrant,
+            OAuthErrorKind::InvalidScope,
+            OAuthErrorKind::UnauthorizedClient,
+            OAuthErrorKind::UnsupportedGrantType,
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::from(kind.as_str())
+            );
+        }
     }
 
     #[test]

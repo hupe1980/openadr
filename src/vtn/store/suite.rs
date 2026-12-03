@@ -65,6 +65,7 @@ fn resource(ven_id: &ObjectId, name: &str, targets: &[&str]) -> crate::model::Re
         object_type: ObjectType::Resource,
         resource_name: ResourceName::new(name).unwrap(),
         ven_id: ven_id.clone(),
+        client_id: ClientId::new("c1").unwrap(),
         targets: targets.iter().map(|t| target(t)).collect(),
         attributes: None,
     }
@@ -74,13 +75,13 @@ fn watching(client: &str, object_type: ObjectType, callback_url: &str) -> Subscr
     SubscriptionRequest {
         client_name: ClientName::new(client).unwrap(),
         program_id: None,
-        object_operations: vec![ObjectOperation {
-            objects: vec![object_type],
-            operations: vec![Operation::Create],
-            callback_url: callback_url.into(),
-            bearer_token: None,
-        }],
+        object_operations: vec![ObjectOperation::webhook(
+            vec![object_type],
+            vec![Operation::Create],
+            callback_url,
+        )],
         targets: Vec::new(),
+        nested_targets: Vec::new(),
     }
 }
 
@@ -190,6 +191,7 @@ pub async fn an_event_needs_an_existing_programme(s: &dyn Storage) {
     );
 }
 
+/// `[Def §Object Deletion]`: a deleted parent takes its children.
 pub async fn deleting_a_programme_takes_its_events_and_reports(s: &dyn Storage) {
     let p = s
         .create_program(program("tou"), now(), &Fanout::none())
@@ -231,6 +233,7 @@ pub async fn deleting_a_ven_takes_its_resources(s: &dyn Storage) {
                 object_type: ObjectType::Resource,
                 resource_name: ResourceName::new("battery").unwrap(),
                 ven_id: v.id.clone(),
+                client_id: ClientId::new("c1").unwrap(),
                 targets: Vec::new(),
                 attributes: None,
             },
@@ -304,6 +307,7 @@ pub async fn resource_names_are_unique_within_a_ven(s: &dyn Storage) {
         object_type: ObjectType::Resource,
         resource_name: ResourceName::new("meter").unwrap(),
         ven_id: ven_id.clone(),
+        client_id: ClientId::new("c1").unwrap(),
         targets: Vec::new(),
         attributes: None,
     };
@@ -439,35 +443,66 @@ pub async fn pagination_is_ordered_and_complete(s: &dyn Storage) {
 }
 
 /// Filtering must narrow the set *before* the page is cut, or a page comes back short.
-pub async fn creation_order_survives_sub_second_timestamps(s: &dyn Storage) {
-    // A timestamp prints with the fewest fractional digits it needs, so `…00.5Z` is shorter than
-    // `…00.55Z` — and as text the longer one sorts *first*. A backend that stores timestamps as
-    // variable-width text therefore returns pages in the wrong order, which is invisible until a
-    // client walking a collection sees an object move between pages.
+pub async fn a_change_always_moves_the_modification_stamp(s: &dyn Storage) {
+    // Whole-second stamps `[CL API-04]`: an update in the same second as the create, and another in
+    // the same second again, must each still move `modificationDateTime`, or a poller misses them.
+    let at = now();
+    let p = s
+        .create_program(program("tou"), at, &Fanout::none())
+        .await
+        .unwrap();
+    let mut changed = program("tou");
+    changed.targets = vec![target("a")];
+    let first = s
+        .update_program(&p.id, changed.clone(), at, &Fanout::none())
+        .await
+        .unwrap();
+    assert!(first.modification_date_time > p.modification_date_time);
+    assert_eq!(first.created_date_time, p.created_date_time);
+
+    changed.targets = vec![target("b")];
+    let second = s
+        .update_program(&p.id, changed.clone(), at, &Fanout::none())
+        .await
+        .unwrap();
+    assert!(second.modification_date_time > first.modification_date_time);
+
+    // A `PUT` that changes nothing leaves it alone.
+    let same = s
+        .update_program(&p.id, changed, at, &Fanout::none())
+        .await
+        .unwrap();
+    assert_eq!(same.modification_date_time, second.modification_date_time);
+    let read = s.get_program(&p.id).await.unwrap();
+    assert_eq!(read.modification_date_time, second.modification_date_time);
+}
+
+pub async fn creation_order_survives_same_second_stamps(s: &dyn Storage) {
+    // The VTN stamps whole seconds `[CL API-04]`, so a burst of writes shares one stamp. Pages must
+    // still come back in creation order, or a client walking a collection sees an object move
+    // between pages. Ties are broken by id, which is allocated in creation order.
     let stamps = [
         "2026-01-01T00:00:00Z",
-        "2026-01-01T00:00:00.5Z",
-        "2026-01-01T00:00:00.55Z",
-        "2026-01-01T00:00:00.123456789Z",
         "2026-01-01T00:00:01Z",
+        "2026-01-01T00:00:01Z",
+        "2026-01-01T00:00:01Z",
+        "2026-01-01T00:00:02Z",
     ];
-    let mut ordered: Vec<(Timestamp, String)> = Vec::new();
+    let mut want = Vec::new();
     for (i, at) in stamps.iter().enumerate() {
         let at: Timestamp = at.parse().unwrap();
         let name = format!("p{i}");
         s.create_program(program(&name), at, &Fanout::none())
             .await
             .unwrap();
-        ordered.push((at, name));
+        want.push(name);
     }
-    ordered.sort_by_key(|(at, _)| *at);
 
     let listed = s.list_programs(&programs(bl())).await.unwrap();
     let got: Vec<String> = listed
         .iter()
         .map(|p| p.content.program_name.to_string())
         .collect();
-    let want: Vec<String> = ordered.into_iter().map(|(_, name)| name).collect();
     assert_eq!(got, want, "collections are not in creation order");
 }
 
@@ -583,7 +618,8 @@ pub async fn untargeted_objects_are_visible_to_everyone(s: &dyn Storage) {
     }
 }
 
-pub async fn a_ven_listing_without_targets_sees_no_targeted_object(s: &dyn Storage) {
+pub async fn a_ven_sees_what_it_is_granted_without_asking(s: &dyn Storage) {
+    // 1.1.0: matching is against the grant; `?targets=` only narrows `[Def §Targeted Objects]`.
     let p = s
         .create_program(program("tou"), now(), &Fanout::none())
         .await
@@ -593,10 +629,149 @@ pub async fn a_ven_listing_without_targets_sees_no_targeted_object(s: &dyn Stora
     s.create_event(e, now(), &Fanout::none()).await.unwrap();
 
     let access = Access::list(ven_role("c", &["group1"]), vec![]);
+    assert_eq!(s.list_events(&events(access)).await.unwrap().len(), 1);
+
+    let access = Access::list(ven_role("c", &["group2"]), vec![]);
     assert!(s.list_events(&events(access)).await.unwrap().is_empty());
 
-    let access = Access::list(ven_role("c", &["group1"]), vec![target("group1")]);
-    assert_eq!(s.list_events(&events(access)).await.unwrap().len(), 1);
+    // Asking for a target it holds but the object does not carry narrows to nothing.
+    let access = Access::list(ven_role("c", &["group1", "group2"]), vec![target("group2")]);
+    assert!(s.list_events(&events(access)).await.unwrap().is_empty());
+}
+
+/// Every optional field 1.1.0 added comes back as it was written, whether or not this VTN acts on
+/// it — "a VTN stores and returns the property" `[CL API-13, API-17, API-18, API-20]`. Built from
+/// the wire form, so a field the model drops on the way in fails here too.
+pub async fn every_1_1_0_optional_field_survives_storage(s: &dyn Storage) {
+    let programme: ProgramRequest = serde_json::from_value(serde_json::json!({
+        "programName": "round-trip",
+        "nestedTargets": [["region-a", "residential"], ["b"]],
+        "attributes": [{ "type": "LOCATION", "values": ["north"] }],
+        "eventPayloadDescriptors": [{
+            "payloadType": "PRICE", "payloadLabel": "day-ahead", "units": "KWH",
+            "curveUnits": { "xUnits": "KW", "yUnits": "EUR" }, "currency": "EUR"
+        }],
+        "reportPayloadDescriptors": [{
+            "payloadType": "USAGE", "payloadLabel": "metered", "units": "KWH"
+        }]
+    }))
+    .unwrap();
+    let p = s
+        .create_program(programme.clone(), now(), &Fanout::none())
+        .await
+        .unwrap();
+    assert_eq!(s.get_program(&p.id).await.unwrap().content, programme);
+
+    let mut event: EventRequest = serde_json::from_value(serde_json::json!({
+        "programID": p.id,
+        "nestedTargets": [["region-a", "residential"]],
+        "attributes": [{ "type": "LOCATION", "values": ["north"] }],
+        "payloadDescriptors": [{
+            "payloadType": "PRICE", "payloadLabel": "spot",
+            "curveUnits": { "xUnits": "KW", "yUnits": "EUR" }
+        }],
+        "reportDescriptors": [{
+            "payloadType": "USAGE", "payloadLabel": "metered",
+            "nestedTargets": [["meter-1"]],
+            "conditions": [{ "type": "THRESHOLD", "values": [5] }]
+        }]
+    }))
+    .unwrap();
+    event.interval_period = hourly(&p.id, now(), 1).interval_period;
+    let e = s
+        .create_event(event.clone(), now(), &Fanout::none())
+        .await
+        .unwrap();
+    assert_eq!(s.get_event(&e.id).await.unwrap().content, event);
+
+    let subscription: SubscriptionRequest = serde_json::from_value(serde_json::json!({
+        "clientName": "c1",
+        "programID": p.id,
+        "nestedTargets": [["region-a", "residential"]],
+        "objectOperations": [{
+            "objects": ["EVENT"], "operations": ["CREATE"],
+            "mechanism": "WEBHOOK", "callbackUrl": "https://example.com/hook"
+        }]
+    }))
+    .unwrap();
+    let sub = s
+        .create_subscription(
+            subscription.clone(),
+            ClientId::new("c1").unwrap(),
+            OwnerKind::Ven,
+            now(),
+            &Fanout::none(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_subscription(&sub.id).await.unwrap().content,
+        subscription
+    );
+}
+
+/// Every backend's query answers exactly what [`TargetFilter::admits`] answers, over a matrix of
+/// targeting shapes and callers — the Definition's nested example included. This is the property
+/// that keeps the SQL rendering and the in-memory rule one rule.
+pub async fn the_target_query_is_the_target_rule(s: &dyn Storage) {
+    let p = s
+        .create_program(program("tou"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    let t = |list: &[&str]| list.iter().map(|x| target(x)).collect::<Vec<_>>();
+    let shapes: Vec<(Vec<Target>, Vec<Vec<Target>>)> = vec![
+        (vec![], vec![]),
+        (t(&["a"]), vec![]),
+        (t(&["a", "b"]), vec![]),
+        (vec![], vec![t(&["region-a", "residential"])]),
+        (vec![], vec![t(&["region-a"]), t(&["b", "residential"])]),
+        (t(&["c"]), vec![t(&["region-a", "residential"])]),
+        (t(&["residential"]), vec![t(&["region-b"])]),
+    ];
+    let mut stored = Vec::new();
+    for (targets, nested) in &shapes {
+        let mut e = hourly(&p.id, now(), 1);
+        e.targets = targets.clone();
+        e.nested_targets = nested.clone();
+        let event = s.create_event(e, now(), &Fanout::none()).await.unwrap();
+        stored.push(event);
+    }
+
+    let grants: &[&[&str]] = &[
+        &[],
+        &["a"],
+        &["region-a"],
+        &["region-a", "residential"],
+        &["b", "residential"],
+        &["a", "b", "c", "region-a", "region-b", "residential"],
+    ];
+    let asks: &[&[&str]] = &[&[], &["a"], &["residential"], &["region-b", "b"]];
+    let mut accesses = Vec::new();
+    for ask in asks {
+        accesses.push(Access::list(Role::BusinessLogic, t(ask)));
+        for grant in grants {
+            accesses.push(Access::list(ven_role("c", grant), t(ask)));
+        }
+    }
+
+    for access in accesses {
+        let filter = access.target_filter();
+        let mut want: Vec<String> = stored
+            .iter()
+            .filter(|e| filter.admits(e.content.targeting()))
+            .map(|e| e.id.to_string())
+            .collect();
+        let mut got: Vec<String> = s
+            .list_events(&events(access.clone()))
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.id.to_string())
+            .collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{filter:?}");
+    }
 }
 
 pub async fn ownership_filters_reports(s: &dyn Storage) {
@@ -652,6 +827,7 @@ pub async fn a_resource_is_owned_through_its_ven(s: &dyn Storage) {
                 object_type: ObjectType::Resource,
                 resource_name: ResourceName::new(name).unwrap(),
                 ven_id: v.id.clone(),
+                client_id: ClientId::new("c1").unwrap(),
                 targets: Vec::new(),
                 attributes: None,
             },
@@ -845,8 +1021,8 @@ pub async fn an_update_keeps_the_identity_and_replaces_the_content(s: &dyn Stora
         [ObjectType::Report]
     );
     assert_eq!(
-        read.content.object_operations[0].callback_url,
-        "https://example.com/b"
+        read.content.object_operations[0].callback_url.as_deref(),
+        Some("https://example.com/b")
     );
     // The watched-type index has to move with the document, or the fan-out keeps answering from the
     // old one — the index is what `subscribers` reads, and it is a separate table on both SQL
@@ -1007,13 +1183,16 @@ pub async fn ownership_filters_subscriptions(s: &dyn Storage) {
     let rule = |client: &str| SubscriptionRequest {
         client_name: ClientName::new(client).unwrap(),
         program_id: None,
-        object_operations: vec![ObjectOperation {
-            objects: vec![ObjectType::Event],
-            operations: vec![Operation::Create],
-            callback_url: "https://example.com/hook".into(),
-            bearer_token: Some(format!("{client}-secret")),
-        }],
+        object_operations: vec![
+            ObjectOperation::webhook(
+                vec![ObjectType::Event],
+                vec![Operation::Create],
+                "https://example.com/hook",
+            )
+            .with_bearer_token(format!("{client}-secret")),
+        ],
         targets: Vec::new(),
+        nested_targets: Vec::new(),
     };
     for client in ["c1", "c2"] {
         s.create_subscription(
@@ -1051,13 +1230,13 @@ pub async fn subscriptions_come_back_in_creation_order(s: &dyn Storage) {
             SubscriptionRequest {
                 client_name: ClientName::new(client).unwrap(),
                 program_id: None,
-                object_operations: vec![ObjectOperation {
-                    objects: vec![ObjectType::Event],
-                    operations: vec![Operation::Create],
-                    callback_url: "https://example.com/hook".into(),
-                    bearer_token: None,
-                }],
+                object_operations: vec![ObjectOperation::webhook(
+                    vec![ObjectType::Event],
+                    vec![Operation::Create],
+                    "https://example.com/hook",
+                )],
                 targets: Vec::new(),
+                nested_targets: Vec::new(),
             },
             ClientId::new(client).unwrap(),
             OwnerKind::Ven,
@@ -1139,13 +1318,13 @@ pub async fn subscriptions_filter_by_watched_object_type(s: &dyn Storage) {
     let rule = |objects: Vec<ObjectType>| SubscriptionRequest {
         client_name: ClientName::new("c1").unwrap(),
         program_id: None,
-        object_operations: vec![ObjectOperation {
+        object_operations: vec![ObjectOperation::webhook(
             objects,
-            operations: vec![Operation::Create],
-            callback_url: "https://example.com/hook".into(),
-            bearer_token: None,
-        }],
+            vec![Operation::Create],
+            "https://example.com/hook",
+        )],
         targets: Vec::new(),
+        nested_targets: Vec::new(),
     };
     let owner = ClientId::new("c1").unwrap();
     s.create_subscription(
@@ -1238,6 +1417,7 @@ pub async fn a_grant_unions_ven_and_resource_targets(s: &dyn Storage) {
             object_type: ObjectType::Resource,
             resource_name: ResourceName::new("battery").unwrap(),
             ven_id: v.id.clone(),
+            client_id: ClientId::new("c1").unwrap(),
             targets: vec![target("areaX")],
             attributes: None,
         },
@@ -1307,13 +1487,13 @@ async fn one_subscriber(s: &dyn Storage) -> Fanout {
             SubscriptionRequest {
                 client_name: ClientName::new("ven-1").unwrap(),
                 program_id: None,
-                object_operations: vec![ObjectOperation {
-                    objects: vec![ObjectType::Event],
-                    operations: vec![Operation::Create, Operation::Update, Operation::Delete],
-                    callback_url: "https://example.com/hook".into(),
-                    bearer_token: None,
-                }],
+                object_operations: vec![ObjectOperation::webhook(
+                    vec![ObjectType::Event],
+                    vec![Operation::Create, Operation::Update, Operation::Delete],
+                    "https://example.com/hook",
+                )],
                 targets: Vec::new(),
+                nested_targets: Vec::new(),
             },
             ClientId::new("c1").unwrap(),
             OwnerKind::Ven,
@@ -1365,13 +1545,13 @@ async fn deletions_subscriber(
             SubscriptionRequest {
                 client_name: ClientName::new(client).unwrap(),
                 program_id: None,
-                object_operations: vec![ObjectOperation {
+                object_operations: vec![ObjectOperation::webhook(
                     objects,
-                    operations: vec![Operation::Delete],
-                    callback_url: "https://example.com/hook".into(),
-                    bearer_token: None,
-                }],
+                    vec![Operation::Delete],
+                    "https://example.com/hook",
+                )],
                 targets: Vec::new(),
+                nested_targets: Vec::new(),
             },
             ClientId::new(client).unwrap(),
             OwnerKind::Ven,
@@ -1453,13 +1633,13 @@ pub async fn a_programme_scoped_subscription_goes_with_its_programme(s: &dyn Sto
             SubscriptionRequest {
                 client_name: ClientName::new("c1").unwrap(),
                 program_id: Some(p.id.clone()),
-                object_operations: vec![ObjectOperation {
-                    objects: vec![ObjectType::Event],
-                    operations: vec![Operation::Create],
-                    callback_url: "https://example.com/hook".into(),
-                    bearer_token: None,
-                }],
+                object_operations: vec![ObjectOperation::webhook(
+                    vec![ObjectType::Event],
+                    vec![Operation::Create],
+                    "https://example.com/hook",
+                )],
                 targets: Vec::new(),
+                nested_targets: Vec::new(),
             },
             ClientId::new("c1").unwrap(),
             OwnerKind::Ven,
@@ -1519,13 +1699,13 @@ pub async fn seed_a_cascade_of_targeted_children(s: &dyn Storage) -> ObjectId {
         SubscriptionRequest {
             client_name: ClientName::new("c1").unwrap(),
             program_id: Some(p.id.clone()),
-            object_operations: vec![ObjectOperation {
-                objects: vec![ObjectType::Event],
-                operations: vec![Operation::Create],
-                callback_url: "https://example.com/hook".into(),
-                bearer_token: None,
-            }],
+            object_operations: vec![ObjectOperation::webhook(
+                vec![ObjectType::Event],
+                vec![Operation::Create],
+                "https://example.com/hook",
+            )],
             targets: vec![target("group1")],
+            nested_targets: Vec::new(),
         },
         ClientId::new("c1").unwrap(),
         OwnerKind::Ven,
@@ -1621,6 +1801,7 @@ pub async fn a_ven_deletion_announces_its_resources(s: &dyn Storage) {
                 object_type: ObjectType::Resource,
                 resource_name: ResourceName::new("battery").unwrap(),
                 ven_id: v.id.clone(),
+                client_id: ClientId::new("c1").unwrap(),
                 targets: Vec::new(),
                 attributes: None,
             },
@@ -1739,6 +1920,35 @@ pub async fn a_queued_delivery_comes_back_intact(s: &dyn Storage) {
         claimed[0].delivery, sent,
         "a round trip through the queue changed the delivery"
     );
+}
+
+/// Every route kind survives the queue: a webhook, a broker topic and a WebSocket client each
+/// occupy their own column, and a row must come back as the route it went in as.
+pub async fn every_route_kind_comes_back_as_itself(s: &dyn Storage) {
+    let base = delivery(s, "routes").await;
+    let routes = [
+        base.route.clone(),
+        Route::Topic {
+            topic: "openadr/programs/create".into(),
+        },
+        Route::Socket {
+            client_id: crate::model::ClientId::new("ven-socket").unwrap(),
+        },
+    ];
+    let sent: Vec<Delivery> = routes
+        .iter()
+        .map(|route| Delivery {
+            route: route.clone(),
+            ..base.clone()
+        })
+        .collect();
+    s.enqueue(sent.clone(), now()).await.unwrap();
+    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let mut back: Vec<Route> = claimed.into_iter().map(|c| c.delivery.route).collect();
+    let mut want = routes.to_vec();
+    back.sort_by_key(|r| format!("{r:?}"));
+    want.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(back, want, "a route changed kind in the queue");
 }
 
 pub async fn a_claimed_entry_is_not_handed_to_a_second_dispatcher(s: &dyn Storage) {
@@ -1936,13 +2146,13 @@ pub async fn the_fanout_query_carries_the_owner_kind(s: &dyn Storage) {
     let rule = |objects: Vec<ObjectType>| SubscriptionRequest {
         client_name: ClientName::new("c1").unwrap(),
         program_id: None,
-        object_operations: vec![ObjectOperation {
+        object_operations: vec![ObjectOperation::webhook(
             objects,
-            operations: vec![Operation::Create],
-            callback_url: "https://example.com/hook".into(),
-            bearer_token: None,
-        }],
+            vec![Operation::Create],
+            "https://example.com/hook",
+        )],
         targets: Vec::new(),
+        nested_targets: Vec::new(),
     };
     let bl = ClientId::new("bl").unwrap();
     let ven = ClientId::new("ven-1").unwrap();
@@ -2096,13 +2306,13 @@ async fn subscription_for(s: &dyn Storage, client: &str) -> ObjectId {
         SubscriptionRequest {
             client_name: ClientName::new(client).unwrap(),
             program_id: None,
-            object_operations: vec![ObjectOperation {
-                objects: vec![ObjectType::Event],
-                operations: vec![Operation::Create],
-                callback_url: "https://example.com/hook".into(),
-                bearer_token: None,
-            }],
+            object_operations: vec![ObjectOperation::webhook(
+                vec![ObjectType::Event],
+                vec![Operation::Create],
+                "https://example.com/hook",
+            )],
             targets: Vec::new(),
+            nested_targets: Vec::new(),
         },
         ClientId::new(client).unwrap(),
         OwnerKind::Ven,
@@ -2303,6 +2513,7 @@ macro_rules! run_suite {
             // Listed explicitly rather than discovered, so that adding a behaviour to the suite
             // fails to compile until every backend runs it.
             check!(programme_names_are_unique);
+            check!(every_1_1_0_optional_field_survives_storage);
             check!(an_event_needs_an_existing_programme);
             check!(deleting_a_programme_takes_its_events_and_reports);
             check!(deleting_a_ven_takes_its_resources);
@@ -2313,13 +2524,15 @@ macro_rules! run_suite {
             check!(identifiers_are_sequenced_per_kind);
             check!(a_missing_object_is_reported_not_invented);
             check!(pagination_is_ordered_and_complete);
-            check!(creation_order_survives_sub_second_timestamps);
+            check!(creation_order_survives_same_second_stamps);
+            check!(a_change_always_moves_the_modification_stamp);
             check!(privacy_filtering_happens_before_pagination);
             check!(the_active_filter_narrows_before_pagination);
             check!(an_event_with_no_intervals_is_always_active);
             check!(an_updated_event_gets_a_fresh_active_window);
             check!(untargeted_objects_are_visible_to_everyone);
-            check!(a_ven_listing_without_targets_sees_no_targeted_object);
+            check!(a_ven_sees_what_it_is_granted_without_asking);
+            check!(the_target_query_is_the_target_rule);
             check!(ownership_filters_reports);
             check!(a_resource_is_owned_through_its_ven);
             check!(a_ven_is_found_by_the_client_that_owns_it);
@@ -2338,6 +2551,7 @@ macro_rules! run_suite {
             check!(an_event_survives_storage_unchanged);
             check!(a_ven_survives_storage_unchanged);
             check!(a_queued_delivery_comes_back_intact);
+            check!(every_route_kind_comes_back_as_itself);
             check!(a_claimed_entry_is_not_handed_to_a_second_dispatcher);
             check!(an_expired_lease_releases_the_entry);
             check!(completing_an_entry_removes_it);

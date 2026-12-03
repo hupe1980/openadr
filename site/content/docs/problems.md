@@ -26,13 +26,10 @@ aliases = [
 +++
 
 Every 4xx and 5xx carries an RFC 9457 [problem](@/docs/vtn.md#errors) body whose `type` is an
-absolute URI under `https://hupe1980.github.io/openadr/problems/`. RFC 9457 asks that dereferencing
-such a URI produce documentation of the type; each one below is that documentation.
-
+absolute URI under `https://hupe1980.github.io/openadr/problems/`, which resolves to this page.
 `openadr explain <type>` prints the same text at a terminal.
 
-The `type` is the stable identifier — match on it, not on `title` or `detail`, which are prose and
-may be reworded. `status` repeats the HTTP status so a stored problem is still complete.
+Match on `type`, not on `title` or `detail`, which may be reworded. `status` repeats the HTTP status.
 
 ## What a client should do
 
@@ -58,6 +55,5 @@ may be reworded. `status` repeats the HTTP status so a stored problem is still c
 | `error` | *varies* | A status produced by a middleware with no more specific mapping. |
 | `unexpected` | *varies* | Minted by **this crate's client**, not by a VTN: the peer returned an error with no problem body, so one was synthesised from the status. It says nothing about the peer beyond its status code. |
 
-`POST /auth/token` is the exception. Its errors are RFC 6749 §5.2 `authError` bodies
-(`{"error": "invalid_client", …}`) rather than problems, because that is the shape OAuth clients
-parse.
+`POST /auth/token` is the exception: its errors are RFC 6749 §5.2 `authError` bodies
+(`{"error": "invalid_client", …}`), the shape OAuth clients parse.

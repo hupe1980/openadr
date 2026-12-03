@@ -9,7 +9,7 @@ use openadr::conformance::{Credential, Runner, Target};
 /// Print the usage.
 pub fn print_help() {
     println!(
-        r#"openadr conformance — measure a VTN against the OpenADR 3.1 specification
+        r#"openadr conformance — measure a VTN against OpenADR 3 (1.1.0)
 
 USAGE:
     openadr conformance [OPTIONS]
@@ -49,10 +49,10 @@ EXIT STATUS:
     2   setup or output failed, or no required check could be attempted
 
 EXAMPLES:
-    openadr conformance --url http://localhost:3000/openadr3/3.1.0 \
+    openadr conformance --url http://localhost:3000/openadr3/1.1.0 \
         --bl-token $BL --ven-token $VEN --ven-client-id ven-client-1
 
-    openadr conformance --url https://someone-elses-vtn.example.com/openadr3/3.1.0 \
+    openadr conformance --url https://someone-elses-vtn.example.com/openadr3/1.1.0 \
         --bl-client bl-1:$SECRET --json > matrix.json
 "#
     );

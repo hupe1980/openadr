@@ -1,6 +1,6 @@
 # openadr
 
-**OpenADR 3.1 in Rust** — a VTN server, a VEN runtime, a typed client and an open conformance
+**OpenADR 3 (release 1.1.0) in Rust** — a VTN server, a VEN runtime, a typed client and an open conformance
 suite, in one crate sliced with Cargo features and one binary.
 
 [OpenADR](https://www.openadr.org/) is how utilities and grid operators ask flexible load to move:
@@ -17,7 +17,7 @@ a charge point, a battery, a heat pump — reads them, acts, and reports back.
 ```console
 $ brew install hupe1980/tap/openadr
 $ openadr dev
-  VTN        http://127.0.0.1:3000/openadr3/3.1.0   (in memory — gone when you stop it)
+  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory — gone when you stop it)
   Inspector  http://127.0.0.1:3000/_inspect#…
   Clients    bl-1 (business logic) · ven-1 (VEN)
   Seeded     dynamic-price   24 h price curve, rolls forward every 15 minutes
@@ -31,31 +31,34 @@ $ source .openadr-dev.env
 $ openadr get events
 $ openadr watch events                      # prints only when something changes
 $ openadr trigger event                     # a capacity limit one minute out; also cancel, report
-$ openadr conformance --report report.html  # 52 checks, as a page you can send
+$ openadr conformance --report report.html  # 62 checks, as a page you can send
 $ cargo run --features ven --example ven    # a VEN reading the curve (from a checkout)
 ```
 
-The inspector shows the timeline against *now*, which events the VEN can and cannot see — asked of
-the VTN with the VEN's own credential — and every delivery. Errors end with the `openadr explain`
-command that describes them. CI holds this quickstart to under 60 seconds.
+The inspector shows the timeline against *now*, which events the VEN can and cannot see (queried
+with the VEN's own credential), and every delivery. Errors end with the `openadr explain` command
+that describes them.
 
 ## Features
 
 - **Object privacy holds on every path.** One `Access` value decides visibility for REST reads,
-  webhook delivery and MQTT topic routing, inside the SQL query. On a broker the VTN answers the
+  webhook, WebSocket and MQTT delivery, inside the SQL query. On a broker the VTN answers the
   authorization callback, so one VEN cannot subscribe to another's topic.
-- **Durable notifications.** Notifications are written to an outbox in the same
-  transaction as the object, delivered by a leased dispatcher, with dead letters you can query and
-  retry, and a circuit breaker for subscribers that stop answering.
-- **Interoperability is measured.** `openadr conformance` runs 52 black-box checks against any VTN,
-  each citing the sentence it tests; 51 are proven able to fail against deliberately broken VTNs. It
+- **Durable notifications.** Written to an outbox in the same transaction as the object, delivered
+  by a leased dispatcher, with queryable, retryable dead letters and a circuit breaker for
+  subscribers that stop answering.
+- **Interoperability is measured.** `openadr conformance` runs 62 black-box checks against any VTN,
+  each citing the sentence it tests; 61 are proven able to fail against deliberately broken VTNs. It
   writes an HTML report and a badge, runs in your CI as a GitHub Action, and runs weekly here
   against another implementation's current release.
 - **Exact values and schedules.** Prices use decimal arithmetic, and a value JSON cannot carry
   exactly is refused, never rounded. `Timestamp` preserves nanoseconds,
   and `StartTime::Now` and `Duration::Forever` represent the protocol’s scheduling sentinels.
-- **Polling is the normal case**, with `ETag` on every read. Push over webhooks and MQTT wakes the
-  VEN loop, which re-reads from the VTN: a broker can cost a VEN latency, never correctness.
+- **Polling is the normal case**, with `ETag` on every read. Push over webhooks, MQTT or a
+  WebSocket wakes the VEN loop, which re-reads from the VTN, so a lost push costs latency, not
+  correctness.
+- **All of OpenADR 3 1.1.0.** WebSocket notifications, report upload over MQTT, reporting by
+  exception and payload labels are included and off by default.
 - **Microcontroller to cloud.** The wire model, payload schema and domain core are `no_std` + alloc
   (`thumbv7em-none-eabihf`, `wasm32`). One binary on SQLite, or many on PostgreSQL. No system C
   library to install; `cargo deny` passes, with two documented exceptions in test and build tooling
@@ -75,12 +78,12 @@ $ cargo add openadr --features conformance           # measure any VTN
 ```
 
 Features: `std` and `tls-ring` (default) · `jiff` · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
-`internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `mdns` · `tls`. CI
+`internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `websocket` · `mdns` · `tls`. CI
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
 
-Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features the crate depends on
-`serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros` and `thiserror` only, and a
-test keeps it that way. Drop `-F std` for `no_std`.
+Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features the crate depends
+only on `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros` and `thiserror`. Drop
+`-F std` for `no_std`.
 
 For a VEN using AWS-LC, see [TLS provider selection](https://hupe1980.github.io/openadr/docs/client/#selecting-a-tls-provider).
 
@@ -121,12 +124,13 @@ See [the VEN runtime](https://hupe1980.github.io/openadr/docs/ven-runtime/) and
 |---|---|---|
 | `model` | always (`no_std`) | wire types, validated newtypes, spec sentinels, profile adapters |
 | `schema` | always (`no_std`) | the Alliance's six enumeration files, generated |
-| `core` | always (`no_std`) | interval expansion, timelines, object privacy, report scheduling |
+| `core` | always (`no_std`) | interval expansion, timelines, object privacy, report scheduling, reporting by exception |
 | `webhook` | `webhook-signature` (`no_std`) | the webhook signature scheme — signing and verifying |
 | `discovery` | always (socket behind `mdns`) | finding a local VTN over mDNS/DNS-SD |
 | `client` | `client` | BL and VEN HTTP clients, role-checked at compile time |
-| `ven` | `ven` | the VEN loop: registration, conditional sync, timeline, reports |
-| `mqtt` | `mqtt` | this crate's MQTT 3.1.1 client |
+| `ven` | `ven` | the VEN loop: registration, conditional sync, timeline, reports, push over MQTT or WebSocket |
+| `mqtt` | `mqtt` | this crate's MQTT 3.1.1 client; with `vtn`, the publisher and upload ingest |
+| — | `websocket` | `GET /notifiers/ws` with `vtn`, `Client::notifications` with `client`, `WebSocketPush` with `ven` |
 | `conformance` | `conformance` | the black-box suite, its HTML report and badge |
 | `vtn` | `vtn` | axum server: storage, auth, handlers, outbox, caching, metrics, inspector |
 | `vtn::store` | `sqlite`, `postgres` | in-memory, SQLite and PostgreSQL behind one tested trait |
@@ -137,7 +141,7 @@ Pre-1.0 breaking changes are listed in [CHANGELOG.md](CHANGELOG.md). For the Rus
 features, compiler floor and scriptable CLI, see [Compatibility](https://hupe1980.github.io/openadr/docs/compatibility/).
 
 Integration tests exercise PostgreSQL, Keycloak, MQTT, TLS and mDNS. Tests or conformance checks cite the
-sections containing all 34 tracked normative statements. See [implementation status and limits](https://hupe1980.github.io/openadr/docs/status/).
+sections containing all 87 of the Definition's tracked normative statements. See [implementation status and limits](https://hupe1980.github.io/openadr/docs/status/).
 
 ```console
 $ cargo test --all-features
@@ -150,23 +154,24 @@ publishes a dated HTML report and machine-readable JSON for the exact peer image
 
 ## Specification
 
-The wire model tracks OpenADR **3.1.0**, accepting 3.1.1's clarified resource bodies. Peers that
-bend the schema get explicit, tested adapters (`ClientBuilder::adapter`) rather than looser types.
-Every ambiguity and departure is in
+The wire model implements OpenADR 3 release **1.1.0** (OpenADR Alliance, 2026-12-01), mounted at
+`/openadr3/1.1.0`. A 3.1.0 peer is not supported. Peers that bend the schema get explicit, tested
+adapters (`ClientBuilder::adapter`) rather than looser types. Every ambiguity and departure is in
 [Reading the specification](https://hupe1980.github.io/openadr/docs/spec-notes/).
 
 The specification is published by the [OpenADR Alliance](https://www.openadr.org/specification),
 free with registration. Its **OpenAPI document** and **enumeration files** are Apache-2.0: the VTN
 serves a transcoded copy of the first, and `schema` is generated from the second, both attributed.
-The Definition and User Guide are the Alliance's copyright and are not redistributed.
+The Definition and User Guide are the Alliance's copyright and are not redistributed. The 1.1.0
+OpenAPI document is vendored in `spec/`; it and the Definition are pinned by SHA-256 in `spec.lock`.
 `cargo xtask spec-sync` fetches the
-[public mirror](https://github.com/grid-coordination/openadr3-specification) at the commit
-`spec.lock` pins. This project is independent of the Alliance.
+[enumeration schemas](https://github.com/oadr3-org/openadr3-schemas) at the commit `spec.lock` pins.
+This project is independent of the Alliance.
 
 ## Contributing
 
-The most useful thing to send is a disagreement found by running `openadr conformance` against a
-real VTN — see [CONTRIBUTING.md](CONTRIBUTING.md). Vulnerabilities: [SECURITY.md](SECURITY.md).
+Disagreements found by running `openadr conformance` against a real VTN are especially welcome —
+see [CONTRIBUTING.md](CONTRIBUTING.md). Vulnerabilities: [SECURITY.md](SECURITY.md).
 
 ## Licence
 

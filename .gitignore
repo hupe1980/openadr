@@ -23,9 +23,10 @@ target
 # Internal architecture notes (see concepts/README.md), anchored to the repository root. ROADMAP.md
 # carries every open work item.
 #
-# The third-party corpus — the OpenADR 3 specification mirror (Apache-2.0, © OpenADR Alliance) —
-# lives at `concepts/reference/openadr3-specification/` and is covered by this line: fetched by
-# `cargo xtask spec-sync` (or into `$OPENADR_REFERENCE`), not vendored.
+# The third-party corpus lives under `concepts/reference/` (or `$OPENADR_REFERENCE`) and is covered
+# by this line: the enumeration schemas `cargo xtask spec-sync` fetches (`openadr3-schemas/`), and the
+# OpenADR 3 release package (`OpenADR-3-specification-v<version>/`), whose Definition and User Guide
+# may not be redistributed. Only the Apache-2.0 OpenAPI document is vendored, in `spec/`.
 CONCEPT.md
 /concepts/
 

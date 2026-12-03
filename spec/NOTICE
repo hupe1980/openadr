@@ -1,0 +1,27 @@
+OpenADR 3 specification inputs
+==============================
+
+openadr3-v1.1.0.yaml
+--------------------
+
+The OpenADR 3 OpenAPI document, release 1.1.0, from the OpenADR Alliance's
+release package (https://www.openadr.org/). Copyright (c) OpenADR Alliance.
+
+Its own `info.license` block declares the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0.html), under which it is
+redistributed here verbatim and unmodified. It is vendored because the
+release package is only downloadable after a registration step, and the
+drift checks in CI must read exactly the document this crate implements.
+`spec.lock` pins its SHA-256, and every reader verifies it.
+
+No endorsement by or affiliation with the OpenADR Alliance is claimed or
+implied. The authoritative copy is the one the Alliance publishes.
+
+definition-v1.1.0.sections
+--------------------------
+
+Not a copy of anything. A list of the section headings of the OpenADR 3
+Definition, release 1.1.0, each with the number of normative statements
+(lines carrying MUST or SHALL) under it, written by `cargo xtask trace
+--update`. It carries no prose: the Definition itself is not redistributable
+and is not in this repository.

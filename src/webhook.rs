@@ -1,7 +1,7 @@
 //! The webhook signature scheme — both ends of it.
 //!
 //! The Definitions leave payload signing as a guideline and say only "HMAC, in a request header"
-//! `[Def §Webhooks, Additional guidelines]`. That is enough for a receiver to tell a genuine
+//! `[Def §Security > Webhooks]` (Additional Guidelines). That is enough for a receiver to tell a genuine
 //! notification from a forged one, and not enough to tell it from a *replayed* one: an HMAC over
 //! the body alone is valid for ever, so anyone who captures one delivery can post it back at any
 //! time and the receiver cannot tell. A dispatch instruction that can be replayed is a dispatch
@@ -20,7 +20,7 @@
 //!
 //! Before a VTN will deliver anything at all, it proves the subscriber controls the callback URL:
 //! `POST /subscriptions` triggers a `GET` at that URL carrying an `echo` query parameter, and the
-//! endpoint must answer `200` with that value as its body `[Def §Webhooks]`. Get it wrong and the
+//! endpoint must answer `200` with that value as its body `[Def §Security > Webhooks]`. Get it wrong and the
 //! subscription is not created — so it is the *first* thing a receiver meets, before any signature
 //! and before any notification. [`echo_challenge`] is that half, on the same terms as the rest of
 //! this module: no HTTP stack, no VTN, `no_std`.
@@ -74,7 +74,7 @@ pub const TIMESTAMP_HEADER: &str = "x-openadr-timestamp";
 /// Header carrying the delivery attempt number, so a receiver can recognise a retry.
 pub const ATTEMPT_HEADER: &str = "x-openadr-attempt";
 
-/// Query parameter carrying the VTN's proof-of-control challenge `[Def §Webhooks]`.
+/// Query parameter carrying the VTN's proof-of-control challenge `[Def §Security > Webhooks]`.
 pub const ECHO_PARAM: &str = "echo";
 
 /// The only scheme version defined, and the prefix of every signature.
@@ -218,7 +218,7 @@ pub fn parse_timestamp(header: &str) -> Option<Timestamp> {
 /// endpoint must send back as the body of a `200`; `None` means the request carries no challenge
 /// and is not the VTN asking who owns this URL.
 ///
-/// The value is percent-decoded: `[Def §Webhooks]` says only "random generated string value", so a
+/// The value is percent-decoded: `[Def §Security > Webhooks]` says only "random generated string value", so a
 /// receiver that echoed the *encoded* form back would work against this VTN and fail against one
 /// whose alphabet is wider.
 ///

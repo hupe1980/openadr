@@ -42,8 +42,21 @@ const VEN_SCOPES: &[&str] = &[
     "read_targets",
     "read_ven_objects",
     "write_reports",
+    "delete_reports",
     "write_subscriptions",
     "write_vens",
+];
+
+/// The scopes a business-logic credential holds, per `Scope::BUSINESS_LOGIC`.
+const BL_SCOPES: &[&str] = &[
+    "read_all",
+    "read_bl",
+    "read_ven_objects",
+    "write_programs",
+    "write_events",
+    "write_subscriptions",
+    "write_vens",
+    "delete_reports",
 ];
 
 const BL_TOKEN: &str = "check-paths-bl";
@@ -55,14 +68,11 @@ const VEN_CLIENT: &str = "check-paths-ven-client";
 /// `(path, method, why)`. Checked the same way [`model::ACCEPTED`](crate::model) is, and guarded
 /// the same way: an entry that never fires is reported as stale, because an exception nothing needs
 /// is D-044 wearing a fourth hat.
-const ACCEPTED_SCOPES: &[(&str, &str, &str)] = &[(
-    "/notifiers",
-    "GET",
-    "the document marks it `read_all`, which is business logic's, but `/notifiers` is how a client \
-     learns the broker URI and 3.1's VEN-scoped topics exist for VENs — so a VEN that cannot read \
-     it can never use the feature added for it. It carries no object data. Every *topic* endpoint \
-     keeps the document's scope exactly. See D-049 and concepts/SPEC.md.",
-)];
+///
+/// Empty since 1.1.0. Its one entry was `GET /notifiers`, which 3.1.0 marked `read_all` although it
+/// is how a VEN learns the broker URI for the VEN-scoped topics (D-049); `[CL API-10]` changed the
+/// document to `read_ven_objects`, the scope this VTN already enforced.
+const ACCEPTED_SCOPES: &[(&str, &str, &str)] = &[];
 
 /// A path the document does not declare but this VTN serves, with the reason.
 ///
@@ -71,7 +81,7 @@ const ACCEPTED_SCOPES: &[(&str, &str, &str)] = &[(
 const EXTENSIONS: &[(&str, &str)] = &[
     (
         "/notifiers/mqtt/topics/vens/{venID}/reports",
-        "the fan-out publishes a VEN's own reports to its private topic and 3.1.0 names no endpoint \
+        "the fan-out publishes a VEN's own reports to its private topic and 1.1.0 names no endpoint \
          that discloses the topic — see concepts/SPEC.md",
     ),
     (
@@ -96,6 +106,17 @@ impl Operation {
     /// Whether the declared scopes are business logic's alone.
     fn business_logic_only(&self) -> bool {
         !self.scopes.is_empty() && !self.scopes.iter().any(|s| VEN_SCOPES.contains(&s.as_str()))
+    }
+
+    /// A write whose scopes business logic does not hold — `write_reports`, "VENs can write to
+    /// reports" `[CL API-05]` — is refused to it for lack of scope, as the document says.
+    ///
+    /// Writes only: the document's read scopes are not a role statement. `GET /programs` names
+    /// `read_targets` alone, and business logic reads programmes with `read_all` all the same.
+    fn ven_only(&self) -> bool {
+        !self.method.eq_ignore_ascii_case("get")
+            && !self.scopes.is_empty()
+            && !self.scopes.iter().any(|s| BL_SCOPES.contains(&s.as_str()))
     }
 }
 
@@ -210,6 +231,7 @@ async fn probe(operations: &[Operation]) -> Result<Vec<String>> {
         // Without a broker every `notifiers/mqtt/topics/...` path answers `501` before it looks at
         // a scope, which would make the authorization half of this check pass by not running.
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.invalid:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -218,6 +240,9 @@ async fn probe(operations: &[Operation]) -> Result<Vec<String>> {
             base_path: openadr::DEFAULT_BASE_PATH.to_string(),
             ..Default::default()
         })
+        // Off by default, and then `/notifiers/ws` is not routed at all. Without TLS, because the
+        // probe speaks to the router directly.
+        .websocket(openadr::vtn::WebSocketPolicy::without_tls())
         .build();
     let router = vtn.router();
 
@@ -245,10 +270,18 @@ async fn probe(operations: &[Operation]) -> Result<Vec<String>> {
             ));
             continue;
         }
-        if status == StatusCode::UNAUTHORIZED || slug == "missing-scope" {
+        let bl_refused = status == StatusCode::UNAUTHORIZED || slug == "missing-scope";
+        if bl_refused && !operation.ven_only() {
             problems.push(format!(
                 "{} {} refused a business-logic credential ({status}, {slug:?}); the document asks \
                  for {:?}",
+                operation.method, operation.path, operation.scopes
+            ));
+        }
+        if !bl_refused && operation.ven_only() {
+            problems.push(format!(
+                "{} {} demands {:?} — a VEN's alone — and a business-logic credential was not \
+                 refused for lack of it ({status}, {slug:?})",
                 operation.method, operation.path, operation.scopes
             ));
         }

@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.12.0] — 2026-12-03
+
+OpenADR 3 **1.1.0** (Alliance release of 2026-12-01), as a hard cut: there is no 3.1.0 mode.
+Every Changelog item and what this crate did with it:
+[specification coverage](https://hupe1980.github.io/openadr/docs/spec-coverage/).
+
+### Breaking
+
+- `SPEC_VERSION = "1.1.0"`, base path `/openadr3/1.1.0`; mDNS advertises `1.1.0`.
+- **Targeting:** a VEN sees untargeted objects, objects carrying a granted target, and objects with
+  a `nestedTargets` list it is wholly granted. `?targets=` only narrows, and for a VEN matches only
+  targets it can see. `core::TargetFilter` is `Any | Granted | Carries | GrantedCarries`;
+  `Access::visible` replaces `visible_targets`.
+- **One request schema per object:** `VenRequest` and `ResourceRequest` are structs (`new`,
+  `for_client`, `for_ven`); the `Bl*`/`Ven*` request variants are gone. A VEN naming `targets`,
+  `clientID` or a resource's `venID` gets `403`. `Resource` carries `client_id` and requires
+  `ven_id`.
+- `ProgramRequest` has `event_payload_descriptors` and `report_payload_descriptors`; the
+  `PayloadDescriptor` enum is gone.
+- Timestamps are exactly `YYYY-MM-DDTHH:MM:SSZ` or a non-`-00:00` offset, written to the second.
+- `Scope::DeleteReports` guards `DELETE /reports`; business logic no longer holds `write_reports`.
+  `GET /notifiers` needs `read_ven_objects`.
+- `Notification.targets`, `VenConfig::with_targets`, `Duration: Default` and
+  `VtnConfig::program_name_lookup` are gone.
+- `ClientError::TokenRefused { status, error }` carries the RFC 6749 `authError`.
+- `VenRuntime::submit_due_reports` returns `Vec<FiledReport>` (`Created` or `Uploaded`).
+- `Principal::expires_at`, set by an `Authenticator` from the credential's expiry.
+- Storage schema version 3 (outbox socket routes). No migrations: recreate the database.
+- Subscriptions are validated per entry: `WEBSOCKET` where it is not served, or with a
+  `callbackUrl`/`bearerToken`, is `400`; `WEBHOOK` without webhook delivery is `501`.
+
+### Added
+
+- **WebSocket notifications** (feature `websocket`): `GET /notifiers/ws`, `wss` only, one
+  connection per `clientID`, closed at `max_age` or token expiry. `VtnBuilder::websocket`,
+  `openadr vtn --websocket [--websocket-without-tls]`; `Client::notifications()`;
+  `ven::WebSocketPush`.
+- **Report upload over MQTT:** `VtnBuilder::mqtt_uploads` / `--mqtt-uploads`, the upload topic
+  endpoint, broker ACL rules, `openadr_mqtt_uploads_total{outcome}`; `ven::MqttUpload` and
+  `VenRuntime::upload_over`.
+- **Reporting by exception:** `ReportDescriptor::conditions()`, `core::Exceptions`; the VEN runtime
+  files only when a condition trips or the heartbeat is due. The VTN refuses conditions without a
+  `readingType`.
+- **Payload labels:** label-first descriptor lookup; the VEN labels its report payloads.
+  `DueReport::payload_label`, `DueReport::wire_type()`.
+- **Pagination:** `limit` defaults to 50 and is capped, not refused; collection reads send
+  `Link: rel="next"`, followed by `Client::get_all_json`, `Collection::list_all`,
+  `openadr query --all` and the VEN runtime.
+- New 1.1.0 fields stored and returned: `nestedTargets`, `payloadLabel`, `curveUnits`,
+  `conditions`, event `attributes`, `mechanism`, `upstreamSupported`.
+- `SubscriptionRequest::new`, `ObjectOperation::websocket`,
+  `Report::payload_descriptor_in(&event, &program, type)`.
+- A rejected token answers `401` with `error="invalid_token"`; an authenticator outage `503`.
+- Conformance: 62 checks (13 new), 61 proven able to fail.
+
+### Fixed
+
+- **Privacy:** notifications carried every target of a programme or event; the embedded object is
+  now target-hidden like a read.
+- **Privacy:** a VEN could report on an event it cannot see, and so learn it exists.
+- `randomizeStart` moved only the label, so a fleet still switched on the same second. The offset
+  now applies during expansion (`core::StartJitter`, `IntervalExpander::with_jitter`).
+- A VTN that pages smaller than asked no longer truncates a VEN's schedule.
+
 ## [0.11.1] — 2026-11-29
 
 - **Fixed:** a peer's number could read as a neighbouring decimal (`122412415864951.39` as `…951.4`):
@@ -117,8 +181,7 @@ The first five minutes. **Breaking**, deliberately — pre-1.0 changes are made 
   status and meaning; `problem_type()` and `slug_of()` look one up. The published registry is held
   to the same text.
 - `openadr conformance` reads `OPENADR_CLIENT_ID`/`_SECRET` and `OPENADR_VEN_CLIENT_ID`/`_SECRET`
-  when no credential flag is given; `examples/ven` reads `OPENADR_URL`, the VEN credentials and
-  `OPENADR_VEN_TARGETS`.
+  when no credential flag is given; `examples/ven` reads `OPENADR_URL` and the VEN credentials.
 - **Fluvius NetFlex NL.2.5** moved the profile to OAuth2 through Entra ID and standard report
   payloads; `adapt::Fluvius` is documented as the NL.2.4 adapter it is.
 - **The specification is pinned** (contributor tooling): `spec.lock` names the mirror commit that
@@ -385,6 +448,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.12.0]: https://github.com/hupe1980/openadr/releases/tag/v0.12.0
 [0.11.1]: https://github.com/hupe1980/openadr/releases/tag/v0.11.1
 [0.11.0]: https://github.com/hupe1980/openadr/releases/tag/v0.11.0
 [0.10.0]: https://github.com/hupe1980/openadr/releases/tag/v0.10.0

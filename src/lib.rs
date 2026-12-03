@@ -1,4 +1,4 @@
-//! # openadr — OpenADR 3.1 in Rust
+//! # openadr — OpenADR 3 (1.1.0) in Rust
 //!
 //! An implementation of the [OpenADR 3](https://www.openadr.org/) demand-response protocol: a VTN
 //! server, a VEN runtime and a typed client, over a shared wire model and a deterministic domain
@@ -87,6 +87,10 @@
 // Always: the wire model is Strings and Vecs, so an allocator is a requirement rather than a
 // choice. `no_std` here means "no operating system", not "no heap".
 extern crate alloc;
+
+// Only the client half of `websocket` frames sockets itself; the VTN half uses axum's.
+#[cfg(all(feature = "websocket", not(feature = "client")))]
+use tokio_tungstenite as _;
 
 pub mod core;
 pub mod model;
@@ -184,7 +188,7 @@ pub mod prelude {
 /// Also the single source of truth for `cargo xtask codegen`, which generates the payload table
 /// from this version's enumeration files — so the table and the crate cannot describe different
 /// releases.
-pub const SPEC_VERSION: &str = "3.1.0";
+pub const SPEC_VERSION: &str = "1.1.0";
 
-/// Default base path a VTN is mounted under (`/openadr3/3.1.0`).
-pub const DEFAULT_BASE_PATH: &str = "/openadr3/3.1.0";
+/// Default base path a VTN is mounted under (`/openadr3/1.1.0`).
+pub const DEFAULT_BASE_PATH: &str = "/openadr3/1.1.0";

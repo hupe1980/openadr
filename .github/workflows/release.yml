@@ -135,7 +135,7 @@ jobs:
           bin: openadr
           target: ${{ matrix.target }}
           build-tool: cargo
-          features: vtn,client,ven,conformance,internal-auth,external-auth,sqlite,postgres,webhook,mqtt,mdns,tls
+          features: vtn,client,ven,conformance,internal-auth,external-auth,sqlite,postgres,webhook,mqtt,websocket,mdns,tls
           archive: openadr-$tag-$target
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}

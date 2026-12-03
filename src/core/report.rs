@@ -1,37 +1,17 @@
 //! When a VEN must produce a report, and which intervals it must cover.
 //!
-//! A `reportDescriptor` is four integers with `-1` sentinels, a boolean and an enum, and between
-//! them they express historical reports, forecasts, rolling windows, periodic batches, ad-hoc
-//! reports and endless repetition (User Guide §7.5). This module turns that into a list of due times.
+//! Turns a `reportDescriptor`'s integers and `-1` sentinels into a list of due reports
+//! (User Guide §7.5). Works on an [`IntervalSequence`] so looping events
+//! `[UG §7.3 Looping intervals]` and implied intervals `[UG §8.7, §8.8]` index like declared ones.
 //!
-//! Reports are resolved against an [`IntervalSequence`], not a slice, because two of the
-//! specification's worked scenarios need intervals the event never lists: a looping tariff
-//! (`event.duration = P9999Y`) reports once per repetition for ever `[UG §7.3 Looping intervals]`,
-//! and a capability forecast counts forty-eight intervals out of an event that declares none at all
-//! `[UG §8.7, §8.8]`. Both are ordinary indexing into the sequence.
+//! Two readings of ambiguous spec examples:
 //!
-//! ## Two places the source material contradicts itself
-//!
-//! **Where `startInterval` points.** §7.5 "Report on a subset of intervals" (`startInterval = 1`,
-//! `numIntervals = 3`) shows a report covering intervals 1–3, i.e. `startInterval` as the *first
-//! covered* interval. "Report on a subset of intervals at a regular period" (`startInterval = 1`,
-//! `numIntervals = 2`, `frequency = 2`, `repeat = 3`) and the rolling example both show
-//! `startInterval` as the *generation point*, with `numIntervals` counted backwards from it when
-//! `historical` is true. The latter reading is the one that makes all the fully-specified examples
-//! work, and it is the one implemented (D-012).
-//!
-//! There is no switch for the other reading. An ambiguity in a specification is resolved once, with
-//! the evidence written down, rather than forked through the three hardest branches in this module
-//! and handed to a caller who has less information than whoever read both examples.
-//!
-//! **When a forecast is generated.** §7.5's rolling timeline draws "generate report N" at the end
-//! of the range each report covers, in both directions. §8.7 and §8.8 — the two complete worked
-//! forecast scenarios, with rationale — say the opposite: "startInterval = 0 indicates that a
-//! report should be generated when the first interval has *begun*", as does §7.5's own "Forecast
-//! reporting" diagram ("report 1 at beginning of interval 1"). The prose wins, because a forecast
-//! delivered at the end of the window it forecasts is not a forecast. So a report is due at its
-//! **anchor interval's boundary**: the end of it when reporting backwards, the start of it when
-//! reporting forwards.
+//! - `startInterval` is the *generation point*, with `numIntervals` counted backwards from it when
+//!   `historical` is true. This fits every fully specified §7.5 example; "Report on a subset of
+//!   intervals" alone reads it as the first covered interval.
+//! - A report is due at its anchor interval's boundary: the end when reporting backwards, the start
+//!   when reporting forwards, so a forecast arrives before the window it forecasts (§7.5, §8.7,
+//!   §8.8).
 
 use crate::std_shim::Vec;
 
@@ -42,44 +22,30 @@ use super::interval::IntervalSequence;
 /// One report the VEN owes, with the window it must cover.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReportDue {
-    /// Which repetition of the descriptor's schedule this is, counted from the event's first
-    /// interval and stable whatever window it was computed over.
-    ///
-    /// Stability is what makes it usable as the memory of what has already been filed: the same
-    /// report has the same sequence number on every poll, on a restart, and after a resync.
+    /// Which repetition of the schedule this is, counted from the event's first interval. Stable
+    /// across windows and restarts, so it can key what has already been filed.
     pub sequence: u64,
-    /// When the report becomes due — the boundary of the interval `startInterval` anchors on.
-    ///
-    /// `None` when that boundary is unknown because the interval is open-ended, in which case the
-    /// VEN reports at its own discretion.
+    /// When the report becomes due: the boundary of the interval `startInterval` anchors on.
+    /// `None` when that interval is open-ended; the VEN then reports at its discretion.
     pub due_at: Option<Timestamp>,
     /// Start of the covered range.
     pub covers_from: Timestamp,
     /// End of the covered range, if bounded.
     pub covers_to: Option<Timestamp>,
-    /// The interval ids to quote, in order.
-    ///
-    /// Empty when the descriptor asks for `OPEN_INTERVALS`, where the VEN chooses its own, and for
-    /// an event whose intervals are implied, where the specification leaves the ids to the VEN.
+    /// The interval ids to quote, in order. Empty for `OPEN_INTERVALS` and for implied intervals,
+    /// where the VEN chooses the ids.
     pub interval_ids: Vec<i32>,
 }
 
-/// Knobs for the ambiguous corners of §7.5.
+/// Resource limits for schedule computation.
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleOptions {
-    /// Ceiling on how many reports one computation may return.
-    ///
-    /// `repeat = -1` is unbounded by construction, so the window a schedule is computed over is
-    /// what normally bounds it; this is the backstop for a descriptor asking for a report every
-    /// second over a window of a week.
+    /// Ceiling on how many reports one computation may return; a backstop for `repeat = -1` with
+    /// a very short period.
     pub max_reports: u32,
-    /// Ceiling on how many intervals one report may cover.
-    ///
-    /// `numIntervals` arrives from the wire as a bare `i32`, and against a sequence that repeats
-    /// there is no "last interval" to clamp it to — so without this a descriptor asking for two
-    /// billion intervals is a loop of that length, a thousand times over.
-    /// [`IntervalExpander::DEFAULT_LIMIT`](super::IntervalExpander::DEFAULT_LIMIT) is the same
-    /// ceiling the expander applies, for the same reason.
+    /// Ceiling on how many intervals one report may cover, since a repeating sequence has no last
+    /// interval to clamp `numIntervals` to. Defaults to
+    /// [`IntervalExpander::DEFAULT_LIMIT`](super::IntervalExpander::DEFAULT_LIMIT).
     pub max_intervals: usize,
 }
 
@@ -103,8 +69,8 @@ pub struct ReportSchedule {
 impl ReportSchedule {
     /// Compute the reports due in `[from, to]` for one descriptor.
     ///
-    /// The window is a bound on the *result*, not on the schedule: sequence numbers count from the
-    /// event's first interval, so the same report keeps its number whatever window found it.
+    /// The window bounds the result only; sequence numbers still count from the event's first
+    /// interval.
     pub fn compute(
         descriptor: &ReportDescriptor,
         sequence: &IntervalSequence,
@@ -116,9 +82,8 @@ impl ReportSchedule {
 
     /// The same, with explicit options.
     ///
-    /// Infallible by construction: every sentinel and every out-of-range integer the wire can carry
-    /// has a defined reading here, and `repeat = -1` is bounded by the window and by
-    /// [`ScheduleOptions::max_reports`] rather than refused.
+    /// Infallible: every sentinel and out-of-range integer has a defined reading, and
+    /// `repeat = -1` is bounded by the window and [`ScheduleOptions::max_reports`].
     pub fn compute_with(
         descriptor: &ReportDescriptor,
         sequence: &IntervalSequence,
@@ -129,9 +94,8 @@ impl ReportSchedule {
         let ven_chooses =
             descriptor.report_intervals == ReportIntervals::OpenIntervals || sequence.is_implied();
 
-        // `frequency == 0`: the VEN reports whenever it sees fit. Nothing to schedule.
-        // An event that places nothing in time is the same case: the VEN supplies its own
-        // intervals `[UG §7.3 'report-only' event with VEN-determined intervals]`.
+        // Ad hoc (`frequency == 0`), or an event placing nothing in time: the VEN decides
+        // `[UG §7.3 'report-only' event with VEN-determined intervals]`.
         if descriptor.is_ad_hoc() || sequence.is_empty() {
             return Self {
                 due: Vec::new(),
@@ -150,16 +114,14 @@ impl ReportSchedule {
             i64::from(descriptor.num_intervals)
         };
         num = if bounded {
-            // A bounded sequence clamps itself: there are only so many intervals.
             num.min(declared)
         } else {
-            // A repeating one does not, so the ceiling has to be explicit.
             num.min(options.max_intervals as i64)
         };
         let num = num.max(1);
 
-        // Where the schedule anchors. `-1` means "the far end, in the direction the report runs":
-        // the last interval for a historical report, the first for a forecast.
+        // `-1` anchors at the far end in the report's direction: last interval if historical,
+        // first for a forecast.
         let anchor0 = if descriptor.start_interval < 0 {
             if descriptor.historical {
                 declared - 1
@@ -191,8 +153,7 @@ impl ReportSchedule {
             descriptor.repeat.max(0) as u64
         };
 
-        // Skip straight to the first repetition that can reach the window rather than walking
-        // there. A tariff that has looped hourly since 2020 is fifty thousand repetitions in.
+        // Jump to the first repetition that can reach the window instead of walking there.
         let first_k = Self::first_k_reaching(sequence, anchor0, step, from);
 
         let mut due = Vec::new();
@@ -200,7 +161,6 @@ impl ReportSchedule {
         while k < repeat && due.len() < options.max_reports as usize {
             let anchor = anchor0.saturating_add((k as i64).saturating_mul(step));
 
-            // Which intervals this report covers, and which of them it anchors on.
             let (first, last) = if descriptor.historical {
                 (anchor.saturating_sub(num).saturating_add(1), anchor)
             } else {
@@ -221,16 +181,12 @@ impl ReportSchedule {
             }
 
             let Some(covered) = Self::collect(sequence, first, last) else {
-                // The anchor itself is past the event's end. Later anchors are later still, save at
-                // the one boundary where a repetition's declared intervals are out of time order —
-                // stopping there costs at most the tail of a truncated event, and walking on would
-                // cost `max_reports` iterations of nothing on every ordinary one.
+                // The anchor is past the event's end, and later anchors (almost always) are too.
                 break;
             };
             let (covers_from, covers_to, ids) = covered;
 
-            // A report is due at the boundary of the interval it anchors on: the end of it when
-            // reporting backwards, the start of it when reporting forwards.
+            // Due at the anchor's end when historical, its start when forecasting.
             let due_at = if descriptor.historical {
                 covers_to
             } else {
@@ -273,7 +229,7 @@ impl ReportSchedule {
         let mut end = start.end;
         for index in (first + 1)..=last {
             let Some(interval) = sequence.get(u64::try_from(index).ok()?).ok()? else {
-                // The event ended part-way through the range. The report covers what exists.
+                // The event ended mid-range; cover what exists.
                 break;
             };
             ids.push(interval.id);
@@ -284,10 +240,8 @@ impl ReportSchedule {
 
     /// The first `k` whose anchor can fall at or after `from`.
     ///
-    /// Arithmetic, not a search: the interval at index `i` starts inside repetition `i / len`, so
-    /// the repetition that reaches `from` bounds `i`, and `i = anchor0 + k·step` bounds `k`. One
-    /// repetition of slack, because within a repetition the declared intervals need not be in time
-    /// order.
+    /// Computed arithmetically from the repetition reaching `from`, with one repetition of slack
+    /// because declared intervals need not be in time order.
     fn first_k_reaching(
         sequence: &IntervalSequence,
         anchor0: i64,
@@ -340,10 +294,8 @@ impl ReportSchedule {
             .min_by_key(|d| d.due_at)
     }
 
-    /// Reports that became due at or before an instant.
-    ///
-    /// A VEN that was offline catches up with this; for a "do it now" event only the most recent
-    /// window is worth sending, which is what `skip_stale` gives.
+    /// Reports that became due at or before an instant, for catching up after downtime.
+    /// `skip_stale` keeps only the most recent.
     pub fn overdue(&self, at: Timestamp, skip_stale: bool) -> Vec<&ReportDue> {
         let mut overdue: Vec<&ReportDue> = self
             .due
@@ -364,11 +316,8 @@ impl ReportSchedule {
 /// Why a set of per-resource series could not be summed into one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AggregateError {
-    /// A payload addition is not defined on, whose resources do not agree.
-    ///
-    /// A non-numeric payload — `[UG §7.8]`'s `DATA_QUALITY` of `"MISSING"`, say — has no sum, so the
-    /// only aggregate consistent with every resource is the value they all reported. Where they
-    /// disagree there is none, and picking one would be inventing the answer.
+    /// A non-numeric payload (e.g. `DATA_QUALITY` `[UG §7.8]`) whose resources reported different
+    /// values, so there is no consistent aggregate.
     #[error(
         "an aggregate report cannot combine {payload_type}: it carries values addition is not \
          defined on [UG §7.7], and the resources do not all report the same ones. Aggregate this \
@@ -397,22 +346,16 @@ pub enum AggregateError {
 
 /// Sum per-resource series into the single series an aggregate report carries.
 ///
-/// `[UG §7.7]`: "Where a VEN aggregates data from a number of resources, it may provide a single
-/// resource entry in the resources list of a report and set the resourceName to AGGREGATED_REPORT.
-/// **Aggregation means the data from a set of resources are summed.**"
+/// The result is one series named `AGGREGATED_REPORT`, even for a single resource `[UG §7.7]`.
+/// Values are summed exactly, position-wise per `(interval id, payload type)`; intervals are matched
+/// by id and take their timing from the first resource reporting them. Non-numeric payloads pass
+/// through when every resource agrees. A single series already named `AGGREGATED_REPORT` is
+/// returned unchanged.
 ///
-/// The arithmetic is written down, so it is not a decision left to the deployment. A
-/// `ven::Meter` owes the readings; the protocol owes the shape, and the shape
-/// includes the reserved name — without it a VTN cannot tell an aggregate from a resource that
-/// happens to be alone.
+/// # Errors
 ///
-/// Values are summed position-wise within each `(interval id, payload type)` on exact decimals, so
-/// a thousand meters at 0.1 kWh give 100. Intervals are matched by id — which is what a report's
-/// ids are for — and take their timing from the first resource that reported them.
-///
-/// Already aggregated input passes through untouched: a meter returning one series named
-/// `AGGREGATED_REPORT` has done the work itself, which a deployment must whenever the sum is not a
-/// sum of the numbers the VEN can see.
+/// [`AggregateError::NotSummable`] when non-numeric values disagree, [`AggregateError::Ragged`]
+/// when resources report different value counts for one payload.
 pub fn aggregate(
     resources: Vec<crate::model::ReportResource>,
 ) -> Result<Vec<crate::model::ReportResource>, AggregateError> {
@@ -427,9 +370,8 @@ pub fn aggregate(
         return Ok(resources);
     }
 
-    // Interval id → payload type → the values each resource reported, in first-seen order. The
-    // combining happens after everything is collected, because whether a payload type can be
-    // *summed* is a property of every resource's values for it and not of the first one's.
+    // Interval id → payload type → each resource's values, in first-seen order. Combined only once
+    // all are collected, since summability depends on every resource's values.
     type Series = Vec<(crate::model::PayloadType, Vec<Vec<Value>>)>;
     let mut collected: BTreeMap<i32, Series> = BTreeMap::new();
     let mut periods: BTreeMap<i32, Option<crate::model::IntervalPeriod>> = BTreeMap::new();
@@ -479,10 +421,8 @@ pub fn aggregate(
 
 /// Combine what every resource reported for one payload type in one interval.
 ///
-/// Summed where every value is a number, which is `[UG §7.7]`'s rule. Where they are not — a
-/// `DATA_QUALITY` of `"MISSING"` `[UG §7.8]`, an `OPERATING_STATE`, a private string — there is no
-/// sum, and the only value consistent with every resource is the one they all reported. That is a
-/// carry-through rather than a choice; where they disagree, refusing is the only honest answer.
+/// Summed when every value is a number `[UG §7.7]`; otherwise carried through if all resources
+/// agree (e.g. `DATA_QUALITY` `[UG §7.8]`), and refused if not.
 fn combine(
     payload_type: &crate::model::PayloadType,
     interval: i32,
@@ -529,6 +469,117 @@ fn combine(
         }
     }
     Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Reporting by exception
+// ---------------------------------------------------------------------------
+
+/// When a conditioned descriptor wants a report: on a large enough change, and, when its
+/// `frequency` is above zero, at the latest every `frequency` intervals `[CL API-13]`.
+///
+/// Pure: the VEN keeps one [`ExceptionState`] per resource and calls [`Exceptions::decide`] with
+/// each new reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exceptions {
+    /// The triggers.
+    pub conditions: crate::model::Conditions,
+    /// The longest gap between reports, in seconds: `frequency × interval period`. `None` when the
+    /// descriptor is purely by exception (`frequency` 0) or the period is unknown.
+    pub heartbeat_secs: Option<i64>,
+}
+
+/// What a resource last reported, which every condition is measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExceptionState {
+    /// The reported value.
+    pub value: rust_decimal::Decimal,
+    /// When it was reported.
+    pub at: Timestamp,
+}
+
+/// Why a report is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// Nothing has been reported yet, so there is no baseline to measure a change from.
+    First,
+    /// A condition was exceeded.
+    Condition,
+    /// The heartbeat came round with no condition met.
+    Heartbeat,
+}
+
+/// What [`Exceptions::decide`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// File a report.
+    Report(Reason),
+    /// Nothing to report.
+    Hold,
+}
+
+impl Exceptions {
+    /// The rule for a descriptor, or `None` when it has no conditions. `period_secs` is the
+    /// event's interval period, used for the heartbeat when `frequency > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`ReportDescriptor::conditions`] refuses.
+    pub fn for_descriptor(
+        descriptor: &ReportDescriptor,
+        period_secs: Option<i64>,
+    ) -> Result<Option<Self>, crate::model::ConditionError> {
+        let Some(conditions) = descriptor.conditions()? else {
+            return Ok(None);
+        };
+        let heartbeat_secs = (descriptor.frequency > 0)
+            .then_some(period_secs)
+            .flatten()
+            .filter(|secs| *secs > 0)
+            .and_then(|secs| secs.checked_mul(i64::from(descriptor.frequency)));
+        Ok(Some(Self {
+            conditions,
+            heartbeat_secs,
+        }))
+    }
+
+    /// Whether `reading`, taken at `at`, is to be reported, given what was `last` reported.
+    ///
+    /// - With nothing reported yet: report, as the baseline.
+    /// - `DELTA_ABSOLUTE`: report when `|reading − last|` strictly exceeds the threshold.
+    /// - `DELTA_RELATIVE`: report when `|reading − last| / |last|` exceeds it; from zero, any
+    ///   change reports.
+    /// - Otherwise, report when the heartbeat has elapsed since `last`.
+    pub fn decide(
+        &self,
+        last: Option<&ExceptionState>,
+        reading: rust_decimal::Decimal,
+        at: Timestamp,
+    ) -> Decision {
+        let Some(last) = last else {
+            return Decision::Report(Reason::First);
+        };
+        let change = (reading - last.value).abs();
+        let absolute = self.conditions.absolute.is_some_and(|t| change > t);
+        let relative = self.conditions.relative.is_some_and(|t| {
+            if last.value.is_zero() {
+                !change.is_zero()
+            } else {
+                change / last.value.abs() > t
+            }
+        });
+        if absolute || relative {
+            return Decision::Report(Reason::Condition);
+        }
+        let heartbeat = self
+            .heartbeat_secs
+            .is_some_and(|secs| at.as_second() - last.at.as_second() >= secs);
+        if heartbeat {
+            Decision::Report(Reason::Heartbeat)
+        } else {
+            Decision::Hold
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,8 +676,7 @@ mod tests {
 
     #[test]
     fn aggregation_sums_the_resources_interval_by_interval() {
-        // `[UG §7.7]`: "Aggregation means the data from a set of resources are summed." Matched by
-        // interval id, which is what a report's ids are for.
+        // `[UG §7.7]`: summed, matched by interval id.
         let out = aggregate(vec![
             series("meter-a", &[(0, "USAGE", &["1.5"]), (1, "USAGE", &["2.0"])]),
             series(
@@ -649,8 +699,7 @@ mod tests {
 
     #[test]
     fn aggregation_is_exact() {
-        // The reason `Value::Number` is a decimal. A thousand meters at a tenth of a kilowatt-hour
-        // is a hundred, not 99.99999999999859.
+        // Decimal arithmetic: 1000 × 0.1 is exactly 100.
         let out = aggregate(
             (0..1_000)
                 .map(|n| series(&format!("m{n}"), &[(0, "USAGE", &["0.1"])]))
@@ -672,16 +721,13 @@ mod tests {
 
     #[test]
     fn a_meter_that_has_already_aggregated_is_left_alone() {
-        // A sum across resources is not always a sum of the numbers a VEN holds, so a deployment
-        // that has done the work says so with the reserved name and the runtime does not re-do it.
         let mine = vec![series("AGGREGATED_REPORT", &[(0, "USAGE", &["7"])])];
         assert_eq!(aggregate(mine.clone()).unwrap(), mine);
     }
 
     #[test]
     fn one_ordinary_resource_is_still_named_as_an_aggregate() {
-        // A VEN with one resource asked for an aggregate report must still say that is what this
-        // is: a VTN cannot tell an aggregate from a resource that happens to be alone.
+        // Otherwise a VTN cannot tell an aggregate from a lone resource.
         let out = aggregate(vec![series("only-meter", &[(0, "USAGE", &["3"])])]).unwrap();
         assert!(out[0].resource_name.is_aggregated());
         assert_eq!(summed(&out[0], 0), ["3"]);
@@ -689,10 +735,7 @@ mod tests {
 
     #[test]
     fn a_payload_with_no_sum_is_carried_through_when_every_resource_agrees() {
-        // `[UG §7.8]`: a `DATA_QUALITY` payload sits *beside* the quantity it characterises, so an
-        // aggregate report legally carries both. Refusing the whole report because one of its
-        // payloads has no sum would make a shape the User Guide gives a worked example of
-        // impossible to file.
+        // `[UG §7.8]`: `DATA_QUALITY` sits beside the quantity it characterises.
         use crate::model::{Interval, ReportResource, Value, ValuesMap};
         let with_quality = |name: &str, usage: &str, quality: &str| ReportResource {
             resource_name: name.parse().unwrap(),
@@ -726,8 +769,7 @@ mod tests {
         assert_eq!(payloads[1].value_type.as_str(), "DATA_QUALITY");
         assert_eq!(payloads[1].values, vec![Value::String("MISSING".into())]);
 
-        // And where the resources disagree there is no consistent answer, so it is refused rather
-        // than resolved by whichever came first.
+        // Disagreement is refused.
         assert!(matches!(
             aggregate(vec![
                 with_quality("a", "0.012", "MISSING"),
@@ -756,8 +798,7 @@ mod tests {
             Err(AggregateError::NotSummable { .. })
         ));
 
-        // And series that do not line up: there is no correspondence to sum along, and picking one
-        // would be inventing data.
+        // Series of different lengths cannot be summed.
         let ragged = aggregate(vec![
             series("a", &[(0, "USAGE", &["1", "2"])]),
             series("b", &[(0, "USAGE", &["1"])]),
@@ -781,10 +822,8 @@ mod tests {
 
     #[test]
     fn a_forecast_with_defaults_covers_every_interval_and_is_due_before_them() {
-        // §7.5 "Forecast reporting": every default except `historical = false`. The diagram puts
-        // the report at the *beginning* of the first interval, and it covers all four — so the
-        // `startInterval = -1` sentinel points at the far end in the direction of travel, which
-        // for a forecast is the first interval, not the last.
+        // §7.5 "Forecast reporting": defaults with `historical = false`; due at the start of the
+        // first interval, covering all four.
         let mut rd = descriptor();
         rd.historical = false;
         let s = schedule(&rd, &hourly(4));
@@ -846,18 +885,8 @@ mod tests {
 
     #[test]
     fn the_subset_example_is_the_one_that_disagrees_with_the_reading_kept() {
-        // §7.5 "Report on a subset of intervals" — `startInterval = 1`, `numIntervals = 3` — draws
-        // a report covering intervals 1-3, which is `startInterval` as the *first covered* one.
-        //
-        // Under the reading implemented here it anchors on interval 1 and counts three backwards,
-        // clamped at zero: intervals 0-1. That is a real divergence from that diagram and it is
-        // asserted rather than hidden, because the alternative was a flag nothing set (D-044) that
-        // forked the three hardest branches in this module.
-        //
-        // The reading is kept because the other three §7.5 scenarios are fully specified — they
-        // state `frequency` and `repeat`, so every report in the series is drawn — and all three
-        // only work as generation points. This one states neither, so it is the example with the
-        // least information and the one that loses (D-012).
+        // §7.5 "Report on a subset of intervals" draws intervals 1-3. As a generation point (see
+        // the module docs), `startInterval = 1` counting three backwards gives 0-1 instead.
         let mut rd = descriptor();
         rd.start_interval = 1;
         rd.num_intervals = 3;
@@ -877,8 +906,7 @@ mod tests {
 
     #[test]
     fn a_report_only_event_leaves_timing_to_the_ven() {
-        // No intervals and no `intervalPeriod`: nothing places the event in time, so the VEN
-        // supplies both the timing and the intervals `[UG §7.3]`.
+        // No intervals and no `intervalPeriod`: the VEN supplies timing and intervals `[UG §7.3]`.
         let event = EventRequest::new("prg-1".parse().unwrap());
         let sequence = IntervalExpander::at(ts(MIDNIGHT)).sequence(&event).unwrap();
         assert!(sequence.is_empty());
@@ -945,10 +973,8 @@ mod tests {
 
     #[test]
     fn a_looping_event_reports_once_per_repetition() {
-        // §7.5 "Looping intervals": 24 hourly intervals, `event.duration = P9999Y`. The schedule
-        // continues past the declared list, and a report's sequence number counts from the first
-        // interval — so the report the VEN owes on the third day is number 2 whichever window
-        // found it.
+        // §7.5 "Looping intervals": 24 hourly intervals, `event.duration = P9999Y`. Sequence
+        // numbers count from the first interval regardless of window.
         let mut event = hourly_event(24);
         event.duration = Some("P9999Y".parse().unwrap());
         let mut rd = descriptor();
@@ -972,8 +998,7 @@ mod tests {
 
     #[test]
     fn a_repetition_far_from_the_first_is_reached_by_arithmetic() {
-        // The same tariff, looked at a year in. Walking there would be 365 repetitions; the
-        // schedule is computed from the window, so the answer costs the same as the first day's.
+        // The same tariff, a year in.
         let mut event = hourly_event(24);
         event.duration = Some("P9999Y".parse().unwrap());
         let mut rd = descriptor();
@@ -986,8 +1011,7 @@ mod tests {
             ts("2027-01-01T00:00:00Z"),
             ts("2027-01-02T00:00:00Z"),
         );
-        // Report `k` covers repetition `k` and falls due at its end, so the one due on the first
-        // of 2027 is number 364 — 2026 is not a leap year.
+        // Report `k` is due at the end of repetition `k`; 2026 has 365 days.
         assert_eq!(s.due().len(), 2);
         assert_eq!(s.due()[0].sequence, 364);
         assert_eq!(s.due()[0].due_at, Some(ts("2027-01-01T00:00:00Z")));
@@ -996,8 +1020,7 @@ mod tests {
 
     #[test]
     fn implied_intervals_carry_a_capability_forecast() {
-        // §8.7: an event with an `intervalPeriod` and no `intervals` at all. Forty-eight hourly
-        // intervals are implied by the period; the descriptor counts them.
+        // §8.7: an `intervalPeriod` and no `intervals`; the descriptor counts 48 implied ones.
         let mut event = EventRequest::new("prg-1".parse().unwrap());
         event.interval_period = Some(IntervalPeriod::new(
             StartTime::At(ts("2023-02-10T00:00:00Z")),
@@ -1057,8 +1080,7 @@ mod tests {
 
     #[test]
     fn a_hostile_num_intervals_is_clamped_rather_than_walked() {
-        // `numIntervals` is a bare `i32` on the wire, and a repeating sequence has no last interval
-        // to clamp it against. Two billion intervals a thousand times over is not a schedule.
+        // A repeating sequence has no last interval to clamp `numIntervals` against.
         let mut event = hourly_event(24);
         event.duration = Some("P9999Y".parse().unwrap());
         let mut rd = descriptor();
@@ -1079,6 +1101,162 @@ mod tests {
             },
         );
         assert_eq!(s.due()[0].interval_ids.len(), 100);
+    }
+
+    fn exceptions(conditions: &str, frequency: i32) -> Exceptions {
+        let descriptor: ReportDescriptor = serde_json::from_str(&format!(
+            r#"{{"payloadType":"USAGE","readingType":"DIRECT_READ","frequency":{frequency},
+                "conditions":{conditions}}}"#
+        ))
+        .unwrap();
+        Exceptions::for_descriptor(&descriptor, Some(15 * 60))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn dec(s: &str) -> rust_decimal::Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_relative_threshold_is_measured_from_the_last_reported_value() {
+        // 5 %: 4 % holds and 6 % reports.
+        let rule = exceptions(r#"[{"type":"DELTA_RELATIVE","values":[0.05]}]"#, 0);
+        let t0 = ts("2026-02-11T00:00:00Z");
+        assert_eq!(
+            rule.decide(None, dec("100"), t0),
+            Decision::Report(Reason::First)
+        );
+        let last = ExceptionState {
+            value: dec("100"),
+            at: t0,
+        };
+        assert_eq!(rule.decide(Some(&last), dec("104"), t0), Decision::Hold);
+        assert_eq!(rule.decide(Some(&last), dec("96"), t0), Decision::Hold);
+        assert_eq!(
+            rule.decide(Some(&last), dec("106"), t0),
+            Decision::Report(Reason::Condition)
+        );
+        // "Exceeds" is strict.
+        assert_eq!(rule.decide(Some(&last), dec("105"), t0), Decision::Hold);
+        // From zero, any change is a change.
+        let zero = ExceptionState {
+            value: dec("0"),
+            at: t0,
+        };
+        assert_eq!(
+            rule.decide(Some(&zero), dec("0.001"), t0),
+            Decision::Report(Reason::Condition)
+        );
+        assert_eq!(rule.decide(Some(&zero), dec("0"), t0), Decision::Hold);
+        // No heartbeat with frequency 0, however long it has been.
+        assert_eq!(
+            rule.decide(Some(&last), dec("100"), ts("2027-02-11T00:00:00Z")),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn with_a_frequency_the_heartbeat_comes_after_that_many_intervals() {
+        // Frequency 4 over PT15M is an hour.
+        let rule = exceptions(
+            r#"[{"type":"DELTA_ABSOLUTE","values":[10]},{"type":"DELTA_RELATIVE","values":[0.05]}]"#,
+            4,
+        );
+        assert_eq!(rule.heartbeat_secs, Some(3600));
+        let last = ExceptionState {
+            value: dec("100"),
+            at: ts("2026-02-11T00:00:00Z"),
+        };
+        assert_eq!(
+            rule.decide(Some(&last), dec("101"), ts("2026-02-11T00:45:00Z")),
+            Decision::Hold
+        );
+        assert_eq!(
+            rule.decide(Some(&last), dec("101"), ts("2026-02-11T01:00:00Z")),
+            Decision::Report(Reason::Heartbeat)
+        );
+        // The absolute threshold alone can trigger.
+        let big = ExceptionState {
+            value: dec("1000"),
+            at: last.at,
+        };
+        assert_eq!(
+            rule.decide(Some(&big), dec("1011"), last.at),
+            Decision::Report(Reason::Condition)
+        );
+    }
+
+    /// A seeded week of 15-minute readings files exactly the reports an independent count implies,
+    /// deterministically.
+    #[test]
+    fn a_simulated_week_reports_exactly_what_the_thresholds_imply() {
+        fn walk(seed: u64) -> Vec<rust_decimal::Decimal> {
+            // xorshift: deterministic and dependency-free.
+            let mut x = seed;
+            let mut value = rust_decimal::Decimal::from(1000);
+            (0..7 * 96)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    // A step of −40..=+40 in tenths.
+                    let step = i64::try_from(x % 801).unwrap() - 400;
+                    value += rust_decimal::Decimal::new(step, 1);
+                    value
+                })
+                .collect()
+        }
+        fn run(seed: u64) -> Vec<(usize, Reason)> {
+            let rule = exceptions(r#"[{"type":"DELTA_RELATIVE","values":[0.05]}]"#, 8);
+            let start = ts("2026-02-09T00:00:00Z");
+            let mut last: Option<ExceptionState> = None;
+            let mut filed = Vec::new();
+            for (i, reading) in walk(seed).into_iter().enumerate() {
+                let at = start
+                    .checked_add_seconds(i64::try_from(i).unwrap() * 900)
+                    .unwrap();
+                if let Decision::Report(why) = rule.decide(last.as_ref(), reading, at) {
+                    filed.push((i, why));
+                    last = Some(ExceptionState { value: reading, at });
+                }
+            }
+            filed
+        }
+        let filed = run(0x5eed);
+        assert_eq!(
+            filed,
+            run(0x5eed),
+            "the same seed must give the same reports"
+        );
+
+        // Independent count with the rule written out by hand.
+        let readings = walk(0x5eed);
+        let (mut expected, mut base, mut since) = (vec![(0, Reason::First)], readings[0], 0usize);
+        for (i, r) in readings.iter().enumerate().skip(1) {
+            let changed = (*r - base).abs() / base.abs() > dec("0.05");
+            if changed || i - since >= 8 {
+                expected.push((
+                    i,
+                    if changed {
+                        Reason::Condition
+                    } else {
+                        Reason::Heartbeat
+                    },
+                ));
+                base = *r;
+                since = i;
+            }
+        }
+        assert_eq!(filed, expected);
+        assert!(
+            filed.iter().any(|(_, r)| *r == Reason::Condition),
+            "the walk should trigger"
+        );
+        assert!(
+            filed.len() < readings.len() / 4,
+            "by exception, not every interval"
+        );
     }
 
     #[test]

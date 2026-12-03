@@ -16,8 +16,8 @@
 //!   schema's `required` list is compared against. A required field that vanishes when nothing is
 //!   set is a body the VTN would reject.
 //!
-//! A difference is not automatically a defect: the crate deliberately departs from 3.1.0 in a
-//! handful of places, and each of those is listed in [`ACCEPTED`] with the reason. Anything not on
+//! A difference is not automatically a defect: the crate deliberately departs from the document in
+//! a handful of places, and each of those is listed in [`ACCEPTED`] with the reason. Anything not on
 //! that list fails the check, so a *new* divergence has to be looked at and either fixed or
 //! written down.
 
@@ -32,14 +32,7 @@ use serde_yaml_ng::Value as Yaml;
 ///
 /// `(schema, field, why)`. Keep it short: a long list means the model and the document have
 /// drifted apart rather than that the document is wrong.
-const ACCEPTED: &[(&str, &str, &str)] = &[(
-    "resource",
-    "clientID",
-    "3.1.0 composes `resource` from `BlResourceRequest`, which required `clientID`; 3.1.1 removed \
-     it as redundant with `venID`, and a resource's owner is its VEN's owner. Carrying it would \
-     mean a denormalised column and a join on every read, for a field the next release deletes. \
-     The request bodies still accept it — see concepts/SPEC.md and the public spec-notes page.",
-)];
+const ACCEPTED: &[(&str, &str, &str)] = &[];
 
 /// One type to check: its schema name, a full instance and a minimal one.
 struct Subject {
@@ -282,9 +275,13 @@ fn full_program() -> ProgramRequest {
     p.program_descriptions = Some(vec![ProgramDescription {
         url: "https://example.com/tariff".into(),
     }]);
-    p.payload_descriptors = Some(vec![PayloadDescriptor::Event(EventPayloadDescriptor::new(
+    p.event_payload_descriptors = Some(vec![EventPayloadDescriptor::new(
         "PRICE".parse().expect("literal"),
-    ))]);
+    )]);
+    p.report_payload_descriptors = Some(vec![ReportPayloadDescriptor::new(
+        "USAGE".parse().expect("literal"),
+    )]);
+    p.nested_targets = vec![vec!["region-a".parse().expect("literal")]];
     p.attributes = Some(vec![values()]);
     p.targets = vec!["group1".parse().expect("literal")];
     p
@@ -296,11 +293,14 @@ fn full_event() -> EventRequest {
     e.duration = Some("PT1H".parse().expect("literal"));
     e.priority = Priority::new(1);
     e.targets = vec!["group1".parse().expect("literal")];
+    e.nested_targets = vec![vec!["region-a".parse().expect("literal")]];
+    e.attributes = Some(vec![values()]);
     e.report_descriptors = Some(vec![full_report_descriptor()]);
     e.payload_descriptors = Some(vec![
         EventPayloadDescriptor::new("PRICE".parse().expect("literal"))
             .with_units("KWH".parse().expect("literal"))
-            .with_currency("EUR"),
+            .with_currency("EUR")
+            .with_payload_label("day-ahead"),
     ]);
     e.interval_period = Some(period());
     e.intervals = Some(vec![Interval::new(0, vec![values()]).with_period(period())]);
@@ -311,7 +311,10 @@ fn full_report_descriptor() -> ReportDescriptor {
     let mut d = ReportDescriptor::new("USAGE".parse().expect("literal"));
     d.reading_type = Some("DIRECT_READ".into());
     d.units = Some("KWH".parse().expect("literal"));
+    d.payload_label = Some("site total".into());
     d.targets = vec!["group1".parse().expect("literal")];
+    d.nested_targets = vec![vec!["region-a".parse().expect("literal")]];
+    d.conditions = Some(vec![values()]);
     d.aggregate = true;
     d.start_interval = 0;
     d.num_intervals = 24;
@@ -343,13 +346,16 @@ fn full_subscription() -> SubscriptionRequest {
     SubscriptionRequest {
         client_name: "VEN-1".parse().expect("literal"),
         program_id: Some(oid("prg-1")),
-        object_operations: vec![ObjectOperation {
-            objects: vec![ObjectType::Event],
-            operations: vec![Operation::Create],
-            callback_url: "https://example.com/hook".into(),
-            bearer_token: Some("token".into()),
-        }],
+        object_operations: vec![
+            ObjectOperation::webhook(
+                vec![ObjectType::Event],
+                vec![Operation::Create],
+                "https://example.com/hook",
+            )
+            .with_bearer_token("token"),
+        ],
         targets: vec!["group1".parse().expect("literal")],
+        nested_targets: vec![vec!["region-a".parse().expect("literal")]],
     }
 }
 
@@ -368,60 +374,34 @@ fn subjects() -> Vec<Subject> {
     let minimal_subscription = SubscriptionRequest {
         client_name: "VEN-1".parse().expect("literal"),
         program_id: None,
-        object_operations: vec![ObjectOperation {
-            objects: vec![ObjectType::Event],
-            operations: vec![Operation::Create],
-            callback_url: "https://example.com/hook".into(),
-            bearer_token: None,
-        }],
+        object_operations: vec![ObjectOperation::webhook(
+            vec![ObjectType::Event],
+            vec![Operation::Create],
+            "https://example.com/hook",
+        )],
         targets: Vec::new(),
+        nested_targets: Vec::new(),
     };
 
-    let bl_ven = VenRequest::Bl(BlVenRequest {
-        client_id: "client-1".parse().expect("literal"),
-        ven_name: "ven-1".parse().expect("literal"),
-        targets: vec!["group1".parse().expect("literal")],
-        attributes: Some(vec![values()]),
-    });
-    let minimal_bl_ven = VenRequest::Bl(BlVenRequest {
-        client_id: "client-1".parse().expect("literal"),
-        ven_name: "ven-1".parse().expect("literal"),
-        targets: Vec::new(),
-        attributes: None,
-    });
-    let ven_ven = VenRequest::Ven(VenVenRequest {
-        ven_name: "ven-1".parse().expect("literal"),
-        attributes: Some(vec![values()]),
-    });
-    let minimal_ven_ven = VenRequest::Ven(VenVenRequest {
-        ven_name: "ven-1".parse().expect("literal"),
-        attributes: None,
-    });
+    let full_ven = VenRequest::for_client(
+        "client-1".parse().expect("literal"),
+        "ven-1".parse().expect("literal"),
+        vec!["group1".parse().expect("literal")],
+    )
+    .with_attributes(vec![values()]);
+    let minimal_ven = VenRequest::new("ven-1".parse().expect("literal"));
 
-    let bl_resource = ResourceRequest::Bl(BlResourceRequest {
-        resource_name: "meter".parse().expect("literal"),
-        ven_id: oid("ven-1"),
-        client_id: Some("client-1".parse().expect("literal")),
-        targets: vec!["group1".parse().expect("literal")],
-        attributes: Some(vec![values()]),
-    });
-    let minimal_bl_resource = ResourceRequest::Bl(BlResourceRequest {
-        resource_name: "meter".parse().expect("literal"),
-        ven_id: oid("ven-1"),
-        client_id: Some("client-1".parse().expect("literal")),
-        targets: Vec::new(),
-        attributes: None,
-    });
-    let ven_resource = ResourceRequest::Ven(VenResourceRequest {
-        resource_name: "meter".parse().expect("literal"),
-        ven_id: Some(oid("ven-1")),
-        attributes: Some(vec![values()]),
-    });
-    let minimal_ven_resource = ResourceRequest::Ven(VenResourceRequest {
-        resource_name: "meter".parse().expect("literal"),
-        ven_id: Some(oid("ven-1")),
-        attributes: None,
-    });
+    let full_resource = {
+        let mut r = ResourceRequest::for_ven(
+            oid("ven-1"),
+            "meter".parse().expect("literal"),
+            vec!["group1".parse().expect("literal")],
+        )
+        .with_attributes(vec![values()]);
+        r.client_id = Some("client-1".parse().expect("literal"));
+        r
+    };
+    let minimal_resource = ResourceRequest::new("meter".parse().expect("literal"));
 
     let ven = Ven {
         id: oid("ven-1"),
@@ -440,6 +420,7 @@ fn subjects() -> Vec<Subject> {
         object_type: ObjectType::Resource,
         resource_name: "meter".parse().expect("literal"),
         ven_id: oid("ven-1"),
+        client_id: "client-1".parse().expect("literal"),
         targets: vec!["group1".parse().expect("literal")],
         attributes: Some(vec![values()]),
     };
@@ -459,9 +440,17 @@ fn subjects() -> Vec<Subject> {
         subject("valuesMap", &values(), &values()),
         subject(
             "eventPayloadDescriptor",
-            &EventPayloadDescriptor::new("PRICE".parse().expect("literal"))
-                .with_units("KWH".parse().expect("literal"))
-                .with_currency("EUR"),
+            &{
+                let mut d = EventPayloadDescriptor::new("PRICE".parse().expect("literal"))
+                    .with_units("KWH".parse().expect("literal"))
+                    .with_currency("EUR")
+                    .with_payload_label("day-ahead");
+                d.curve_units = Some(CurveUnits {
+                    x_units: "KW".into(),
+                    y_units: "EUR".into(),
+                });
+                d
+            },
             &EventPayloadDescriptor::new("PRICE".parse().expect("literal")),
         ),
         subject(
@@ -472,6 +461,7 @@ fn subjects() -> Vec<Subject> {
                 d.units = Some("KWH".parse().expect("literal"));
                 d.accuracy = Some(1.into());
                 d.confidence = Some(95);
+                d.payload_label = Some("site total".into());
                 d
             },
             &ReportPayloadDescriptor::new("USAGE".parse().expect("literal")),
@@ -561,11 +551,9 @@ fn subjects() -> Vec<Subject> {
                 content: minimal_subscription.clone(),
             },
         ),
-        subject("BlVenRequest", &bl_ven, &minimal_bl_ven),
-        subject("VenVenRequest", &ven_ven, &minimal_ven_ven),
+        subject("venRequest", &full_ven, &minimal_ven),
         subject("ven", &ven, &ven),
-        subject("BlResourceRequest", &bl_resource, &minimal_bl_resource),
-        subject("VenResourceRequest", &ven_resource, &minimal_ven_resource),
+        subject("resourceRequest", &full_resource, &minimal_resource),
         subject("resource", &resource, &resource),
         subject(
             "notification",
@@ -578,8 +566,7 @@ fn subjects() -> Vec<Subject> {
                     object_type: ObjectType::Program,
                     content: full_program(),
                 }),
-            )
-            .with_targets(vec!["group1".parse().expect("literal")]),
+            ),
             &Notification::new(
                 Operation::Create,
                 notification::AnyObject::Program(Program {

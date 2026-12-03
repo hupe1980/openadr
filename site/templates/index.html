@@ -6,7 +6,7 @@
   "@context": "https://schema.org",
   "@type": "WebSite",
   "name": "openadr",
-  "alternateName": "openadr — OpenADR 3.1 in Rust",
+  "alternateName": "openadr — OpenADR 3 in Rust",
   "url": {{ config.base_url | json_encode | safe }},
   "description": {{ config.description | json_encode | safe }},
   "inLanguage": {{ config.default_language | json_encode | safe }}
@@ -25,7 +25,7 @@
   "runtimePlatform": "Rust 1.88+, no_std + alloc, WebAssembly",
   "license": "Apache-2.0 OR MIT",
   "isAccessibleForFree": true,
-  "keywords": "OpenADR, OpenADR 3.1, demand response, smart grid, VTN server, VEN runtime, Rust, energy flexibility, grid-aware charging, object privacy, MQTT, webhooks, mDNS"
+  "keywords": "OpenADR, OpenADR 3, OpenADR 3 1.1.0, demand response, smart grid, VTN server, VEN runtime, Rust, energy flexibility, grid-aware charging, object privacy, MQTT, webhooks, WebSocket, mDNS"
 }
 </script>
 {% endblock structured_data %}
@@ -33,8 +33,8 @@
 {% block content %}
 <section class="hero">
   <div class="wrap">
-    <p class="eyebrow">OpenADR 3.1 · Rust · Apache-2.0 OR MIT</p>
-    <h1>OpenADR 3.1 in Rust — a VTN server, a VEN runtime and a typed client.</h1>
+    <p class="eyebrow">OpenADR 3 · 1.1.0 · Rust · Apache-2.0 OR MIT</p>
+    <h1>OpenADR 3 in Rust — a VTN server, a VEN runtime and a typed client.</h1>
     <p class="lede">
       Run a VTN with SQLite or PostgreSQL, embed a VEN with your application’s TLS provider,
       or use the wire model on a microcontroller.
@@ -59,8 +59,9 @@
   </p>
   <p>
     Version 3 replaced 2.0b's SOAP with REST and JSON. Version 3.1, released in 2025, added push
-    over MQTT, <em>object privacy</em>, and plain string targets. This crate implements 3.1, and
-    ships both ends of it.
+    over MQTT, <em>object privacy</em>, and plain string targets; release 1.1.0, in December 2026,
+    made targeting a matter of the grant, added WebSocket push, report upload over MQTT and reporting
+    by exception, and tightened the wire. This crate implements both ends of 1.1.0.
     <a href="{{ get_url(path='@/docs/what-is-openadr.md') | safe }}">The protocol in fifteen minutes →</a>
   </p>
 </section>
@@ -75,7 +76,7 @@
     </article>
     <article class="card">
       <h3>Object privacy</h3>
-      <p>The same visibility rules govern REST reads, webhook delivery and per-VEN MQTT topics.</p>
+      <p>The same visibility rules govern REST reads, webhook and WebSocket delivery, and per-VEN MQTT topics.</p>
       <a href="{{ get_url(path='@/docs/object-privacy.md') | safe }}">Access rules →</a>
     </article>
     <article class="card">
@@ -85,7 +86,7 @@
     </article>
     <article class="card">
       <h3>Conformance testing</h3>
-      <p>Run 52 checks against a VTN. Use the exit status in CI or share the HTML report with a peer.</p>
+      <p>Run 62 checks against a VTN. Use the exit status in CI or share the HTML report with a peer.</p>
       <a href="{{ get_url(path='@/docs/conformance.md') | safe }}">Run the suite →</a>
     </article>
   </div>
@@ -97,7 +98,7 @@
 ```console
 $ brew install hupe1980/tap/openadr      # or: cargo install openadr --features vtn,client,internal-auth,conformance
 $ openadr dev
-  VTN        http://127.0.0.1:3000/openadr3/3.1.0   (in memory — gone when you stop it)
+  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory — gone when you stop it)
   Inspector  http://127.0.0.1:3000/_inspect#…
   Seeded     dynamic-price   24 h price curve, rolls forward every 15 minutes
              capacity-limit  an event in 2 minutes, and one for feeder-7 that ven-1 cannot see
@@ -128,7 +129,7 @@ loop {
         act_on(&segment.payloads);         // priority already resolved
     }
     ven.submit_due_reports().await?;       // each window filed exactly once
-    ven.wait_for_work().await;             // wakes early on an MQTT notification
+    ven.wait_for_work().await;             // wakes early on an MQTT or WebSocket notification
 }
 ```
   {% endfilter %}
@@ -144,9 +145,9 @@ loop {
   <ul class="next">
     <li><a href="{{ get_url(path='@/docs/compatibility.md') | safe }}"><strong>Compatibility</strong></a> — Rust API, Cargo features, compiler support and CLI automation.</li>
     <li><a href="{{ get_url(path='@/docs/status.md') | safe }}"><strong>Implementation status</strong></a> — tested capabilities and deployment limits.</li>
-    <li><a href="{{ get_url(path='@/docs/getting-started.md') | safe }}"><strong>Getting started</strong></a> — <code>openadr dev</code>, the inspector and a VEN, in a minute; then a durable VTN.</li>
+    <li><a href="{{ get_url(path='@/docs/getting-started.md') | safe }}"><strong>Getting started</strong></a> — <code>openadr dev</code>, the inspector and a VEN; then a durable VTN.</li>
     <li><a href="{{ get_url(path='@/docs/what-is-openadr.md') | safe }}"><strong>What OpenADR is</strong></a> — the six objects, targets, intervals and reports, if the protocol is new to you.</li>
-    <li><a href="{{ get_url(path='@/docs/object-privacy.md') | safe }}"><strong>Object privacy</strong></a> — how a VEN is granted visibility, and why it never sees the other groups. Worth reading before a pilot.</li>
+    <li><a href="{{ get_url(path='@/docs/object-privacy.md') | safe }}"><strong>Object privacy</strong></a> — how a VEN is granted visibility, and why it never sees the other groups.</li>
     <li><a href="{{ get_url(path='@/docs/security.md') | safe }}"><strong>Security model</strong></a> — what a VEN structurally cannot do, and what is left to your deployment.</li>
     <li><a href="{{ get_url(path='@/docs/spec-notes.md') | safe }}"><strong>Reading the specification</strong></a> — every ambiguity and deliberate departure, with the reasoning.</li>
   </ul>

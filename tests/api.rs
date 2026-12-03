@@ -34,6 +34,10 @@ const VEN_C: &str = "ven-c-secret";
 /// A credential carrying `read_bl` and nothing else — the scope the five collection-topic
 /// endpoints ask for, and the one whose name invites it to be read as an identity (D-121).
 const TOPICS_ONLY: &str = "topics-only-secret";
+/// A credential holding `write_reports` and nothing else.
+const WRITE_REPORTS_ONLY: &str = "write-reports-only-secret";
+/// A credential holding `read_all` and nothing else.
+const READ_ALL_ONLY: &str = "read-all-only-secret";
 
 fn now() -> Timestamp {
     "2026-02-11T06:00:00Z".parse().unwrap()
@@ -69,6 +73,16 @@ impl Harness {
                 TOPICS_ONLY,
                 ClientId::new("client-topics").unwrap(),
                 openadr::vtn::auth::Scopes::new([openadr::vtn::auth::Scope::ReadBl]),
+            )
+            .with_token(
+                WRITE_REPORTS_ONLY,
+                ClientId::new("client-a").unwrap(),
+                openadr::vtn::auth::Scopes::new([openadr::vtn::auth::Scope::WriteReports]),
+            )
+            .with_token(
+                READ_ALL_ONLY,
+                ClientId::new("client-reader").unwrap(),
+                openadr::vtn::auth::Scopes::new([openadr::vtn::auth::Scope::ReadAll]),
             );
 
         let vtn = Vtn::builder()
@@ -77,7 +91,7 @@ impl Harness {
             .clock(Arc::new(FixedClock::new(now())))
             .notifier(notifier.clone())
             .config(VtnConfig {
-                base_path: "/openadr3/3.1.0".into(),
+                base_path: "/openadr3/1.1.0".into(),
                 payload_policy,
                 ..Default::default()
             })
@@ -109,7 +123,7 @@ impl Harness {
     ) -> (StatusCode, Value, axum::http::HeaderMap) {
         let mut req = Request::builder()
             .method(method)
-            .uri(format!("/openadr3/3.1.0{path}"));
+            .uri(format!("/openadr3/1.1.0{path}"));
         if let Some(t) = token {
             req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -171,7 +185,6 @@ impl Harness {
                     "/vens",
                     BL,
                     json!({
-                        "objectType": "BL_VEN_REQUEST",
                         "clientID": client,
                         "venName": ven_name,
                         "targets": targets,
@@ -228,7 +241,7 @@ async fn the_api_is_reachable_under_the_base_path_and_at_the_root() {
 }
 
 #[tokio::test]
-// `[Def §Token endpoint discovery]`: "VTNs MUST still implement at least `/auth/server`, and MAY
+// `[Def §Token Endpoint Discovery]`: "VTNs MUST still implement at least `/auth/server`, and MAY
 // implement `/auth/token` at their discretion." Without a token, because a client that has no token
 // yet is the only client that needs this endpoint.
 async fn auth_server_is_reachable_without_a_token() {
@@ -253,7 +266,7 @@ async fn the_optional_token_endpoint_reports_501_as_the_specification_suggests()
 async fn the_token_endpoint_is_a_real_grant_when_the_vtn_runs_one() {
     use openadr::vtn::auth::{InternalAuth, Scope, Scopes};
 
-    let auth = InternalAuth::builder("http://vtn.test/openadr3/3.1.0/auth/token")
+    let auth = InternalAuth::builder("http://vtn.test/openadr3/1.1.0/auth/token")
         .client("ven-7", "hunter2", Scopes::new(Scope::VEN))
         .unwrap()
         .build();
@@ -262,7 +275,7 @@ async fn the_token_endpoint_is_a_real_grant_when_the_vtn_runs_one() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -275,7 +288,7 @@ async fn the_token_endpoint_is_a_real_grant_when_the_vtn_runs_one() {
                 .oneshot(
                     Request::builder()
                         .method(Method::POST)
-                        .uri("/openadr3/3.1.0/auth/token")
+                        .uri("/openadr3/1.1.0/auth/token")
                         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                         .body(Body::from(body))
                         .unwrap(),
@@ -310,7 +323,7 @@ async fn the_token_endpoint_is_a_real_grant_when_the_vtn_runs_one() {
     let response = router
         .oneshot(
             Request::builder()
-                .uri("/openadr3/3.1.0/vens")
+                .uri("/openadr3/1.1.0/vens")
                 .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -404,21 +417,32 @@ async fn business_logic_may_not_write_reports() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-// `[Def §program and event objects - targeting]`, the read half: "On receipt of a VEN request to
-// read a program or event object that has targets, a VTN SHALL …".
-async fn a_ven_must_name_its_targets_to_see_a_targeted_event() {
+// `[Def §Targeted Objects]`: a VEN reads a targeted object when one of its granted targets matches;
+// `?targets=` only narrows `[CL API-14]`.
+async fn a_ven_sees_the_targeted_events_it_is_granted() {
     let h = Harness::new();
     h.seed().await;
 
-    // No targets named: the targeted event stays hidden.
+    // Nothing named: the grant alone decides.
     let (status, body) = h.get("/events", Some(VEN_A)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_array().unwrap().len(), 0);
+    assert_eq!(body.as_array().unwrap().len(), 1);
 
-    // Named: visible.
+    // Naming a target it holds and the event carries: still visible.
     let (status, body) = h.get("/events?targets=group1", Some(VEN_A)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_array().unwrap().len(), 1);
+
+    // Naming one the event carries but the VEN does not hold matches nothing: a VEN cannot probe
+    // for another group's existence through the filter.
+    let (status, body) = h.get("/events?targets=group2", Some(VEN_A)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 0);
+
+    // A VEN granted nothing the event carries sees nothing.
+    let (status, body) = h.get("/events", Some(VEN_C)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -478,7 +502,6 @@ async fn a_hidden_object_reads_as_missing_not_as_forbidden() {
             "/vens",
             BL,
             json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": "client-c",
                 "venName": "ven-c",
             }),
@@ -537,41 +560,259 @@ async fn a_ven_sees_only_its_own_ven_object() {
 }
 
 #[tokio::test]
+// `[CL API-02]`: one `venRequest` for both roles; a VEN naming `clientID` or non-empty `targets`
+// gets 403, so a self-grant is refused rather than silently dropped.
 async fn a_ven_cannot_grant_itself_targets() {
     let h = Harness::new();
 
-    // The BL-flavoured body is refused outright.
     let (status, body) = h
         .post(
             "/vens",
             VEN_A,
-            json!({
-                "objectType": "BL_VEN_REQUEST",
-                "clientID": "client-a",
-                "venName": "self-promoted",
-                "targets": ["group1", "group2"],
-            }),
+            json!({ "venName": "self-promoted", "targets": ["group1", "group2"] }),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 
-    // And the VEN-flavoured one has nowhere to put targets.
     let (status, body) = h
         .post(
             "/vens",
             VEN_A,
-            json!({
-                "objectType": "VEN_VEN_REQUEST",
-                "venName": "honest-ven",
-                "targets": ["group1"],
-            }),
+            json!({ "clientID": "client-a", "venName": "self-named" }),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert!(
-        body["targets"].as_array().is_none_or(|t| t.is_empty()),
-        "a VEN-written body must never yield targets: {body}"
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // `null` and `[]` say nothing and pass; the VTN writes the client id from the token.
+    for targets in [json!(null), json!([])] {
+        let (status, body) = h
+            .post(
+                "/vens",
+                VEN_A,
+                json!({ "venName": "honest-ven", "targets": targets }),
+            )
+            .await;
+        if status == StatusCode::CREATED {
+            assert_eq!(body["clientID"], "client-a");
+            assert!(
+                body["targets"].as_array().is_none_or(|t| t.is_empty()),
+                "a VEN-written body must never yield targets: {body}"
+            );
+        } else {
+            // The second attempt meets the first ven: one ven per client.
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+// Every request 1.1.0 newly forbids is refused, and the refusal names the rule it broke — so the
+// developer reading the problem body knows which Changelog entry to read rather than guessing.
+async fn every_1_1_0_refusal_names_its_rule() {
+    let h = Harness::new();
+    let (program_id, _) = h.seed().await;
+    let period = |start: &str| json!({ "start": start, "duration": "PT1H" });
+    let many: Vec<String> = (0..129).map(|i| format!("t{i}")).collect();
+    let hook = |entry: Value| json!({ "clientName": "ven-a", "objectOperations": [entry] });
+
+    // (what, method, path, token, body, status, the rule the detail names)
+    type Case<'a> = (
+        &'a str,
+        Method,
+        &'a str,
+        &'a str,
+        Option<Value>,
+        StatusCode,
+        &'a str,
     );
+    let cases: Vec<Case> = vec![
+        (
+            "a VEN naming targets",
+            Method::POST,
+            "/vens",
+            VEN_A,
+            Some(json!({ "venName": "v", "targets": ["x"] })),
+            StatusCode::FORBIDDEN,
+            "API-02",
+        ),
+        (
+            "a VEN naming its clientID",
+            Method::POST,
+            "/vens",
+            VEN_A,
+            Some(json!({ "venName": "v", "clientID": "client-a" })),
+            StatusCode::FORBIDDEN,
+            "API-02",
+        ),
+        (
+            "a VEN naming a resource's venID",
+            Method::POST,
+            "/resources",
+            VEN_A,
+            Some(json!({ "resourceName": "r", "venID": "x" })),
+            StatusCode::FORBIDDEN,
+            "API-02",
+        ),
+        (
+            "a lower-case timestamp",
+            Method::POST,
+            "/programs",
+            BL,
+            Some(json!({ "programName": "p1", "intervalPeriod": period("2026-01-20t01:01:00z") })),
+            StatusCode::BAD_REQUEST,
+            "DEF-02",
+        ),
+        (
+            "a -00:00 offset",
+            Method::POST,
+            "/programs",
+            BL,
+            Some(
+                json!({ "programName": "p2", "intervalPeriod": period("2026-01-20T01:01:00-00:00") }),
+            ),
+            StatusCode::BAD_REQUEST,
+            "DEF-02",
+        ),
+        (
+            "fractional seconds",
+            Method::POST,
+            "/programs",
+            BL,
+            Some(
+                json!({ "programName": "p3", "intervalPeriod": period("2026-01-20T01:01:00.000Z") }),
+            ),
+            StatusCode::BAD_REQUEST,
+            "DEF-02",
+        ),
+        (
+            "a 129-character eventName",
+            Method::POST,
+            "/events",
+            BL,
+            Some(json!({ "programID": program_id, "eventName": "e".repeat(129), "intervals": [] })),
+            StatusCode::BAD_REQUEST,
+            "DEF-01",
+        ),
+        (
+            "129 targets",
+            Method::POST,
+            "/programs",
+            BL,
+            Some(json!({ "programName": "p4", "targets": many })),
+            StatusCode::BAD_REQUEST,
+            "API-14",
+        ),
+        (
+            "a WEBSOCKET entry with a callbackUrl",
+            Method::POST,
+            "/subscriptions",
+            VEN_A,
+            Some(hook(
+                json!({ "objects": ["EVENT"], "operations": ["CREATE"],
+                "mechanism": "WEBSOCKET", "callbackUrl": "https://a.example.com/hook" }),
+            )),
+            StatusCode::BAD_REQUEST,
+            "API-11",
+        ),
+        (
+            "a WEBHOOK entry without a callbackUrl",
+            Method::POST,
+            "/subscriptions",
+            VEN_A,
+            Some(hook(
+                json!({ "objects": ["EVENT"], "operations": ["CREATE"], "mechanism": "WEBHOOK" }),
+            )),
+            StatusCode::BAD_REQUEST,
+            "API-11",
+        ),
+        // Scopes: the detail names the scope, which is the operator's fix.
+        (
+            "deleting reports with write_reports alone",
+            Method::DELETE,
+            "/reports/any",
+            WRITE_REPORTS_ONLY,
+            None,
+            StatusCode::FORBIDDEN,
+            "delete_reports",
+        ),
+        (
+            "reading notifiers with read_all alone",
+            Method::GET,
+            "/notifiers",
+            READ_ALL_ONLY,
+            None,
+            StatusCode::FORBIDDEN,
+            "read_ven_objects",
+        ),
+    ];
+
+    for (what, method, path, token, body, status, rule) in cases {
+        let (got, problem, _) = h.send(method, path, Some(token), body).await;
+        assert_eq!(got, status, "{what}: {problem}");
+        let detail = problem["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(rule),
+            "{what}: the detail should name {rule}: {problem}"
+        );
+    }
+
+    // And a refusal is a refusal: nothing was stored on the way to it.
+    for (collection, seeded) in [
+        ("/programs", 1),
+        ("/events", 1),
+        ("/vens", 2),
+        ("/resources", 0),
+    ] {
+        let (status, body) = h.get(collection, Some(BL)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.as_array().map(Vec::len),
+            Some(seeded),
+            "a refused write left something in {collection}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+// `[CL API-02]`: a VEN that names its `clientID` on an update is refused, and its ven is untouched.
+async fn a_ven_naming_its_client_id_on_update_changes_nothing() {
+    let h = Harness::new();
+    h.seed().await;
+    let (_, vens) = h.get("/vens", Some(VEN_A)).await;
+    let before = vens[0].clone();
+    let id = before["id"].as_str().unwrap().to_string();
+
+    let (status, body) = h
+        .put(
+            &format!("/vens/{id}"),
+            VEN_A,
+            json!({ "venName": "ven-a-renamed", "clientID": "client-a" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (_, after) = h.get(&format!("/vens/{id}"), Some(VEN_A)).await;
+    assert_eq!(after, before, "a refused update changed the stored ven");
+}
+
+#[tokio::test]
+// `[CL API-02]`: a VEN updating its own ven object keeps the targets business logic granted.
+async fn a_ven_update_keeps_its_granted_targets() {
+    let h = Harness::new();
+    h.seed().await;
+    let (_, vens) = h.get("/vens", Some(VEN_A)).await;
+    let id = vens[0]["id"].as_str().unwrap().to_string();
+
+    let (status, body) = h
+        .put(
+            &format!("/vens/{id}"),
+            VEN_A,
+            json!({ "venName": "ven-a-renamed" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["venName"], "ven-a-renamed");
+    assert_eq!(body["targets"], json!(["group1"]));
 }
 
 #[tokio::test]
@@ -806,8 +1047,8 @@ async fn an_event_whose_durations_run_backwards_is_refused() {
 }
 
 #[tokio::test]
-// `[Def §Required and optional properties]` — "If a representation sent to the VTN lacks a required
-// property, a VTN SHALL return a 400, Bad Request response" — and `[Def §Message validation]`, which
+// `[Def §Required and Optional Properties]` — "If a representation sent to the VTN lacks a required
+// property, a VTN SHALL return a 400, Bad Request response" — and `[Def §Message Validation]`, which
 // says the same thing from the other end. The body here has no `programName`, and the refusal names
 // the field that was missing rather than merely refusing.
 async fn a_malformed_body_names_the_problem() {
@@ -863,15 +1104,120 @@ async fn a_refused_value_is_named_and_not_recited_in_full() {
     );
 }
 
+/// The `next` target of a `Link` header, if any.
+fn next_link(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers.get(header::LINK)?.to_str().ok()?;
+    let (target, params) = value.split_once(';')?;
+    params.contains(r#"rel="next""#).then(|| {
+        target
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_string()
+    })
+}
+
 #[tokio::test]
-async fn limit_beyond_the_schema_maximum_is_rejected() {
+// `[Def §Pagination]` `[CL API-15, API-16]`: a large `limit` is capped, not refused, and the `next`
+// links walk the collection exactly once, ending where no `next` link is sent.
+async fn a_collection_is_walked_by_its_next_links() {
     let h = Harness::new();
-    let (status, _) = h.get("/programs?limit=500", Some(BL)).await;
+    let mut want = std::collections::BTreeSet::new();
+    for i in 0..120 {
+        let (status, body) = h
+            .post(
+                "/programs",
+                BL,
+                json!({ "programName": format!("p{i:03}") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        want.insert(body["id"].as_str().unwrap().to_string());
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut path = "/programs?limit=500".to_string();
+    let mut pages = 0;
+    loop {
+        let (status, body, headers) = h.send(Method::GET, &path, Some(BL), None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let items = body.as_array().unwrap();
+        assert!(
+            items.len() <= 50,
+            "a page of {} exceeds the cap",
+            items.len()
+        );
+        for item in items {
+            assert!(
+                seen.insert(item["id"].as_str().unwrap().to_string()),
+                "an object appeared twice"
+            );
+        }
+        pages += 1;
+        match next_link(&headers) {
+            Some(target) => {
+                path = target
+                    .strip_prefix("/openadr3/1.1.0")
+                    .expect("the link is relative to the base path")
+                    .to_string();
+                assert!(
+                    path.contains("limit=500"),
+                    "the link kept the request's query: {path}"
+                );
+            }
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, want);
+
+    // A negative limit is still malformed.
+    let (status, _) = h.get("/programs?limit=-1", Some(BL)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-// `[Def §Webhooks]`: "The VTN MUST validate that an HTTPS schema is used for the callback URL of
+// SR-007: the link names no host, so a forged `Host` or `X-Forwarded-Host` cannot point a client
+// following it somewhere else.
+async fn the_next_link_ignores_host_headers() {
+    let h = Harness::new();
+    for i in 0..3 {
+        let (status, body) = h
+            .post(
+                "/programs",
+                BL,
+                json!({ "programName": format!("p{i}"), "targets": ["a>b"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let response = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/openadr3/1.1.0/programs?limit=1&targets=a%3Eb")
+                .header(header::AUTHORIZATION, format!("Bearer {BL}"))
+                .header(header::HOST, "evil.example")
+                .header("x-forwarded-host", "evil.example")
+                .header("forwarded", "host=evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let link = response.headers()[header::LINK]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(link.starts_with("</openadr3/1.1.0/programs?"), "{link}");
+    assert!(!link.contains("evil"), "{link}");
+    // A query value is re-encoded, so it cannot close the `<…>` early.
+    assert_eq!(link.matches('>').count(), 1, "{link}");
+}
+
+#[tokio::test]
+// `[Def §Security > Webhooks]`: "The VTN MUST validate that an HTTPS schema is used for the callback URL of
 // the webhook subscription that is created and/or updated."
 async fn a_webhook_callback_must_be_https_and_public() {
     let h = Harness::new();
@@ -942,7 +1288,7 @@ async fn a_repeated_read_is_answered_with_304() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/openadr3/3.1.0/programs")
+                .uri("/openadr3/1.1.0/programs")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::IF_NONE_MATCH, &etag)
                 .body(Body::empty())
@@ -1037,8 +1383,8 @@ async fn creating_an_event_notifies_only_entitled_subscribers() {
             .contains("a.example.com")
     );
     assert_eq!(
-        delivered[0].notification.targets,
-        vec!["group1".parse().unwrap()]
+        delivered[0].notification.object.targeting().targets,
+        ["group1".parse::<openadr::model::Target>().unwrap()]
     );
 }
 
@@ -1207,8 +1553,8 @@ async fn a_target_query_narrows_the_owned_collections() {
 }
 
 #[tokio::test]
-// `[Notifiers §7.1]` — "The `WEBHOOK` notifier binding key MUST be provided by the VTN" — and
-// `[Notifiers §notifiersResponse]` and `[Def §Information Model]`, which both say it MUST be `true`.
+// `[Def §Notifications]` — "The `WEBHOOK` notifier binding key MUST be provided by the VTN" — and
+// `[Def §Notifier Constants]`, which both say it MUST be `true`.
 // A client asking "can I subscribe?" gets an answer here or gets none at all; the surveyed peer
 // omits the key entirely.
 async fn notifiers_always_advertise_webhooks() {
@@ -1237,6 +1583,7 @@ async fn collection_topics_are_business_logic_only() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -1250,7 +1597,7 @@ async fn collection_topics_are_business_logic_only() {
             router
                 .oneshot(
                     Request::builder()
-                        .uri(format!("/openadr3/3.1.0{path}"))
+                        .uri(format!("/openadr3/1.1.0{path}"))
                         .header(header::AUTHORIZATION, format!("Bearer {token}"))
                         .body(Body::empty())
                         .unwrap(),
@@ -1294,6 +1641,7 @@ async fn programme_scoped_topics_are_business_logic_only() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -1306,7 +1654,7 @@ async fn programme_scoped_topics_are_business_logic_only() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/openadr3/3.1.0/programs")
+                .uri("/openadr3/1.1.0/programs")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -1328,7 +1676,7 @@ async fn programme_scoped_topics_are_business_logic_only() {
     ] {
         let call = |token: &str| {
             let router = router.clone();
-            let uri = format!("/openadr3/3.1.0{path}");
+            let uri = format!("/openadr3/1.1.0{path}");
             let token = token.to_string();
             async move {
                 router
@@ -1350,7 +1698,7 @@ async fn programme_scoped_topics_are_business_logic_only() {
 }
 
 #[tokio::test]
-// `[Notifiers §8]`: "A VTN that supports a notifier binding based on a topic-oriented protocol
+// `[Def §Notifications > MQTT]`: "A VTN that supports a notifier binding based on a topic-oriented protocol
 // MUST support all of the topic-name `GET` endpoints detailed below."
 async fn a_ven_may_only_ask_for_its_own_scoped_topics() {
     let storage = MemoryStorage::shared();
@@ -1363,6 +1711,7 @@ async fn a_ven_may_only_ask_for_its_own_scoped_topics() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -1376,12 +1725,8 @@ async fn a_ven_may_only_ask_for_its_own_scoped_topics() {
     };
 
     for (client, name) in [("client-a", "ven-a"), ("client-b", "ven-b")] {
-        h.post(
-            "/vens",
-            BL,
-            json!({ "objectType": "BL_VEN_REQUEST", "clientID": client, "venName": name }),
-        )
-        .await;
+        h.post("/vens", BL, json!({ "clientID": client, "venName": name }))
+            .await;
     }
     let (_, vens) = h.get("/vens", Some(BL)).await;
     let ven_a_id = vens
@@ -1508,7 +1853,7 @@ async fn an_event_survives_a_round_trip_through_the_api() {
             "randomizeStart": "PT5M"
         },
         "payloadDescriptors": [
-            { "objectType": "EVENT_PAYLOAD_DESCRIPTOR", "payloadType": "PRICE",
+            { "payloadType": "PRICE",
               "units": "KWH", "currency": "EUR" }
         ],
         "reportDescriptors": [
@@ -1676,7 +2021,7 @@ async fn a_body_labelled_with_a_foreign_media_type_is_refused() {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/openadr3/3.1.0/programs")
+                    .uri("/openadr3/1.1.0/programs")
                     .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                     .header(header::CONTENT_TYPE, media_type)
                     .body(Body::from(r#"{"programName":"p"}"#))
@@ -1714,7 +2059,7 @@ async fn every_json_spelling_is_accepted_and_so_is_silence() {
     {
         let mut req = Request::builder()
             .method(Method::POST)
-            .uri("/openadr3/3.1.0/programs")
+            .uri("/openadr3/1.1.0/programs")
             .header(header::AUTHORIZATION, format!("Bearer {BL}"));
         if let Some(media_type) = media_type {
             req = req.header(header::CONTENT_TYPE, media_type);
@@ -1760,7 +2105,7 @@ async fn reads_are_marked_private_and_revalidated() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/openadr3/3.1.0/programs")
+                .uri("/openadr3/1.1.0/programs")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::IF_NONE_MATCH, etag)
                 .body(Body::empty())
@@ -1849,7 +2194,7 @@ async fn an_error_a_layer_produced_is_still_a_problem_body() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/openadr3/3.1.0/programs")
+                .uri("/openadr3/1.1.0/programs")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(huge))
@@ -1896,7 +2241,7 @@ async fn a_token_response_is_never_stored() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/openadr3/3.1.0/auth/token")
+                .uri("/openadr3/1.1.0/auth/token")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(
                     "grant_type=client_credentials&client_id=x&client_secret=y",
@@ -1922,7 +2267,7 @@ async fn an_oversized_body_is_refused_rather_than_buffered() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/openadr3/3.1.0/programs")
+                .uri("/openadr3/1.1.0/programs")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(huge))
@@ -1943,7 +2288,7 @@ async fn responses_are_compressed_when_the_client_asks() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/openadr3/3.1.0/events")
+                .uri("/openadr3/1.1.0/events")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::ACCEPT_ENCODING, "gzip")
                 .body(Body::empty())
@@ -1986,11 +2331,12 @@ async fn broker_harness() -> (Router, String) {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             mqtt_topic_prefix: "openadr3".into(),
             ..Default::default()
         })
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Oauth2BearerToken {
@@ -2009,12 +2355,11 @@ async fn broker_harness() -> (Router, String) {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/openadr3/3.1.0/vens")
+                    .uri("/openadr3/1.1.0/vens")
                     .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&json!({
-                            "objectType": "BL_VEN_REQUEST",
                             "clientID": client,
                             "venName": name,
                         }))
@@ -2031,7 +2376,7 @@ async fn broker_harness() -> (Router, String) {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/openadr3/3.1.0/vens?venName=ven-a")
+                .uri("/openadr3/1.1.0/vens?venName=ven-a")
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -2106,7 +2451,7 @@ async fn the_broker_authenticates_a_client_against_its_openadr_credential() {
 }
 
 #[tokio::test]
-// `[Notifiers §9.4]`: "A VTN MUST prevent a VEN from subscribing to topics that would expose
+// `[Def §Targeted Objects]`: "A VTN MUST prevent a VEN from subscribing to topics that would expose
 // objects the VEN is not authorized to access." This is the callback the broker asks; `tests/broker.rs`
 // asserts the same rule with a real broker actually enforcing it.
 async fn a_ven_may_subscribe_only_to_its_own_topics() {
@@ -2208,6 +2553,8 @@ async fn a_vtn_with_no_broker_refuses_the_callbacks_outright() {
 }
 
 #[tokio::test]
+// `[Def §Object Deletion]`: "A VTN SHALL notify clients of delete operations as it would if each
+// delete operation were performed by a client."
 async fn a_cascade_reaches_a_subscriber_watching_only_the_cascaded_type() {
     // The fan-out snapshot is narrowed to the subscriptions that could match, which is a query
     // filter on the object type. Deleting a programme announces its events, its reports and its
@@ -2392,7 +2739,7 @@ async fn metrics_label_by_matched_route_not_by_request_uri() {
     let body = String::from_utf8(bytes.to_vec()).unwrap();
 
     assert!(
-        body.contains("route=\"/openadr3/3.1.0/events/{id}\""),
+        body.contains("route=\"/openadr3/1.1.0/events/{id}\""),
         "{body}"
     );
     assert!(
@@ -2419,7 +2766,7 @@ async fn a_vtn_with_no_webhook_transport_says_so_and_refuses_a_subscription() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -2430,7 +2777,7 @@ async fn a_vtn_with_no_webhook_transport_says_so_and_refuses_a_subscription() {
         async move {
             let mut builder = Request::builder()
                 .method(method)
-                .uri(format!("/openadr3/3.1.0{path}"))
+                .uri(format!("/openadr3/1.1.0{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {VEN_A}"));
             let request = match body {
                 Some(b) => {
@@ -2580,7 +2927,6 @@ async fn programme_and_resource_attributes_are_checked_against_their_own_enumera
             "/vens",
             BL,
             json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": "client-a",
                 "venName": "ven-a",
                 "attributes": [{ "type": "LOCATION", "values": [4.9, 52.4] }]
@@ -2594,7 +2940,6 @@ async fn programme_and_resource_attributes_are_checked_against_their_own_enumera
             "/vens",
             BL,
             json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": "client-b",
                 "venName": "ven-b",
                 "attributes": [{ "type": "LOCATION", "values": [999] }]
@@ -2606,8 +2951,8 @@ async fn programme_and_resource_attributes_are_checked_against_their_own_enumera
 
 #[tokio::test]
 async fn a_resource_body_naming_the_wrong_client_is_refused_not_ignored() {
-    // 3.1.0 required `clientID` on a `BL_RESOURCE_REQUEST`; 3.1.1 removed it because `venID`
-    // already determines the owner. Accepting it and never looking at it is the D-045 shape: the
+    // 1.1.0's `resourceRequest` has no `clientID` member: `venID` already determines the owner, and
+    // the VTN writes `clientID` from that ven `[CL API-02]`. Accepting it and never looking at it is the D-045 shape: the
     // caller believes it said something.
     let h = Harness::new();
     h.seed().await;
@@ -2620,7 +2965,6 @@ async fn a_resource_body_naming_the_wrong_client_is_refused_not_ignored() {
             "/resources",
             BL,
             json!({
-                "objectType": "BL_RESOURCE_REQUEST",
                 "resourceName": "meter",
                 "venID": ven_a,
                 "clientID": "client-a"
@@ -2634,7 +2978,6 @@ async fn a_resource_body_naming_the_wrong_client_is_refused_not_ignored() {
             "/resources",
             BL,
             json!({
-                "objectType": "BL_RESOURCE_REQUEST",
                 "resourceName": "other-meter",
                 "venID": ven_a,
                 "clientID": "client-b"
@@ -2694,7 +3037,12 @@ async fn a_business_logic_subscriber_hears_about_a_targeted_event() {
         1,
         "business logic was not told about an event it can read"
     );
-    let mut targets = delivered[0].notification.targets.clone();
+    let mut targets = delivered[0]
+        .notification
+        .object
+        .targeting()
+        .targets
+        .to_vec();
     targets.sort();
     assert_eq!(
         targets,
@@ -2802,11 +3150,12 @@ async fn without_a_configured_publisher_nothing_may_publish() {
                 .with_business_logic(BL, ClientId::new("bl").unwrap()),
         ))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             mqtt_topic_prefix: "openadr3".into(),
             ..Default::default()
         })
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -2863,4 +3212,152 @@ async fn the_inspector_is_served_only_when_enabled_and_always_locked_down() {
             );
         }
     }
+}
+
+/// spec-v110-optional/SR-009, `[CL API-17]` with `[UG §payloadLabel]`: a payload typed with a label
+/// is held to the rules of the type its descriptor names. Reading the label as a private type let a
+/// malformed curve through.
+#[tokio::test]
+async fn a_labelled_payload_is_checked_as_its_type() {
+    let h = Harness::strict();
+    let (program, _) = h.seed().await;
+    let event = |values: Value| {
+        json!({
+            "programID": program,
+            "payloadDescriptors": [{ "payloadType": "CURVE", "payloadLabel": "volt-var",
+                                     "curveUnits": { "xUnits": "VOLTS", "yUnits": "VAR" } }],
+            "intervalPeriod": { "start": "2026-02-11T06:00:00Z", "duration": "PT1H" },
+            "intervals": [{ "id": 0, "payloads": [{ "type": "volt-var", "values": values }] }]
+        })
+    };
+    let (status, body) = h.post("/events", BL, event(json!([1, 2]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("volt-var (CURVE)"),
+        "the refusal names the payload as sent and the type it stands for: {body}"
+    );
+    let (status, body) = h
+        .post(
+            "/events",
+            BL,
+            event(json!([{ "x": 220, "y": 10 }, { "x": 240, "y": -10 }])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// A VEN files reports only against events it was sent. The refusal for an event it cannot see is
+/// the refusal for one that does not exist, so `POST /reports` is no probe for other groups' events.
+/// The MQTT upload ingest files through the same function (FR-002).
+#[tokio::test]
+async fn a_ven_cannot_report_on_an_event_it_cannot_see() {
+    let h = Harness::new();
+    let (program, _) = h.seed().await;
+    let (status, theirs) = h
+        .post(
+            "/events",
+            BL,
+            json!({ "programID": program, "eventName": "group2-only", "targets": ["group2"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{theirs}");
+    let report = |event: &str| json!({ "eventID": event, "clientName": "ven-a", "resources": [] });
+
+    let (hidden, hidden_body) = h
+        .post("/reports", VEN_A, report(theirs["id"].as_str().unwrap()))
+        .await;
+    let (missing, missing_body) = h.post("/reports", VEN_A, report("no-such-event")).await;
+    assert_eq!(hidden, StatusCode::BAD_REQUEST, "{hidden_body}");
+    assert_eq!(missing, StatusCode::BAD_REQUEST, "{missing_body}");
+    assert_eq!(hidden_body["type"], missing_body["type"]);
+    assert_eq!(hidden_body["title"], missing_body["title"]);
+
+    // venB, who is in group2, may.
+    let (status, body) = h
+        .post("/reports", VEN_B, report(theirs["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// WebSocket is off unless configured, and a VTN without it says so everywhere at once: the
+/// discovery answer, the subscription write and the endpoint itself `[CL API-11]`.
+#[tokio::test]
+async fn a_vtn_without_websocket_says_so_and_refuses_websocket_subscriptions() {
+    let h = Harness::new();
+    let (status, body, _) = h.send(Method::GET, "/notifiers", Some(VEN_A), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["WEBSOCKET"], json!(true), "{body}");
+
+    let (status, problem, _) = h
+        .send(
+            Method::POST,
+            "/subscriptions",
+            Some(VEN_A),
+            Some(json!({ "clientName": "ven-a", "objectOperations": [
+                { "objects": ["EVENT"], "operations": ["CREATE"], "mechanism": "WEBSOCKET" }
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("WEBSOCKET: false"),
+        "{problem}"
+    );
+
+    let (status, _, _) = h
+        .send(Method::GET, "/notifiers/ws", Some(VEN_A), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `[CL API-13]`: conditions a VEN cannot act on are refused when the event is written, on create
+/// and on update alike, with the descriptor named. The User Guide's "Ad hoc Report" example lacks the
+/// `readingType` 1.1.0 requires, so this is the refusal a copy of it meets.
+#[tokio::test]
+async fn report_conditions_without_a_reading_type_are_refused() {
+    let h = Harness::new();
+    let (program_id, event_id) = h.seed().await;
+    let event = |reading: Option<&str>| {
+        let mut descriptor = json!({
+            "payloadType": "USAGE", "frequency": 0,
+            "conditions": [{ "type": "DELTA_ABSOLUTE", "values": [2000] },
+                           { "type": "DELTA_RELATIVE", "values": [0.2] }]
+        });
+        if let Some(r) = reading {
+            descriptor["readingType"] = r.into();
+        }
+        json!({
+            "programID": program_id, "eventName": "rbe",
+            "intervalPeriod": { "start": "2026-02-11T12:00:00Z", "duration": "PT15M" },
+            "intervals": [{ "id": 0, "payloads": [{ "type": "SIMPLE", "values": [1] }] }],
+            "reportDescriptors": [descriptor]
+        })
+    };
+    let (status, problem) = h.post("/events", BL, event(None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("reportDescriptors[0]") && detail.contains("readingType"),
+        "{detail}"
+    );
+
+    let (status, _, _) = h
+        .send(
+            Method::PUT,
+            &format!("/events/{event_id}"),
+            Some(BL),
+            Some(event(None)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = h.post("/events", BL, event(Some("DIRECT_READ"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["reportDescriptors"][0]["conditions"][1]["values"][0],
+        json!(0.2)
+    );
 }

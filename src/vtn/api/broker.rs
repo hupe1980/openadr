@@ -1,46 +1,29 @@
-//! `/internal/mqtt/auth` and `/internal/mqtt/acl` — the broker's authorization callbacks.
+//! `/internal/mqtt/auth` and `/internal/mqtt/acl`: the broker's HTTP authorization callbacks
+//! (EMQX HTTP backends, `mosquitto-go-auth`'s `http` backend).
 //!
-//! Per-VEN topics only keep a competitor's dispatch schedule private if the broker refuses to let
-//! one VEN subscribe to another's. The specification is explicit that this is the VTN's problem and
-//! declines to say how: *"A VTN **MUST** prevent a VEN from subscribing to topics that would expose
-//! objects the VEN is not authorized to access"*, with the mechanism "an implementation detail"
-//! `[Notifiers §9.4]`.
+//! The VTN must stop a VEN subscribing to topics that expose objects it may not see, by means the
+//! spec leaves to the implementation `[Def §Targeted Objects]`.
 //!
-//! Brokers already have the shape for it — EMQX's HTTP authentication and authorization backends,
-//! and `mosquitto-go-auth`'s `http` backend, both call out to a URL per connection and per
-//! subscription. These two endpoints are that URL. The VTN answers, because the VTN is the only
-//! party that knows which VEN a `clientID` belongs to.
+//! **`/auth`** checks the OpenADR token, sent as the MQTT password `[Def §Notifier Constants]`,
+//! through the REST API's [`Authenticator`](crate::vtn::auth::Authenticator). The username must be
+//! the caller's own `clientID`, so `/acl` can trust it without a token.
 //!
-//! ## The two questions
+//! **`/acl`** decides from the username and topic:
 //!
-//! **Who are you** (`/auth`) is the OpenADR token, presented as the MQTT password — the convention
-//! the MQTT binding names `[Notifiers §12.2]`. It is checked through the same
-//! [`Authenticator`](crate::vtn::auth::Authenticator) the REST API uses, so a revoked credential
-//! stops working on both at once. The username must be the caller's own `clientID`, which is what
-//! makes the *next* question answerable without a token.
+//! * `<prefix>/{collection}/vens/{venID}/{operation}`: allowed when that VEN's `clientID` is the
+//!   username (the rule [`ven_by_id`](super::notifiers::ven_by_id) applies).
+//! * any other topic is collection-wide: allowed only for a username in
+//!   [`mqtt_business_logic_clients`](crate::vtn::VtnConfig::mqtt_business_logic_clients) (empty by
+//!   default).
+//! * `<prefix>/upload/reports/{venID}` `[Def §MQTT Upstream]` `[Def §VEN PUSH]`: publish only by
+//!   that VEN; subscribe only by the VTN's publisher on the `+` filter. Denied when
+//!   `upstreamSupported` is off.
+//! * any other publish: refused, except by
+//!   [`mqtt_publisher_client`](crate::vtn::VtnConfig::mqtt_publisher_client) under the topic
+//!   prefix, since the VTN's own fan-out authenticates against the same broker.
 //!
-//! **May you subscribe to this** (`/acl`) carries a username and a topic and no token, because that
-//! is all a broker has at subscribe time. So the answer is derived from the topic:
-//!
-//! * `<prefix>/{collection}/vens/{venID}/{operation}` — allowed when the VEN with that id has this
-//!   username as its `clientID`. This is the same rule
-//!   [`ven_by_id`](super::notifiers::ven_by_id) applies to the endpoint that hands out the name.
-//! * anything else — a collection-wide topic, carrying every object with its full target set.
-//!   Allowed only for a username in
-//!   [`mqtt_business_logic_clients`](crate::vtn::VtnConfig::mqtt_business_logic_clients), which is
-//!   empty by default.
-//! * publishing — refused, unless the username is the VTN's own publisher
-//!   ([`mqtt_publisher_client`](crate::vtn::VtnConfig::mqtt_publisher_client)), and then only under
-//!   the configured topic prefix. A client that could publish could forge a dispatch instruction,
-//!   which is the worst thing on this list — but a broker that delegates authentication *here*
-//!   makes the VTN a client of its own broker, and a blanket refusal locks the fan-out out of it.
-//!   One named identity is the smallest exception that works.
-//!
-//! ## Why this is not the REST authorization path
-//!
-//! It answers `{"result": "allow"}` rather than a `problem` body, and it lives under `/internal`
-//! rather than the OpenADR base path, because it is not an OpenADR endpoint: it is a private
-//! contract between this VTN and its broker. Expose it to the broker only.
+//! Answers are `{"result": "allow"}`, not `problem` bodies: this is a private contract with the
+//! broker, not an OpenADR endpoint. Expose it to the broker only.
 
 use axum::{
     Json,
@@ -53,10 +36,8 @@ use crate::model::{ClientId, ObjectType};
 
 use super::super::{AppState, auth::bearer_from_header};
 
-/// What the broker asks when a client connects.
-///
-/// Field names follow EMQX's default HTTP-authentication template so the common case is a URL and
-/// nothing else. `mosquitto-go-auth` sends `username`/`password`/`clientid` too.
+/// What the broker asks when a client connects. Field names follow EMQX's default template;
+/// `mosquitto-go-auth` sends the same.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthRequest {
     /// The MQTT username. Must be the caller's OpenADR `clientID`.
@@ -87,15 +68,13 @@ pub struct AclRequest {
     pub client_id: Option<String>,
 }
 
-/// The answer, in the shape EMQX expects.
-///
-/// Always `200`: a non-2xx is a *broker* error to EMQX, which then applies its own fallback rather
-/// than the decision this endpoint made. A refusal has to arrive as a successful "deny".
+/// The answer, in the shape EMQX expects. Always `200`: EMQX treats a non-2xx as a broker error and
+/// applies its own fallback, so a refusal must be a successful "deny".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Decision {
     /// `allow` or `deny`.
     pub result: &'static str,
-    /// Why, for the broker's log and for whoever is debugging a subscription that will not take.
+    /// Why, for the broker's log.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -153,8 +132,7 @@ async fn decide_auth(state: &AppState, request: &AuthRequest) -> Decision {
     if let Err(denied) = broker_configured(state) {
         return denied;
     }
-    // The token arrives as the password, which is the convention the binding names. Accepting a
-    // `Bearer `-prefixed value too costs nothing and saves an afternoon.
+    // The token arrives as the password; a `Bearer `-prefixed value is accepted too.
     let principal = match state
         .authenticator
         .authenticate(bearer_from_header(Some(&request.password)).or(Some(request.password.trim())))
@@ -165,13 +143,11 @@ async fn decide_auth(state: &AppState, request: &AuthRequest) -> Decision {
     };
 
     let Some(client_id) = principal.client_id else {
-        // An anonymous principal has no identity to confine to a topic, so there is no per-VEN
-        // privacy to enforce and nothing that could be enforced on its behalf.
+        // An anonymous principal has no identity to confine, so there is no per-VEN privacy.
         return Decision::deny("this credential identifies no client");
     };
     if client_id.as_str() != request.username {
-        // The ACL endpoint has only the username to go on, so it has to be the identity the token
-        // proved. Letting the two differ is letting a VEN pick which VEN it is.
+        // `/acl` sees only the username, so it must be the identity the token proved.
         return Decision::deny(format!(
             "the MQTT username must be the credential's clientID ({client_id})"
         ));
@@ -187,21 +163,43 @@ async fn decide_acl(state: &AppState, request: &AclRequest) -> Decision {
         return Decision::deny("the MQTT username is not a valid clientID");
     };
 
-    // Publishing is the VTN's alone. A client that could publish could forge a dispatch
-    // instruction, which is the worst thing on this list.
-    //
-    // The exception exists because a broker that authenticates through `/auth` authenticates the
-    // VTN too: the fan-out is a client of its own broker, and a blanket refusal leaves it
-    // reconnecting for ever against `NotAuthorized`. So exactly one configured identity may
-    // publish, it presented a real credential to `/auth` to get here, and it may publish only
-    // under this VTN's own topic prefix — a BL client that borrowed the name still cannot reach
-    // another deployment's topics on a shared broker.
-    if !request.action.eq_ignore_ascii_case("subscribe") {
-        let is_publisher = state
-            .config
-            .mqtt_publisher_client
-            .as_ref()
-            .is_some_and(|id| *id == username);
+    let topics = crate::vtn::notify::Topics::new(&state.config.mqtt_topic_prefix);
+    let subscribing = request.action.eq_ignore_ascii_case("subscribe");
+    let is_publisher = state
+        .config
+        .mqtt_publisher_client
+        .as_ref()
+        .is_some_and(|id| *id == username);
+
+    // Uploads `[Def §MQTT Upstream]`. The VTN never sees an MQTT publisher, so this is the only
+    // identity check an upload gets: one VEN, its own topic.
+    if topics.is_upload(&request.topic) {
+        if !state.config.mqtt_uploads() {
+            return Decision::deny("this VTN takes no uploads over MQTT");
+        }
+        if subscribing {
+            // Only the VTN's ingest reads uploads; business logic reads reports over REST.
+            return if is_publisher && request.topic == topics.upload_reports_filter() {
+                Decision::allow()
+            } else {
+                Decision::deny("only the VTN subscribes to upload topics")
+            };
+        }
+        let Some(ven_id) = topics.upload_report_ven(&request.topic) else {
+            return Decision::deny("not an upload topic this VTN hands out");
+        };
+        return match state.storage.get_ven(&ven_id).await {
+            Ok(ven) if ven.client_id == username => Decision::allow(),
+            Ok(_) => Decision::deny("that upload topic belongs to another VEN"),
+            // Fail closed, as for subscriptions.
+            Err(_) => Decision::deny("no such VEN"),
+        };
+    }
+
+    // Publishing is the VTN's alone, since a publisher could forge a dispatch instruction. Its own
+    // fan-out authenticates here too, so the one configured identity may publish, under this
+    // VTN's prefix only.
+    if !subscribing {
         let prefix = state.config.mqtt_topic_prefix.trim_end_matches('/');
         let under_prefix = prefix.is_empty() || request.topic.starts_with(&format!("{prefix}/"));
         return match (is_publisher, under_prefix) {
@@ -215,15 +213,15 @@ async fn decide_acl(state: &AppState, request: &AclRequest) -> Decision {
 
     match ven_scope(&state.config.mqtt_topic_prefix, &request.topic) {
         Some(ven_id) => {
-            // The same question `GET /notifiers/mqtt/topics/vens/{venID}/…` answers, asked of the
-            // same store, so a VEN can never subscribe to a topic it could not have discovered.
+            // Same check as `GET /notifiers/mqtt/topics/vens/{venID}/…`, so a VEN can subscribe
+            // only to topics it could have discovered.
             let Ok(id) = crate::model::ObjectId::new(&ven_id) else {
                 return Decision::deny("the topic names no valid venID");
             };
             match state.storage.get_ven(&id).await {
                 Ok(ven) if ven.client_id == username => Decision::allow(),
                 Ok(_) => Decision::deny("that VEN belongs to another client"),
-                // Fail closed. A store that cannot answer is not a reason to hand out a topic.
+                // Fail closed.
                 Err(_) => Decision::deny("no such VEN"),
             }
         }
@@ -240,17 +238,14 @@ async fn decide_acl(state: &AppState, request: &AclRequest) -> Decision {
     }
 }
 
-/// The `venID` a topic is scoped to, if it is one of the per-VEN topics.
-///
-/// Two shapes, after the configured prefix, and they are exactly the two
-/// [`Topics::ven_scoped`](crate::vtn::notify::Topics::ven_scoped) produces:
+/// The `venID` a topic is scoped to, if it is one of the two per-VEN shapes
+/// [`Topics::ven_scoped`](crate::vtn::notify::Topics::ven_scoped) produces after the prefix:
 ///
 /// * `{collection}/vens/{venID}/{operation}` for an object that belongs to a VEN;
-/// * `vens/{venID}/{operation}` for the VEN object itself, which is addressed by its own id.
+/// * `vens/{venID}/{operation}` for the VEN object itself.
 ///
-/// Matched by exact segment count rather than by scanning, because a loose match reads the
-/// collection topic `vens/create` as "the VEN whose id is `create`" — which fails closed, but fails
-/// closed on a topic business logic is entitled to.
+/// Matched by exact segment count, so the collection topic `vens/create` is not read as the VEN
+/// with id `create`.
 fn ven_scope(prefix: &str, topic: &str) -> Option<String> {
     let prefix = prefix.trim_end_matches('/');
     let rest = if prefix.is_empty() {
@@ -272,8 +267,7 @@ fn ven_scope(prefix: &str, topic: &str) -> Option<String> {
         }
         _ => return None,
     };
-    // A wildcard where the id belongs is one filter for everybody's topics — the subscription that
-    // would undo the entire design.
+    // A wildcard id would match every VEN's topics.
     if ven_id.contains('+') || ven_id.contains('#') || ven_id.is_empty() {
         return None;
     }
@@ -298,8 +292,7 @@ mod tests {
             ven_scope("openadr3", "openadr3/resources/vens/ven-1/update").as_deref(),
             Some("ven-1")
         );
-        // The VEN object's own topic is `vens/{venID}/…`, which is what both the endpoint and the
-        // fan-out produce.
+        // The VEN object's own topic is `vens/{venID}/…`.
         assert_eq!(
             ven_scope("openadr3", "openadr3/vens/ven-1/update").as_deref(),
             Some("ven-1")
@@ -322,15 +315,14 @@ mod tests {
             ven_scope("openadr3", "other/events/vens/ven-1/create"),
             None
         );
-        // `vens/create` is the collection topic, not "the VEN called create". Read loosely it is
-        // the second, and business logic is then refused a topic it is entitled to.
+        // `vens/create` is the collection topic, not "the VEN called create".
         assert_eq!(ven_scope("openadr3", "openadr3/vens/create"), None);
         assert_eq!(ven_scope("openadr3", "openadr3/vens/+"), None);
     }
 
     #[test]
     fn a_wildcard_where_the_ven_id_belongs_is_not_a_ven_scope() {
-        // The subscription that would defeat the whole design: one filter, everybody's topics.
+        // One filter for everybody's topics.
         assert_eq!(ven_scope("openadr3", "openadr3/events/vens/+/create"), None);
         assert_eq!(ven_scope("openadr3", "openadr3/events/vens/#"), None);
         // And neither is a filter that reaches past the operation segment.

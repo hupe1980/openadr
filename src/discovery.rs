@@ -29,7 +29,7 @@
 
 use crate::std_shim::{String, ToString, Vec, format, vec};
 
-/// The DNS-SD service type OpenADR 3 registers `[Def §Discovery]`.
+/// The DNS-SD service type OpenADR 3 registers `[Def §Discovery and Configuration of Local VTNs]`.
 pub const SERVICE_TYPE: &str = "_openadr3._tcp.local.";
 
 /// TXT keys, spelled exactly as the specification spells them.
@@ -38,9 +38,9 @@ pub const SERVICE_TYPE: &str = "_openadr3._tcp.local.";
 /// `basePath` instead of `base_path` is a record every other implementation ignores — and it fails
 /// by *finding nothing*, which looks identical to an empty network.
 pub mod txt {
-    /// The OpenADR release the VTN serves, e.g. `3.1.0`.
+    /// The OpenADR release the VTN serves, e.g. `1.1.0`.
     pub const VERSION: &str = "version";
-    /// The prefix before the OpenADR endpoints, e.g. `openadr3/3.1.0`.
+    /// The prefix before the OpenADR endpoints, e.g. `openadr3/1.1.0`.
     pub const BASE_PATH: &str = "base_path";
     /// The full URL a VEN should use.
     pub const LOCAL_URL: &str = "local_url";
@@ -78,7 +78,7 @@ pub struct VtnService {
     /// The OpenADR release served. Defaults to [`crate::SPEC_VERSION`].
     pub version: String,
     /// The base path, **without** a leading slash — the specification's own example is
-    /// `openadr3/3.1.0`.
+    /// `openadr3/1.1.0`.
     pub base_path: String,
     /// Whether the VTN is reached over TLS, which decides the scheme in `local_url`.
     pub tls: bool,
@@ -165,7 +165,7 @@ impl VtnService {
     /// Derived from [`VtnService::local_url`] rather than written out beside it, so a change of
     /// scheme, hostname, port or base path moves both. Pass it to
     /// [`VtnService::with_openapi_url`]: the field stays optional because a VTN that serves no
-    /// document must advertise no key `[Def §Discovery]`, and a key naming a document nothing
+    /// document must advertise no key `[Def §Discovery and Configuration of Local VTNs]`, and a key naming a document nothing
     /// serves is a record that lies.
     pub fn openapi_url(&self) -> String {
         format!("{}/openapi.json", self.local_url().trim_end_matches('/'))
@@ -271,7 +271,7 @@ mod tests {
         // empty network.
         let service = VtnService::new("My_VTN", 883)
             .with_hostname("myvtn.local")
-            .with_base_path("/openadr3/3.1.0")
+            .with_base_path("/openadr3/1.1.0")
             .with_tls()
             .with_program_names(["local"])
             .requiring_auth(false);
@@ -297,9 +297,9 @@ mod tests {
                 .unwrap()
         };
         // The specification's own worked example, verbatim.
-        assert_eq!(value("version"), "3.1.0");
-        assert_eq!(value("base_path"), "openadr3/3.1.0");
-        assert_eq!(value("local_url"), "https://myvtn.local:883/openadr3/3.1.0");
+        assert_eq!(value("version"), "1.1.0");
+        assert_eq!(value("base_path"), "openadr3/1.1.0");
+        assert_eq!(value("local_url"), "https://myvtn.local:883/openadr3/1.1.0");
         assert_eq!(value("program_names"), "local");
         assert_eq!(value("requires_auth"), "False");
         assert_eq!(service.full_name(), "My_VTN._openadr3._tcp.local.");
@@ -311,11 +311,11 @@ mod tests {
         // a VEN fetching a document over http from a VTN that only speaks TLS.
         let service = VtnService::new("vtn", 8443)
             .with_hostname("myvtn.local")
-            .with_base_path("/openadr3/3.1.0")
+            .with_base_path("/openadr3/1.1.0")
             .with_tls();
         assert_eq!(
             service.openapi_url(),
-            "https://myvtn.local:8443/openadr3/3.1.0/openapi.json"
+            "https://myvtn.local:8443/openadr3/1.1.0/openapi.json"
         );
 
         // And no double slash when the VTN is mounted at the root.
@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn a_record_round_trips_through_its_own_txt() {
         let original = VtnService::new("gateway", 3000)
-            .with_base_path("openadr3/3.1.0")
+            .with_base_path("openadr3/1.1.0")
             .with_program_names(["tariff", "curtailment"])
             .requiring_auth(true)
             .with_openapi_url("http://gateway.local:3000/openapi.json");
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_record_without_a_local_url_names_no_vtn() {
-        let properties = [("version".to_string(), "3.1.0".to_string())];
+        let properties = [("version".to_string(), "1.1.0".to_string())];
         assert!(matches!(
             VtnService::from_txt("x", "x.local", 3000, &properties),
             Err(DiscoveryError::Invalid(_))
@@ -375,13 +375,13 @@ mod tests {
         // asks for one.
         let properties = [(
             "local_url".to_string(),
-            "http://vtn.local:3000/openadr3/3.1.0".to_string(),
+            "http://vtn.local:3000/openadr3/1.1.0".to_string(),
         )];
         let parsed = VtnService::from_txt("vtn", "vtn.local", 3000, &properties).unwrap();
         assert!(parsed.requires_auth);
         // And the base path is taken from the URL rather than from this crate's default, which the
         // peer may not serve.
-        assert_eq!(parsed.base_path, "openadr3/3.1.0");
+        assert_eq!(parsed.base_path, "openadr3/1.1.0");
         assert!(!parsed.tls);
     }
 

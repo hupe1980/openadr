@@ -26,18 +26,19 @@ compile without `std`.
 | `external-auth` | JWT validation against a JWKS | `jsonwebtoken`, `reqwest`, `rustls` |
 | `webhook` | webhook delivery | `reqwest`, `rustls`, `rand`, `hmac`, `sha2` |
 | `webhook-signature` | verifying a delivery's signature — **`no_std`-capable**, builds for `thumbv7em-none-eabihf` | `hmac`, `sha2` |
-| `mqtt` | standalone MQTT client, OpenADR publisher with `vtn`, subscriber with `ven` | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
+| `mqtt` | standalone MQTT client; publisher and upload ingest with `vtn`; subscriber and uploader with `ven` | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
 | `mdns` | advertising a local VTN (with `vtn`) and browsing for one (with `ven`) | `mdns-sd` |
+| `websocket` | WebSocket notifications: `/notifiers/ws` with `vtn`, a stream with `client`, push with `ven` | `tokio-tungstenite`, `futures-util` |
 | `tls` | the VTN's own TLS listener, and an optional client-certificate gate | `rustls`, `tokio-rustls`, `hyper`, `hyper-util` |
 
-Every one of those flags is read by a `cfg` somewhere. A feature flag nothing reads is a claim the
-manifest makes and nothing keeps, and CI builds each feature separately as well as the all-features configuration.
+Every flag is read by a `cfg`. CI builds each feature separately as well as all features together.
 
-Three combinations are worth naming. `ven` is the whole VEN side and pulls in no server;
-`vtn,client` is what the command-line binary wants, because `openadr get` talks to a VTN with the
-same client library anybody else would use; and `conformance` deliberately depends on `client` and
-on nothing in `vtn`, because a suite that could reach into the server it measures would be measuring
-that server's opinion of itself.
+Notable combinations:
+
+- `ven` is the whole VEN side and pulls in no server.
+- `vtn,client` is the command-line binary: `openadr get` uses the same client library.
+- `conformance` depends on `client` and on nothing in `vtn`, so the suite cannot reach into the
+  server it measures.
 
 ## Using the model alone
 
@@ -57,13 +58,12 @@ let event: Event = serde_json::from_slice(&body)?;
 let json = serde_json::to_vec(&event)?;
 ```
 
-What you get beyond `serde` derives:
+Beyond `serde` derives:
 
 **Newtypes that cannot hold an illegal value.** `ObjectId` enforces the schema's
 `^[a-zA-Z0-9_-]{1,128}$` and additionally refuses `null`, `undefined`, `.` and `..`, which would be
 ambiguous in a path or in JSON. Same for `ClientId`, `Target`, `VenName`, `ResourceName`,
-`ClientName`, `ProgramName`, `PayloadType`, `Unit`. Nothing downstream asks whether a name is well
-formed.
+`ClientName`, `ProgramName`, `PayloadType`, `Unit`.
 
 **Sentinels as variants.** `StartTime::{Now, At}` and `Duration::{Forever, Finite}`.
 
@@ -72,13 +72,11 @@ cannot name one.
 
 **Decimal values.** `Value::Number` holds a `Decimal` (`openadr::model::Decimal`, no `rust_decimal`
 dependency needed), serialised as a JSON *number*. A fractional value is written only if binary64
-carries it exactly, and refused otherwise ([numeric precision](@/docs/spec-notes.md#numeric-precision)). `Value` equality is
-semantic, not representational: `Integer(60)` equals `Number(60)`, because JSON has one number type
-and which variant a parse produces depends only on how the peer wrote it.
+carries it exactly, and refused otherwise ([numeric precision](@/docs/spec-notes.md#numeric-precision)).
+`Value` equality is semantic: `Integer(60)` equals `Number(60)`, because JSON has one number type.
 
 **A duration parser that follows the schema, not ISO 8601.** The specification's pattern forbids
-fractional hours and minutes and mutually excludes days and weeks; ISO 8601 does not. `PT1.5H` is
-refused here and accepted by a general-purpose parser.
+fractional hours and minutes and mutually excludes days and weeks, so `PT1.5H` is refused.
 
 **Time from your own library.** With `jiff`, `jiff::Timestamp::from(window.start)` and back, with no
 error to handle; the feature ties you to jiff 1. Otherwise, `as_nanosecond` and `from_nanosecond`.
@@ -87,8 +85,8 @@ error to handle; the feature ties you to jiff 1. Otherwise, `as_nanosecond` and 
 `from_nanos` writes `PT1H30M0.5S`. `TryFrom` takes a `core::time::Duration`, and with `jiff` a
 `jiff::SignedDuration`.
 
-`Duration` equality is *fieldwise*: `PT60M` and `PT1H` are different values, because they render
-differently and a round trip must be lossless. Compare lengths with `as_secs` or `as_nanos`.
+`Duration` equality is *fieldwise*: `PT60M` and `PT1H` are different values, so a round trip is
+lossless. Compare lengths with `as_secs` or `as_nanos`.
 
 ## `no_std`
 
@@ -96,17 +94,14 @@ differently and a round trip must be lossless. Compare lengths with `as_secs` or
 $ cargo add openadr --no-default-features
 ```
 
-Verified in CI for `thumbv7em-none-eabihf` (Cortex-M4F) and `wasm32-unknown-unknown`. The
-specification's own security chapter has the appliance-class VEN in mind.
+Verified in CI for `thumbv7em-none-eabihf` (Cortex-M4F) and `wasm32-unknown-unknown`.
 
-**`no_std` here means no operating system, not no heap.** The wire model is `String`s and `Vec`s —
-there is no version of OpenADR that works without an allocator — so the crate always does
-`extern crate alloc`. There is no `alloc` feature, because it would have had one state and one build
-failure.
+**`no_std` here means no operating system, not no heap.** The wire model is `String`s and `Vec`s, so
+the crate always uses `extern crate alloc`; there is no `alloc` feature.
 
-What that build gives you: parse and render every object, expand an event's intervals into absolute
-windows, resolve concurrent events into a timeline, compute report schedules, and evaluate the
-payload enumerations. What it does not: any HTTP, and `SystemClock` — supply the time yourself.
+That build parses and renders every object, expands an event's intervals into absolute windows,
+resolves concurrent events into a timeline, computes report schedules, and evaluates the payload
+enumerations. It has no HTTP and no `SystemClock` — supply the time yourself.
 
 ```rust
 use openadr::core::{Clock, IntervalExpander};
@@ -123,9 +118,6 @@ impl Clock for RtcClock {
 
 let timeline = Timeline::build(events, &IntervalExpander::new(&RtcClock), from, to);
 ```
-
-Bare-metal builds are also a *guard* rather than only a product feature: they are the cheapest way to
-notice that somebody reached for `std::time::SystemTime` in the domain core.
 
 ## Embedding the VTN
 
@@ -153,9 +145,8 @@ Calling a `Storage` method directly rather than through the API means supplying 
 storage.create_program(request, now, &Fanout::none()).await?;
 ```
 
-`Fanout::none()` is the whole ceremony for an embedder that does not want notifications. Every
-mutating method takes one because the notification has to be queued in the *same transaction* as the
-change, and a backend cannot work out the recipients from inside its own write.
+Use `Fanout::none()` when you do not want notifications. Every mutating method takes a `Fanout`
+because the notification is queued in the *same transaction* as the change.
 
 ## Deterministic tests
 
@@ -177,11 +168,9 @@ assert_eq!(notifier.delivered().len(), 1);
 
 ## Versioning
 
-Pre-1.0. Breaking changes are possible on any release, the SQL schema is authoritative rather than
-historical, and there are no migrations — a schema change is a reason to recreate the database.
+Pre-1.0: breaking changes are possible on any release. There are no SQL migrations — a schema
+change means recreating the database.
 
-The crate tracks OpenADR **3.1.0**, accepting the resource request bodies of both 3.1.0 and the
-3.1.1 development copy. There is no 3.0 compatibility: 3.1 is not backwards compatible, and carrying
-both would mean two shapes for `targets`, two locations for `/resources`, and flat programme fields
-alongside `attributes` — permanently, in the middle of the model. Profile deviations are handled by
-adapters at the edge (`model::adapt`).
+The crate implements OpenADR 3 release **1.1.0** (`openadr::SPEC_VERSION`) only; see
+[Status](@/docs/status.md) for what that excludes. Profile deviations are handled by adapters at the
+edge (`model::adapt`).

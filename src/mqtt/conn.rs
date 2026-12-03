@@ -66,7 +66,7 @@ pub struct ConnectionConfig {
     pub client_id: String,
     /// Username, when the broker authenticates.
     pub username: Option<String>,
-    /// Password — where OpenADR puts the access token `[Notifiers §12.2]`.
+    /// Password — where OpenADR puts the access token `[Def §Notifier Constants]`.
     pub password: Option<String>,
     /// Keep-alive interval. A `PINGREQ` goes out after this long without a write.
     pub keep_alive: Duration,

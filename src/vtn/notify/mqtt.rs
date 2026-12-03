@@ -54,7 +54,7 @@ pub struct MqttConfig {
     ///
     /// Off by default. Retained messages let a reconnecting VEN see the last notification per
     /// topic, but the specification tells clients to re-`GET` on reconnect rather than trust one
-    /// `[Notifiers §16.2]`, and a retained *delete* on a per-VEN topic outlives the grant that put
+    /// `[Def §Notifications > MQTT]`, and a retained *delete* on a per-VEN topic outlives the grant that put
     /// it there.
     pub retain: bool,
     /// Quality of service for published notifications.

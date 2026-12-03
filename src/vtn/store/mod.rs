@@ -63,7 +63,7 @@ pub use sqlite::SqliteStorage;
 /// against one database by definition.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "sqlite", feature = "postgres"))))]
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Read the stamp and decide whether this binary may use this database.
 ///
@@ -122,7 +122,7 @@ pub enum StorageError {
 pub struct Page {
     /// How many records to skip.
     pub skip: usize,
-    /// How many to return. The schema caps this at 50.
+    /// How many to return: the request's `limit`, at most [`Page::MAX_LIMIT`].
     pub limit: usize,
 }
 
@@ -136,11 +136,20 @@ impl Default for Page {
 }
 
 impl Page {
-    /// The schema's `maximum` for `limit`.
+    /// The page size this VTN serves, and the default `limit` `[CL API-16]`.
     ///
     /// The wire model's [`MAX_PAGE_LIMIT`](crate::model::MAX_PAGE_LIMIT), not a second copy of it:
     /// the client pages with the same number and the VEN runtime compares against it.
     pub const MAX_LIMIT: usize = crate::model::MAX_PAGE_LIMIT;
+
+    /// The page plus one: what a collection endpoint asks storage for, so the extra object tells
+    /// it a `next` link is due without a second query `[Def §Pagination]`.
+    pub fn probe(self) -> Self {
+        Self {
+            skip: self.skip,
+            limit: self.limit.saturating_add(1),
+        }
+    }
 
     /// Apply to an already-ordered slice.
     ///
@@ -383,7 +392,8 @@ pub trait Storage: Send + Sync + 'static {
         now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Program, StorageError>;
-    /// Delete a programme.
+    /// Delete a programme, its events, their reports, and the subscriptions naming it, announcing
+    /// each deletion as if a client had made it `[Def §Object Deletion]`.
     async fn delete_program(&self, id: &ObjectId, fanout: &Fanout)
     -> Result<Program, StorageError>;
 
@@ -664,3 +674,20 @@ pub struct ReportStats {
 
 /// A shared handle to a storage backend.
 pub type SharedStorage = Arc<dyn Storage>;
+
+/// The `modificationDateTime` an update that changed something is stamped with: `now`, or one
+/// second past the previous stamp if `now` has not got there yet.
+///
+/// The wire carries whole seconds `[CL API-04]`, so two writes inside one second would otherwise
+/// share a stamp and a client polling on it would never see the second. Strictly advancing costs,
+/// under a burst of updates to one object, a stamp up to that many seconds ahead of the clock —
+/// and buys "a changed object has a changed stamp" without exception.
+pub(crate) fn advanced(
+    previous: crate::model::Timestamp,
+    now: crate::model::Timestamp,
+) -> crate::model::Timestamp {
+    match previous.checked_add_seconds(1) {
+        Ok(next) if next > now => next,
+        _ => now,
+    }
+}

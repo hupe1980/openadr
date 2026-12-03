@@ -32,6 +32,8 @@ services:
       - --mqtt-username=business-logic
       - --mqtt-password=bl-secret
       - --mqtt-publisher-client=business-logic
+      # VENs may file reports on their own upload topic; the VTN reads them as the publisher.
+      - --mqtt-uploads
     environment:
       RUST_LOG: openadr=debug,warn
     volumes:

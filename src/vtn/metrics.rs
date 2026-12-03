@@ -77,6 +77,8 @@ struct Inner {
     deliveries: std::sync::Mutex<std::collections::BTreeMap<(&'static str, &'static str), u64>>,
     /// Reports deleted by retention, since this process started.
     reports_purged: std::sync::atomic::AtomicU64,
+    /// MQTT uploads, keyed by outcome.
+    uploads: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>>,
 }
 
 /// The gauges that are *state* rather than a rate, read from the store at scrape time.
@@ -129,6 +131,7 @@ impl Metrics {
         let channel = match channel {
             super::notify::Channel::Webhook => "webhook",
             super::notify::Channel::Mqtt => "mqtt",
+            super::notify::Channel::WebSocket => "websocket",
         };
         *self
             .inner
@@ -136,6 +139,21 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry((channel, outcome))
+            .or_default() += 1;
+    }
+
+    /// Record one MQTT upload `[Def §MQTT Upstream]`: `stored`, or why it was dropped —
+    /// `too_large`, `malformed`, `operation` (a `PUT` or `DELETE`), `unknown_ven` or `refused`.
+    ///
+    /// MQTT has no reply channel, so this counter and the log line beside it are the only places a
+    /// dropped upload is visible.
+    pub fn record_upload(&self, outcome: &'static str) {
+        *self
+            .inner
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(outcome)
             .or_default() += 1;
     }
 
@@ -235,6 +253,25 @@ impl Metrics {
                 out,
                 "openadr_notification_attempts_total{{channel=\"{channel}\",outcome=\"{outcome}\"}} {count}"
             );
+        }
+
+        let uploads = self
+            .inner
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !uploads.is_empty() {
+            out.push_str(
+                "# HELP openadr_mqtt_uploads_total Reports uploaded over MQTT, by outcome.\n\
+                 # TYPE openadr_mqtt_uploads_total counter\n",
+            );
+            for (outcome, count) in &uploads {
+                let _ = writeln!(
+                    out,
+                    "openadr_mqtt_uploads_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
         }
 
         out.push_str(

@@ -1,32 +1,32 @@
 //! Object privacy.
 //!
-//! OpenADR 3.1's privacy model has two halves (Definitions §Object Privacy):
+//! OpenADR 3's privacy model has two halves (Definitions §Object Privacy):
 //!
 //! * **Ownership.** A VEN reads only the `ven`, `resource`, `subscription` and `report` objects
 //!   whose `clientID` matches its own. Business logic reads everything.
 //! * **Targeting.** Business logic *grants* targets to a VEN by writing them on that VEN's `ven` and
-//!   `resource` objects. A `program` or `event` carrying targets is then readable only by a VEN
-//!   whose grant intersects both the object's targets and the targets it asked for. The response
-//!   shows only the targets the reader asked for — never the object's full set.
+//!   `resource` objects; the grant is their union. A `program` or `event` that carries `targets` or
+//!   `nestedTargets` is readable by a VEN granted any one of its `targets`, or every string of one
+//!   of its `nestedTargets` lists — without asking. A `targets` query only filters. The response
+//!   shows only what the grant covers `[Def §Targeted Objects]` `[CL API-14]`.
 //!
-//! `[Def §program and event objects - targeting]` states the rule for both directions — what a VEN
-//! reading a targeted object may see, and what the VTN evaluates when deciding whether to notify one
-//! — and both directions go through this module for exactly that reason.
+//! Both directions — what a VEN reading a targeted object may see, and whether to notify one — go
+//! through this module, and the notification path uses the same trimming (D-150).
 //!
 //! Both halves live in [`Access`]: one type, constructed once per request, consulted by the storage
 //! query *before* pagination and by the handler afterwards for target hiding. Anything that decides
 //! who may see what goes through it, because a rule implemented in three places is a rule with three
 //! chances to leak a competitor's dispatch schedule.
 //!
-//! The two questions it answers are not independent: [`Access::visible_targets`] is *defined in
-//! terms of* [`Access::target_filter`], which is the shape a SQL backend renders. There is one
-//! predicate, so the database's answer and the handler's cannot drift.
+//! The two questions it answers are not independent: [`Access::visible`] is *defined in terms of*
+//! [`Access::target_filter`], which is the shape a SQL backend renders. There is one predicate, so
+//! the database's answer and the handler's cannot drift.
 //!
 //! Guide: <https://hupe1980.github.io/openadr/docs/object-privacy/>.
 
 use crate::std_shim::{BTreeMap, Vec};
 
-use crate::model::{ClientId, Target};
+use crate::model::{ClientId, Target, Targeting};
 
 /// What a client is allowed to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,9 +71,8 @@ impl Role {
 
 /// The targets a client has been granted.
 ///
-/// The union of the `targets` on the client's `ven` object and on every `resource` belonging to it —
-/// the specification's "logical AND of the targets in the request and of the ven object and
-/// associated resource objects".
+/// The union of the `targets` on the client's `ven` object and on every `resource` belonging to it
+/// `[Def §Targeted Objects]`: "granted targets = ven.targets ∪ resource_1.targets ∪ …".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grant {
     targets: Vec<Target>,
@@ -119,21 +118,6 @@ impl Grant {
     }
 }
 
-/// How an empty target list is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Empty {
-    /// Naming no targets hides every targeted object.
-    ///
-    /// What the specification requires of `GET /programs` and `GET /events`: "VENs may only read
-    /// objects with targets by providing matching targets".
-    HidesTargeted,
-    /// Naming no targets means "everything I have been granted".
-    ///
-    /// For a read by id — the id *is* the request — and for push delivery, where a subscription with
-    /// no targets is a request for everything the subscriber is entitled to, not for nothing.
-    MeansEverythingGranted,
-}
-
 /// Who is asking, and what they asked for.
 ///
 /// Built once per request and passed *into* the storage query, so that filtering happens before
@@ -144,38 +128,38 @@ enum Empty {
 pub struct Access {
     role: Role,
     requested: Vec<Target>,
-    empty: Empty,
+}
+
+/// What a reader may see of a targeted object: the result of target hiding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Visible {
+    /// The object's `targets` the reader was granted.
+    pub targets: Vec<Target>,
+    /// The object's `nestedTargets` lists the reader was granted *whole*.
+    pub nested: Vec<Vec<Target>>,
 }
 
 impl Access {
-    /// Access for a collection read, where targets must be named explicitly.
+    /// Access for a collection read, with the `?targets=` filter the caller named, if any.
+    ///
+    /// Naming no targets no longer hides targeted objects: 1.1.0 returns every granted match
+    /// unasked, and the parameter "only filters the result" `[CL API-14]`.
     pub fn list(role: Role, requested: Vec<Target>) -> Self {
-        Self {
-            role,
-            requested,
-            empty: Empty::HidesTargeted,
-        }
+        Self { role, requested }
     }
 
     /// Access for a read by id, where the id is the request.
     ///
-    /// The grant is still intersected, so guessing ids reveals nothing, and target hiding still
+    /// The grant still applies, so guessing ids reveals nothing (`404`), and target hiding still
     /// applies to the response.
     pub fn by_id(role: Role) -> Self {
-        Self {
-            role,
-            requested: Vec::new(),
-            empty: Empty::MeansEverythingGranted,
-        }
+        Self::list(role, Vec::new())
     }
 
-    /// Access for push delivery to a subscriber.
+    /// Access for push delivery to a subscriber: a subscription's `targets` filter as a query's do
+    /// `[Def §Targeted Objects]`.
     pub fn push(role: Role, subscription_targets: Vec<Target>) -> Self {
-        Self {
-            role,
-            requested: subscription_targets,
-            empty: Empty::MeansEverythingGranted,
-        }
+        Self::list(role, subscription_targets)
     }
 
     /// Unrestricted access, for internal queries that must see everything.
@@ -203,48 +187,29 @@ impl Access {
         self.role.client_id()
     }
 
-    /// Whether a targeted object is visible at all.
-    ///
-    /// Defined in terms of [`Access::target_filter`] so that the predicate a backend renders into a
-    /// query and the predicate evaluated in memory cannot disagree.
-    pub fn admits(&self, object_targets: &[Target]) -> bool {
-        self.target_filter().admits(object_targets)
+    /// Whether a targeted object is visible at all, and passes the caller's filter.
+    pub fn admits(&self, targeting: Targeting<'_>) -> bool {
+        self.target_filter().admits(targeting)
     }
 
     /// The target predicate, as data a storage backend can render into a query.
     ///
     /// A SQL backend must filter before it paginates, which means the rule has to reach the
     /// `WHERE` clause. Handing the backend *data* rather than asking it to re-derive the rule is
-    /// what keeps object privacy to one implementation: there is nothing here for a second backend
-    /// to get subtly wrong.
+    /// what keeps object privacy to one implementation.
     pub fn target_filter(&self) -> TargetFilter {
-        // A named target is a filter for everyone, business logic included: `[Def §Response
-        // Filtering]` says targeting criteria "include only those objects that include target
-        // terms found in the query", and that filters are additive. An untargeted object is
-        // ungated, but it does not carry the term either, so it does not match.
-        if !self.requested.is_empty() {
-            return TargetFilter::AnyOf(if self.role.is_business_logic() {
-                self.requested.clone()
-            } else {
-                // Narrowed to what was actually granted, so naming an ungranted target reveals
-                // nothing. An empty result matches nothing, which is the point.
-                let grant = self.role.grant();
-                self.requested
-                    .iter()
-                    .filter(|t| grant.contains(t))
-                    .cloned()
-                    .collect()
-            });
-        }
-
-        if self.role.is_business_logic() {
-            return TargetFilter::Any;
-        }
-        match self.empty {
-            Empty::HidesTargeted => TargetFilter::Untargeted,
-            Empty::MeansEverythingGranted => {
-                TargetFilter::UntargetedOrAnyOf(self.role.grant().targets().to_vec())
-            }
+        match (self.role.is_business_logic(), self.requested.is_empty()) {
+            (true, true) => TargetFilter::Any,
+            (true, false) => TargetFilter::Carries(self.requested.clone()),
+            (false, true) => TargetFilter::Granted(self.role.grant().targets().to_vec()),
+            // A VEN's query matches only on what it may *see*, never on the stored set: otherwise
+            // `?targets=["B"]` from a VEN granted `["A"]` returns an event targeted `["A","B"]` and
+            // tells it `B` exists, which target hiding is there to prevent. The Definition's Step 3
+            // reads the other way; this is filed as an erratum (B-23).
+            (false, false) => TargetFilter::GrantedCarries {
+                granted: self.role.grant().targets().to_vec(),
+                wanted: self.requested.clone(),
+            },
         }
     }
 
@@ -259,21 +224,7 @@ impl Access {
         if self.requested.is_empty() {
             TargetFilter::Any
         } else {
-            TargetFilter::AnyOf(self.requested.clone())
-        }
-    }
-
-    /// What the caller is effectively asking for: its request, narrowed to its grant.
-    fn effective_targets(&self) -> Vec<Target> {
-        let grant = self.role.grant();
-        if self.requested.is_empty() {
-            grant.targets().to_vec()
-        } else {
-            self.requested
-                .iter()
-                .filter(|t| grant.contains(t))
-                .cloned()
-                .collect()
+            TargetFilter::Carries(self.requested.clone())
         }
     }
 
@@ -286,34 +237,39 @@ impl Access {
         }
     }
 
-    /// The targets to show on a visible object, or `None` if it is not visible.
+    /// What the caller may see of a targeted object, or `None` if it may not see it.
     ///
-    /// The list is the *intersection* of what the reader asked for and what the object carries —
-    /// never the object's full set, which would leak the existence of other target groups.
-    pub fn visible_targets(&self, object_targets: &[Target]) -> Option<Vec<Target>> {
+    /// Target hiding `[Def §Targeted Objects, Step 4]`: `targets` keeps only granted strings, and
+    /// `nestedTargets` only the lists whose every string is granted — never a partly granted list,
+    /// which would name a target the reader does not hold. Business logic sees everything.
+    pub fn visible(&self, targeting: Targeting<'_>) -> Option<Visible> {
         // Visibility *is* the filter. Deriving it here rather than restating the rule is what stops
         // the predicate a backend renders into SQL and the one evaluated in memory from drifting.
-        if !self.target_filter().admits(object_targets) {
+        if !self.target_filter().admits(targeting) {
             return None;
         }
-        // Business logic sees every target intact.
         if self.role.is_business_logic() {
-            return Some(object_targets.to_vec());
+            return Some(Visible {
+                targets: targeting.targets.to_vec(),
+                nested: targeting.nested.to_vec(),
+            });
         }
-        // An object with no targets is not gated by targeting, so there is nothing to hide.
-        if object_targets.is_empty() {
-            return Some(Vec::new());
-        }
-        // Show only the effective targets the object actually carries — never its full set, which
-        // would tell the reader which other groups exist.
-        let mut visible: Vec<Target> = self
-            .effective_targets()
-            .into_iter()
-            .filter(|t| object_targets.contains(t))
+        let grant = self.role.grant();
+        let mut targets: Vec<Target> = targeting
+            .targets
+            .iter()
+            .filter(|t| grant.contains(t))
+            .cloned()
             .collect();
-        visible.sort();
-        visible.dedup();
-        Some(visible)
+        targets.sort();
+        targets.dedup();
+        let nested = targeting
+            .nested
+            .iter()
+            .filter(|list| list.iter().all(|t| grant.contains(t)))
+            .cloned()
+            .collect();
+        Some(Visible { targets, nested })
     }
 
     /// Whether a client-owned object (`ven`, `resource`, `subscription`, `report`) belongs to the
@@ -324,43 +280,52 @@ impl Access {
 }
 
 /// The targeting predicate, reduced to something a query can express.
+///
+/// Four shapes, and a backend renders each; [`TargetFilter::admits`] is the meaning they must agree
+/// with, and the storage suite holds every backend to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetFilter {
-    /// Everything matches: no targeting gate and no target filter.
+    /// Everything: business logic, unfiltered.
     Any,
-    /// Only objects carrying no targets at all — a VEN that named none.
-    Untargeted,
-    /// Objects carrying no targets, or at least one of these.
-    ///
-    /// The reading of an *unfiltered* request by a VEN: untargeted objects are ungated, and
-    /// targeted ones are admitted where the grant reaches. An empty list therefore means the same
-    /// as [`TargetFilter::Untargeted`].
-    UntargetedOrAnyOf(Vec<Target>),
-    /// Only objects carrying at least one of these — a request that named targets.
-    ///
-    /// An empty list matches nothing, which is what "you asked for a target you were not granted"
-    /// has to mean.
-    AnyOf(Vec<Target>),
+    /// What a VEN granted these may read: untargeted objects, objects one of whose `targets` is
+    /// granted, and objects one of whose `nestedTargets` lists is granted whole.
+    Granted(Vec<Target>),
+    /// Objects carrying one of these strings, in `targets` or in any `nestedTargets` list:
+    /// business logic's `?targets=`, and the plain filter on owned collections. An untargeted
+    /// object carries none, so it does not match.
+    Carries(Vec<Target>),
+    /// A VEN's `?targets=`: objects whose *visible* targets carry one of `wanted` — a granted
+    /// `targets` string in `wanted`, or a wholly granted nested list holding one. Visibility is
+    /// implied, so this needs no separate [`TargetFilter::Granted`] clause.
+    GrantedCarries {
+        /// The VEN's grant.
+        granted: Vec<Target>,
+        /// The query's targets.
+        wanted: Vec<Target>,
+    },
 }
 
 impl TargetFilter {
     /// Evaluate in memory. A backend that renders this into SQL must agree with this function.
-    pub fn admits(&self, object_targets: &[Target]) -> bool {
+    pub fn admits(&self, object: Targeting<'_>) -> bool {
+        let within = |granted: &[Target], list: &[Target]| list.iter().all(|t| granted.contains(t));
         match self {
             TargetFilter::Any => true,
-            TargetFilter::Untargeted => object_targets.is_empty(),
-            TargetFilter::UntargetedOrAnyOf(allowed) => {
-                object_targets.is_empty() || object_targets.iter().any(|t| allowed.contains(t))
+            TargetFilter::Granted(granted) => {
+                object.is_untargeted()
+                    || object.targets.iter().any(|t| granted.contains(t))
+                    || object.nested.iter().any(|list| within(granted, list))
             }
-            TargetFilter::AnyOf(allowed) => object_targets.iter().any(|t| allowed.contains(t)),
-        }
-    }
-
-    /// The targets a query should match against, if any.
-    pub fn allowed(&self) -> &[Target] {
-        match self {
-            TargetFilter::UntargetedOrAnyOf(t) | TargetFilter::AnyOf(t) => t,
-            _ => &[],
+            TargetFilter::Carries(wanted) => object.strings().any(|t| wanted.contains(t)),
+            TargetFilter::GrantedCarries { granted, wanted } => {
+                object
+                    .targets
+                    .iter()
+                    .any(|t| granted.contains(t) && wanted.contains(t))
+                    || object.nested.iter().any(|list| {
+                        within(granted, list) && list.iter().any(|t| wanted.contains(t))
+                    })
+            }
         }
     }
 }
@@ -430,6 +395,10 @@ mod tests {
         Target::new(s).unwrap()
     }
 
+    fn ts(list: &[&str]) -> Vec<Target> {
+        list.iter().map(|s| t(s)).collect()
+    }
+
     fn ven(grants: &[&str]) -> Role {
         Role::Ven {
             client_id: ClientId::new("ven-client").unwrap(),
@@ -437,99 +406,114 @@ mod tests {
         }
     }
 
+    fn plain(targets: &[Target]) -> Targeting<'_> {
+        Targeting {
+            targets,
+            nested: &[],
+        }
+    }
+
     #[test]
     fn business_logic_sees_every_target() {
         let a = Access::list(Role::BusinessLogic, vec![]);
-        assert_eq!(
-            a.visible_targets(&[t("gold"), t("silver")]),
-            Some(vec![t("gold"), t("silver")])
-        );
+        let object = ts(&["gold", "silver"]);
+        assert_eq!(a.visible(plain(&object)).unwrap().targets, object);
     }
 
     #[test]
-    fn a_named_target_filters_for_business_logic_too() {
-        // Otherwise `GET /events?targets=x` would return everything to business logic.
-        let a = Access::list(Role::BusinessLogic, vec![t("gold")]);
-        assert!(a.admits(&[t("gold")]));
-        assert!(!a.admits(&[t("silver")]));
-        // `[Def §Response Filtering]`: a target term includes "only those objects that include
-        // target terms found in the query". An untargeted object carries none, so it is filtered
-        // out — it is reachable by simply not naming a target.
-        assert!(!a.admits(&[]));
-        assert!(Access::list(Role::BusinessLogic, vec![]).admits(&[]));
-    }
-
-    #[test]
-    fn a_read_by_id_still_sees_an_untargeted_object() {
-        // The filtering reading above must not reach the by-id and push paths, where an empty
-        // request means "everything I am entitled to" rather than "nothing".
-        assert!(Access::by_id(ven(&["gold"])).admits(&[]));
-        assert!(Access::push(ven(&["gold"]), vec![]).admits(&[]));
-        // A subscription that names targets is asking to be told about those, and only those.
-        assert!(!Access::push(ven(&["gold"]), vec![t("gold")]).admits(&[]));
-    }
-
-    #[test]
-    fn the_requested_filter_carries_no_privacy() {
-        // Ownership gates `ven` and `resource`; `?targets=` there is a plain additive filter, and
-        // running the grant through it would hide a VEN's own object from itself.
-        let a = Access::list(ven(&[]), vec![t("gold")]);
-        assert!(a.requested_filter().admits(&[t("gold")]));
-        assert!(!a.requested_filter().admits(&[t("silver")]));
-        assert!(!a.requested_filter().admits(&[]));
-        assert_eq!(
-            Access::list(ven(&[]), vec![]).requested_filter(),
-            TargetFilter::Any
-        );
+    fn a_ven_sees_its_granted_objects_without_asking() {
+        // 1.1.0 overturned D-045's gate: no `?targets=` needed `[CL API-14]`.
+        let gold = ts(&["gold"]);
+        assert!(Access::list(ven(&["gold"]), vec![]).admits(plain(&gold)));
+        assert!(!Access::list(ven(&["silver"]), vec![]).admits(plain(&gold)));
+        assert!(!Access::list(Role::Anonymous, vec![]).admits(plain(&gold)));
     }
 
     #[test]
     fn untargeted_objects_are_public_to_every_reader() {
-        assert!(Access::list(ven(&[]), vec![]).admits(&[]));
-        assert!(Access::list(Role::Anonymous, vec![]).admits(&[]));
+        assert!(Access::list(ven(&[]), vec![]).admits(Targeting::NONE));
+        assert!(Access::list(Role::Anonymous, vec![]).admits(Targeting::NONE));
     }
 
     #[test]
-    fn a_ven_must_name_the_targets_it_wants_when_listing() {
-        assert!(!Access::list(ven(&["gold"]), vec![]).admits(&[t("gold")]));
-        assert!(Access::list(ven(&["gold"]), vec![t("gold")]).admits(&[t("gold")]));
+    fn a_query_only_filters_and_drops_untargeted_objects() {
+        // `[Def §Targeted Objects, Step 3]`: remove what does not carry a queried string.
+        let a = Access::list(Role::BusinessLogic, vec![t("gold")]);
+        assert!(a.admits(plain(&ts(&["gold"]))));
+        assert!(!a.admits(plain(&ts(&["silver"]))));
+        assert!(!a.admits(Targeting::NONE));
+        assert!(!Access::list(ven(&["gold"]), vec![t("gold")]).admits(Targeting::NONE));
     }
 
     #[test]
-    fn a_read_by_id_does_not_need_named_targets_but_still_needs_the_grant() {
-        assert!(Access::by_id(ven(&["gold"])).admits(&[t("gold")]));
-        assert!(!Access::by_id(ven(&["silver"])).admits(&[t("gold")]));
-        assert!(!Access::by_id(Role::Anonymous).admits(&[t("gold")]));
+    fn a_ven_query_cannot_probe_for_targets_it_was_not_granted() {
+        // SR-002: granted A, event [A,B], `?targets=["B"]` — returned, it would tell the VEN that
+        // `B` exists. Matched on what it may see, it is not returned.
+        let ab = ts(&["A", "B"]);
+        let a = Access::list(ven(&["A"]), vec![t("B")]);
+        assert!(!a.admits(plain(&ab)));
+        assert!(Access::list(ven(&["A"]), vec![t("A")]).admits(plain(&ab)));
     }
 
     #[test]
-    fn asking_for_an_ungranted_target_reveals_nothing() {
-        assert!(!Access::list(ven(&["gold"]), vec![t("platinum")]).admits(&[t("platinum")]));
+    fn the_definitions_nested_targets_example() {
+        // `[Def §Targeted Objects]`, verbatim.
+        let nested = vec![ts(&["region1", "EVSE"]), ts(&["region2", "EVSE"])];
+        let event = Targeting {
+            targets: &[],
+            nested: &nested,
+        };
+        let ven01 = Access::list(ven(&["region1", "EVSE", "PV"]), vec![]);
+        let ven02 = Access::list(ven(&["region2", "EVSE"]), vec![]);
+        let ven03 = Access::list(ven(&["region3", "EVSE"]), vec![]);
+        assert_eq!(
+            ven01.visible(event).unwrap().nested,
+            vec![ts(&["region1", "EVSE"])],
+            "VEN 01 sees only the list it holds whole"
+        );
+        assert_eq!(
+            ven02.visible(event).unwrap().nested,
+            vec![ts(&["region2", "EVSE"])]
+        );
+        assert!(ven03.visible(event).is_none(), "EVSE alone matches no list");
     }
 
     #[test]
     fn target_hiding_never_leaks_the_objects_other_groups() {
-        let a = Access::list(ven(&["gold"]), vec![t("gold")]);
-        assert_eq!(
-            a.visible_targets(&[t("gold"), t("silver"), t("bronze")]),
-            Some(vec![t("gold")]),
-            "the reader must not learn that silver and bronze exist"
+        let a = Access::list(ven(&["gold"]), vec![]);
+        let object = ts(&["gold", "silver", "bronze"]);
+        let nested = vec![ts(&["gold", "silver"])];
+        let seen = a
+            .visible(Targeting {
+                targets: &object,
+                nested: &nested,
+            })
+            .unwrap();
+        assert_eq!(seen.targets, ts(&["gold"]));
+        assert!(
+            seen.nested.is_empty(),
+            "a partly granted list names a target the VEN lacks"
         );
     }
 
     #[test]
-    fn a_partly_granted_request_still_admits_what_was_granted() {
-        // The case that broke pagination: entitled to one of two requested targets.
-        let a = Access::list(ven(&["gold"]), vec![t("gold"), t("silver")]);
-        assert!(a.admits(&[t("gold")]));
-        assert!(!a.admits(&[t("silver")]));
-        assert_eq!(a.visible_targets(&[t("gold")]), Some(vec![t("gold")]));
+    fn push_filters_on_the_subscription_targets() {
+        let gold = ts(&["gold"]);
+        assert!(Access::push(ven(&["gold"]), vec![]).admits(plain(&gold)));
+        assert!(!Access::push(ven(&["gold"]), vec![t("silver")]).admits(plain(&gold)));
+        assert!(!Access::push(ven(&["gold"]), vec![]).admits(plain(&ts(&["silver"]))));
     }
 
     #[test]
-    fn push_defaults_an_empty_request_to_the_grant() {
-        assert!(Access::push(ven(&["gold"]), vec![]).admits(&[t("gold")]));
-        assert!(!Access::push(ven(&["gold"]), vec![]).admits(&[t("silver")]));
+    fn the_requested_filter_carries_no_privacy() {
+        let a = Access::list(ven(&[]), vec![t("gold")]);
+        assert!(a.requested_filter().admits(plain(&ts(&["gold"]))));
+        assert!(!a.requested_filter().admits(plain(&ts(&["silver"]))));
+        assert!(!a.requested_filter().admits(Targeting::NONE));
+        assert_eq!(
+            Access::list(ven(&[]), vec![]).requested_filter(),
+            TargetFilter::Any
+        );
     }
 
     #[test]
@@ -545,30 +529,53 @@ mod tests {
     }
 
     #[test]
-    fn the_target_filter_agrees_with_admits() {
-        // The filter is what a SQL backend renders; it must mean exactly what `admits` means.
-        let cases = [
-            Access::list(Role::BusinessLogic, vec![]),
-            Access::list(Role::BusinessLogic, vec![t("gold")]),
-            Access::list(ven(&["gold"]), vec![]),
-            Access::list(ven(&["gold"]), vec![t("gold"), t("silver")]),
-            Access::by_id(ven(&["gold"])),
-            Access::push(ven(&["gold"]), vec![t("silver")]),
-            Access::list(Role::Anonymous, vec![t("gold")]),
-        ];
-        let objects = [
-            vec![],
-            vec![t("gold")],
-            vec![t("silver")],
-            vec![t("gold"), t("silver")],
-        ];
-        for access in &cases {
-            for object in &objects {
-                assert_eq!(
-                    access.target_filter().admits(object),
-                    access.visible_targets(object).is_some(),
-                    "filter and visibility disagree for {access:?} on {object:?}"
-                );
+    fn the_filter_agrees_with_visibility_over_a_cross_product() {
+        // The filter is what a SQL backend renders; it must mean exactly what visibility means.
+        let pool = ["a", "b", "c"];
+        let subsets: Vec<Vec<Target>> = (0..8u8)
+            .map(|m| {
+                pool.iter()
+                    .enumerate()
+                    .filter(|(i, _)| m & (1 << i) != 0)
+                    .map(|(_, s)| t(s))
+                    .collect()
+            })
+            .collect();
+        let roles = || {
+            subsets
+                .iter()
+                .map(|g| Role::Ven {
+                    client_id: ClientId::new("c").unwrap(),
+                    grant: Grant::from_targets(g.clone()),
+                })
+                .chain([Role::BusinessLogic, Role::Anonymous])
+        };
+        for role in roles() {
+            for wanted in &subsets {
+                let access = Access::list(role.clone(), wanted.clone());
+                for targets in &subsets {
+                    for nested in [
+                        vec![],
+                        vec![ts(&["a", "b"])],
+                        vec![ts(&["c"]), ts(&["a", "c"])],
+                    ] {
+                        let object = Targeting {
+                            targets,
+                            nested: &nested,
+                        };
+                        let shown = access.visible(object);
+                        assert_eq!(access.target_filter().admits(object), shown.is_some());
+                        // And a VEN is never shown a string outside its grant.
+                        if let (Some(v), Role::Ven { grant, .. }) = (&shown, &role) {
+                            assert!(
+                                v.targets
+                                    .iter()
+                                    .chain(v.nested.iter().flatten())
+                                    .all(|t| grant.contains(t))
+                            );
+                        }
+                    }
+                }
             }
         }
     }

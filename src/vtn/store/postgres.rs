@@ -34,14 +34,15 @@ use crate::core::{Grant, GrantIndex, OwnerFilter, TargetFilter, active_window};
 use crate::model::notification::AnyObject;
 use crate::model::{
     ClientId, Event, EventRequest, ObjectId, ObjectType, Operation, Program, ProgramRequest,
-    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Target, Timestamp, Ven,
+    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Target, Targeting,
+    Timestamp, Ven,
 };
 use crate::vtn::notify::{Delivery, Fanout};
 
 use super::outbox::support;
 use super::sql::{
-    cooldown_end, decode, decode_subscription, encode, encode_subscription, id, not_found,
-    route_columns, route_from_columns, stamp, time,
+    self, cooldown_end, decode, decode_subscription, destination, encode, encode_subscription, id,
+    not_found, route_columns, route_from_columns, stamp, time,
 };
 use super::{
     BreakerPolicy, DeadLetter, EventQuery, OutboxId, OutboxStats, OwnerKind, ProgramQuery, Queued,
@@ -162,11 +163,14 @@ CREATE TABLE IF NOT EXISTS resource (
 
 -- Targets for every kind of object that carries them, in one table so the privacy predicate is one
 -- join whatever it is filtering.
+-- `list` is -1 for a `targets` string and the index of its list for a `nestedTargets` string
+-- (schema version 2, OpenADR 3 1.1.0).
 CREATE TABLE IF NOT EXISTS object_target (
     object_id    TEXT NOT NULL,
     object_type  TEXT NOT NULL,
+    list         BIGINT NOT NULL DEFAULT -1,
     target       TEXT NOT NULL,
-    PRIMARY KEY (object_id, object_type, target)
+    PRIMARY KEY (object_id, object_type, list, target)
 );
 CREATE INDEX IF NOT EXISTS object_target_lookup ON object_target(target, object_type);
 
@@ -200,6 +204,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     callback_url     TEXT,
     bearer_token     TEXT,
     topic            TEXT,
+    socket_client    TEXT,
     notification     TEXT NOT NULL,
     attempts         INTEGER NOT NULL DEFAULT 0,
     -- NULL means abandoned: attempts are exhausted and it will not be tried again.
@@ -497,7 +502,7 @@ impl PostgresStorage {
         tx: &mut sqlx::PgConnection,
         object_id: &ObjectId,
         object_type: ObjectType,
-        targets: &[Target],
+        targeting: Targeting<'_>,
     ) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM object_target WHERE object_id = $1 AND object_type = $2")
             .bind(object_id.as_str())
@@ -505,13 +510,14 @@ impl PostgresStorage {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        for target in targets {
+        for (list, target) in sql::target_rows(targeting) {
             sqlx::query(
-                "INSERT INTO object_target (object_id, object_type, target) VALUES ($1, $2, $3) \
-                 ON CONFLICT DO NOTHING",
+                "INSERT INTO object_target (object_id, object_type, list, target) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             )
             .bind(object_id.as_str())
             .bind(object_type.as_str())
+            .bind(list)
             .bind(target.as_str())
             .execute(&mut *tx)
             .await
@@ -597,64 +603,52 @@ struct Sql {
     next: usize,
 }
 
-/// Render [`TargetFilter`] as a predicate.
+/// A rendered target predicate: the clause, the next parameter number, and one array bind per
+/// membership test, in order.
+struct TargetSql {
+    clause: String,
+    next: usize,
+    binds: Vec<Vec<String>>,
+}
+
+/// Render [`TargetFilter`] through the shared renderer in [`sql::target_predicate`].
 ///
 /// One `= ANY($n)` rather than SQLite's placeholder list, so a VEN granted two hundred targets
 /// costs one bind and one plan rather than two hundred of each.
-fn target_sql(filter: &TargetFilter, object_type: ObjectType, alias: &str, next: usize) -> Sql {
-    let untargeted = format!(
-        "NOT EXISTS (SELECT 1 FROM object_target t \
-         WHERE t.object_id = {alias}.id AND t.object_type = '{}')",
-        object_type.as_str()
-    );
-    match filter {
-        TargetFilter::Any => Sql {
-            clause: "TRUE".into(),
-            next,
-        },
-        TargetFilter::Untargeted => Sql {
-            clause: untargeted,
-            next,
-        },
-        TargetFilter::UntargetedOrAnyOf(allowed) if allowed.is_empty() => Sql {
-            clause: untargeted,
-            next,
-        },
-        TargetFilter::AnyOf(allowed) if allowed.is_empty() => Sql {
-            clause: "FALSE".into(),
-            next,
-        },
-        TargetFilter::UntargetedOrAnyOf(_) => Sql {
-            clause: format!("({untargeted} OR {})", carries(alias, object_type, next)),
-            next: next + 1,
-        },
-        TargetFilter::AnyOf(_) => Sql {
-            clause: carries(alias, object_type, next),
-            next: next + 1,
-        },
+fn target_sql(
+    filter: &TargetFilter,
+    object_type: ObjectType,
+    alias: &str,
+    next: usize,
+) -> TargetSql {
+    let mut binder = PgBinder {
+        next,
+        binds: Vec::new(),
+    };
+    let clause = sql::target_predicate(filter, object_type, alias, &mut binder);
+    TargetSql {
+        clause,
+        next: binder.next,
+        binds: binder.binds,
     }
 }
 
-/// `EXISTS` over the target table, bound with `= ANY($n)` so a VEN granted two hundred targets is
-/// one bind and one query plan rather than two hundred of each.
-fn carries(alias: &str, object_type: ObjectType, next: usize) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM object_target t \
-         WHERE t.object_id = {alias}.id AND t.object_type = '{}' \
-         AND t.target = ANY(${next}))",
-        object_type.as_str()
-    )
+struct PgBinder {
+    next: usize,
+    binds: Vec<Vec<String>>,
 }
 
-/// The targets a [`TargetFilter`] binds, if any.
-fn target_binds(filter: &TargetFilter) -> Option<Vec<String>> {
-    match filter {
-        TargetFilter::UntargetedOrAnyOf(allowed) | TargetFilter::AnyOf(allowed)
-            if !allowed.is_empty() =>
-        {
-            Some(allowed.iter().map(|t| t.to_string()).collect())
+impl sql::Binder for PgBinder {
+    fn member(&mut self, column: &str, list: &[Target], negate: bool) -> String {
+        let n = self.next;
+        self.next += 1;
+        self.binds
+            .push(list.iter().map(|t| t.to_string()).collect());
+        if negate {
+            format!("{column} <> ALL(${n})")
+        } else {
+            format!("{column} = ANY(${n})")
         }
-        _ => None,
     }
 }
 
@@ -728,29 +722,32 @@ async fn insert_deliveries(
     let mut callback_urls = Vec::with_capacity(deliveries.len());
     let mut bearer_tokens = Vec::with_capacity(deliveries.len());
     let mut topics = Vec::with_capacity(deliveries.len());
+    let mut socket_clients = Vec::with_capacity(deliveries.len());
     let mut notifications = Vec::with_capacity(deliveries.len());
 
     for delivery in deliveries {
         let (object_type, object_id) = support::subject(delivery);
-        let (callback_url, bearer_token, topic) = route_columns(&delivery.route, sealer)?;
+        let (callback_url, bearer_token, topic, socket_client) =
+            route_columns(&delivery.route, sealer)?;
         subscription_ids.push(delivery.subscription_id.as_ref().map(|s| s.to_string()));
         object_types.push(object_type.to_string());
         object_ids.push(object_id.to_string());
         callback_urls.push(callback_url);
         bearer_tokens.push(bearer_token);
         topics.push(topic);
+        socket_clients.push(socket_client);
         notifications.push(encode(&delivery.notification)?);
     }
 
     sqlx::query(
         "INSERT INTO outbox (enqueued_at, subscription_id, object_type, object_id, \
-         callback_url, bearer_token, topic, notification, next_attempt_at) \
+         callback_url, bearer_token, topic, socket_client, notification, next_attempt_at) \
          SELECT $1, t.subscription_id, t.object_type, t.object_id, t.callback_url, \
-                t.bearer_token, t.topic, t.notification, $1 \
+                t.bearer_token, t.topic, t.socket_client, t.notification, $1 \
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], \
-                     $8::text[]) \
+                     $8::text[], $9::text[]) \
               AS t(subscription_id, object_type, object_id, callback_url, bearer_token, topic, \
-                   notification)",
+                   socket_client, notification)",
     )
     .bind(stamp(now))
     .bind(&subscription_ids)
@@ -759,6 +756,7 @@ async fn insert_deliveries(
     .bind(&callback_urls)
     .bind(&bearer_tokens)
     .bind(&topics)
+    .bind(&socket_clients)
     .bind(&notifications)
     .execute(tx)
     .await
@@ -794,7 +792,13 @@ impl Storage for PostgresStorage {
         .execute(&mut *tx)
         .await
         .map_err(|e| conflict_value(e, |_| request.program_name.to_string()))?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Program, &request.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Program,
+            request.targeting(),
+        )
+        .await?;
 
         let program = Program {
             id: object_id,
@@ -849,7 +853,7 @@ impl Storage for PostgresStorage {
         ));
 
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-        if let Some(binds) = target_binds(&filter) {
+        for binds in targets.binds {
             q = q.bind(binds);
         }
         if let Some(name) = &query.program_name {
@@ -884,7 +888,7 @@ impl Storage for PostgresStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
 
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -898,7 +902,7 @@ impl Storage for PostgresStorage {
         .execute(&mut *tx)
         .await
         .map_err(|e| conflict_value(e, |_| request.program_name.to_string()))?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Program, &request.targets).await?;
+        Self::write_targets(&mut tx, object_id, ObjectType::Program, request.targeting()).await?;
 
         let program = Program {
             id: object_id.clone(),
@@ -1001,7 +1005,7 @@ impl Storage for PostgresStorage {
             },
             other => other,
         })?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Event, &request.targets).await?;
+        Self::write_targets(&mut tx, &object_id, ObjectType::Event, request.targeting()).await?;
 
         let event = Event {
             id: object_id,
@@ -1063,7 +1067,7 @@ impl Storage for PostgresStorage {
         ));
 
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-        if let Some(binds) = target_binds(&filter) {
+        for binds in targets.binds {
             q = q.bind(binds);
         }
         if let Some(program_id) = &query.program_id {
@@ -1099,7 +1103,7 @@ impl Storage for PostgresStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
         // The window is derived from the intervals, so it is recomputed with them.
         let window = active_window(&request, now).ok().flatten();
@@ -1124,7 +1128,7 @@ impl Storage for PostgresStorage {
             },
             other => other,
         })?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Event, &request.targets).await?;
+        Self::write_targets(&mut tx, object_id, ObjectType::Event, request.targeting()).await?;
 
         let event = Event {
             id: object_id.clone(),
@@ -1328,7 +1332,7 @@ impl Storage for PostgresStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
 
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -1437,7 +1441,7 @@ impl Storage for PostgresStorage {
             &mut tx,
             &object_id,
             ObjectType::Subscription,
-            &request.targets,
+            Targeting::plain(&request.targets),
         )
         .await?;
 
@@ -1596,7 +1600,7 @@ impl Storage for PostgresStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
 
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -1627,7 +1631,7 @@ impl Storage for PostgresStorage {
             &mut tx,
             object_id,
             ObjectType::Subscription,
-            &request.targets,
+            Targeting::plain(&request.targets),
         )
         .await?;
 
@@ -1703,7 +1707,13 @@ impl Storage for PostgresStorage {
                 _ => ven.ven_name.to_string(),
             })
         })?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Ven, &ven.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Ven,
+            Targeting::plain(&ven.targets),
+        )
+        .await?;
 
         ven.id = object_id;
         Self::queue(
@@ -1774,7 +1784,7 @@ impl Storage for PostgresStorage {
         if let Some(client) = owner_bind(&filter) {
             q = q.bind(client.to_string());
         }
-        if let Some(binds) = target_binds(&requested) {
+        for binds in targets.binds {
             q = q.bind(binds);
         }
         if let Some(name) = &query.ven_name {
@@ -1808,7 +1818,7 @@ impl Storage for PostgresStorage {
         let modified = if unchanged {
             existing.modification_date_time
         } else {
-            ven.modification_date_time
+            super::advanced(existing.modification_date_time, ven.modification_date_time)
         };
 
         let stored = Ven {
@@ -1836,7 +1846,13 @@ impl Storage for PostgresStorage {
                 _ => stored.ven_name.to_string(),
             })
         })?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Ven, &stored.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            object_id,
+            ObjectType::Ven,
+            Targeting::plain(&stored.targets),
+        )
+        .await?;
         Self::queue(
             &mut tx,
             fanout,
@@ -1920,7 +1936,13 @@ impl Storage for PostgresStorage {
                 other => other,
             },
         )?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Resource, &resource.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Resource,
+            Targeting::plain(&resource.targets),
+        )
+        .await?;
 
         resource.id = object_id;
         Self::queue(
@@ -1979,7 +2001,7 @@ impl Storage for PostgresStorage {
         if let Some(client) = owner_bind(&filter) {
             q = q.bind(client.to_string());
         }
-        if let Some(binds) = target_binds(&requested) {
+        for binds in targets.binds {
             q = q.bind(binds);
         }
         if let Some(ven_id) = &query.ven_id {
@@ -2019,7 +2041,10 @@ impl Storage for PostgresStorage {
             modification_date_time: if unchanged {
                 existing.modification_date_time
             } else {
-                resource.modification_date_time
+                super::advanced(
+                    existing.modification_date_time,
+                    resource.modification_date_time,
+                )
             },
             ..resource
         };
@@ -2045,7 +2070,13 @@ impl Storage for PostgresStorage {
                 other => other,
             },
         )?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Resource, &stored.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            object_id,
+            ObjectType::Resource,
+            Targeting::plain(&stored.targets),
+        )
+        .await?;
         Self::queue(
             &mut tx,
             fanout,
@@ -2114,7 +2145,7 @@ impl Storage for PostgresStorage {
     async fn dead_letters(&self, limit: usize) -> Result<Vec<DeadLetter>, StorageError> {
         let rows = sqlx::query(
             "SELECT id, enqueued_at, attempts, last_error, subscription_id, object_type, \
-                    object_id, callback_url, topic \
+                    object_id, callback_url, topic, socket_client \
              FROM outbox WHERE next_attempt_at IS NULL ORDER BY id DESC LIMIT $1",
         )
         .bind(limit as i64)
@@ -2128,6 +2159,7 @@ impl Storage for PostgresStorage {
                 let object_type: String = row.get(5);
                 let callback_url: Option<String> = row.get(7);
                 let topic: Option<String> = row.get(8);
+                let socket_client: Option<String> = row.get(9);
                 Ok(DeadLetter {
                     id: row.get(0),
                     enqueued_at: time(row.get(1))?,
@@ -2139,7 +2171,7 @@ impl Storage for PostgresStorage {
                         StorageError::Unavailable(format!("unknown object type {object_type:?}"))
                     })?,
                     object_id: id(row.get(6))?,
-                    destination: callback_url.or(topic).unwrap_or_default(),
+                    destination: destination(callback_url, topic, socket_client),
                 })
             })
             .collect()
@@ -2370,7 +2402,7 @@ impl Storage for PostgresStorage {
                  FOR UPDATE SKIP LOCKED \
              ) \
              RETURNING id, attempts, subscription_id, callback_url, bearer_token, topic, \
-                       notification",
+                       socket_client, notification",
         )
         .bind(stamp(now))
         .bind(stamp(lease_until))
@@ -2398,9 +2430,10 @@ impl Storage for PostgresStorage {
                             row.get(3),
                             row.get(4),
                             row.get(5),
+                            row.get(6),
                             &self.sealer,
                         )?,
-                        notification: decode(row.get(6))?,
+                        notification: decode(row.get(7))?,
                     },
                 })
             })

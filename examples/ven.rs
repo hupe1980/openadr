@@ -7,9 +7,9 @@
 //! cargo run --features ven --example ven
 //! ```
 //!
-//! It reads `OPENADR_URL`, `OPENADR_VEN_CLIENT_ID`/`OPENADR_VEN_CLIENT_SECRET` and
-//! `OPENADR_VEN_TARGETS` when set, and otherwise talks to `examples/vtn` on its default port with
-//! that example's static token and target.
+//! It reads `OPENADR_URL` and `OPENADR_VEN_CLIENT_ID`/`OPENADR_VEN_CLIENT_SECRET` when set, and
+//! otherwise talks to `examples/vtn` on its default port with that example's static token. Which
+//! events it sees is the VTN's decision — the targets business logic granted it — not a setting.
 //!
 //! The whole loop is [`VenRuntime`]. What is left to write is the two things that are genuinely
 //! this deployment's: what the load does with the values in force, and what the meter reads. Both
@@ -31,7 +31,7 @@ use openadr::{
     ven::{DueReport, Meter, VenConfig, VenError, VenRuntime, VenState},
 };
 
-const VTN: &str = "http://localhost:3000/openadr3/3.1.0";
+const VTN: &str = "http://localhost:3000/openadr3/1.1.0";
 const STATE_FILE: &str = "ven-state.json";
 
 /// What this VEN measures.
@@ -89,17 +89,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = VenConfig::new("water-heater-7".parse()?)
         .with_resources(["water-heater".parse()?])
-        // The example VTN aims its events at `group1`; anywhere else, name the targets this VEN
-        // was granted in OPENADR_VEN_TARGETS (comma-separated), or none.
-        .with_targets(match std::env::var("OPENADR_VEN_TARGETS") {
-            Ok(list) => list
-                .split(',')
-                .filter(|t| !t.is_empty())
-                .map(str::parse)
-                .collect::<Result<Vec<_>, _>>()?,
-            Err(_) if std::env::var("OPENADR_URL").is_ok() => Vec::new(),
-            Err(_) => vec!["group1".parse()?],
-        })
         .with_poll_interval(StdDuration::from_secs(60))
         // Every unit in a fleet needs a different seed, or `randomizeStart` spreads nothing.
         .with_randomization_seed(0xd15_9a7c4);
@@ -167,7 +156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         for report in ven.submit_due_reports().await? {
-            println!("filed report {}", report.id);
+            match report.id() {
+                Some(id) => println!("filed report {id}"),
+                None => println!("uploaded a report over MQTT"),
+            }
         }
         // Written after each cycle, because the cost of losing it is a duplicate report and the
         // cost of writing it is a few hundred bytes.

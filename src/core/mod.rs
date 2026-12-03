@@ -21,8 +21,7 @@
 //!
 //! # let program: Program = serde_json::from_str(r#"{"id": "p1", "programName": "caps",
 //! #   "createdDateTime": "2026-03-01T00:00:00Z", "modificationDateTime": "2026-03-01T00:00:00Z",
-//! #   "payloadDescriptors": [{"objectType": "EVENT_PAYLOAD_DESCRIPTOR",
-//! #                           "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}]}"#)?;
+//! #   "eventPayloadDescriptors": [{"payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}]}"#)?;
 //! # let event: Event = serde_json::from_str(r#"{"id": "e1", "programID": "p1",
 //! #   "createdDateTime": "2026-03-13T12:00:00Z", "modificationDateTime": "2026-03-13T12:00:00Z",
 //! #   "intervalPeriod": {"start": "2026-03-14T00:00:00Z", "duration": "PT1H"},
@@ -65,10 +64,13 @@ pub mod report;
 pub mod timeline;
 
 pub use interval::{
-    ExpandError, ExpandedInterval, IntervalExpander, IntervalSequence, active_window,
+    ExpandError, ExpandedInterval, IntervalExpander, IntervalSequence, StartJitter, active_window,
 };
-pub use privacy::{Access, Grant, GrantIndex, OwnerFilter, Role, TargetFilter};
-pub use report::{AggregateError, ReportDue, ReportSchedule, ScheduleOptions, aggregate};
+pub use privacy::{Access, Grant, GrantIndex, OwnerFilter, Role, TargetFilter, Visible};
+pub use report::{
+    AggregateError, Decision, ExceptionState, Exceptions, Reason, ReportDue, ReportSchedule,
+    ScheduleOptions, aggregate,
+};
 pub use timeline::{Segment, Timeline};
 
 /// A source of the current time.

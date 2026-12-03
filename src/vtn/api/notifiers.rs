@@ -1,12 +1,10 @@
-//! `/notifiers` — push-transport discovery.
+//! `/notifiers`: push-transport discovery.
 //!
-//! A client asks which notifier bindings the VTN supports, then asks for the topic names it may
-//! subscribe to. `[Notifiers §8]`: a VTN offering a topic-oriented binding supports *all* of the
-//! topic-name `GET` endpoints, which is why every row of the table below is routed and why
-//! `cargo xtask check-paths` fails if one stops being.
+//! A client asks which notifier bindings the VTN supports, then which topic names it may
+//! subscribe to. A VTN offering a topic binding must support all the topic-name `GET` endpoints
+//! `[Def §Notifications > MQTT]`; `cargo xtask check-paths` enforces that every row is routed.
 //!
-//! The access control on these endpoints is the load-bearing part, and the scopes are
-//! taken verbatim from the OpenAPI document's `security` blocks rather than inferred:
+//! Scopes are taken from the OpenAPI document's `security` blocks:
 //!
 //! | Endpoint | Scope |
 //! |---|---|
@@ -15,15 +13,11 @@
 //! | `mqtt/topics/vens/{id}` and everything under it | `read_ven_objects`, and the VEN must be the
 //!   caller's own |
 //!
-//! Every topic a non-`vens/{id}` endpoint names is collection-wide: subscribing to it yields every
-//! object of that type with its full target set. Handing one to a VEN would undo object privacy on
-//! the push path however carefully the broker were configured, which is why the programme-scoped
-//! endpoints are business logic's even though a VEN would plausibly want them. A VEN reads its own
-//! under `mqtt/topics/vens/{venID}/…`.
+//! Every topic outside `vens/{id}` is collection-wide and carries full target sets, so only
+//! business logic gets those; a VEN reads its own under `mqtt/topics/vens/{venID}/…`.
 //!
-//! `GET /notifiers` itself is the one deliberate departure: the document marks it `read_all`, but a
-//! VEN that cannot read it can never learn the broker URI, which would make the VEN-scoped topics
-//! 3.1 introduced unreachable by the only clients they exist for. It carries no object data.
+//! `GET /notifiers` itself is opened to VENs despite the document's `read_all`: without it a VEN
+//! cannot learn the broker URI. It carries no object data.
 
 use axum::{
     extract::{Path, State},
@@ -42,17 +36,16 @@ pub async fn describe(
     ctx: Ctx,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    ctx.require_read()?;
-    // The response may legitimately differ per client — the specification says so — but what varies
-    // here is only what this VTN can actually do.
-    //
-    // `WEBHOOK` reports whether a transport is installed, not the constant `true` the specification
-    // expects of a conformant VTN. Reporting `true` on a VTN with no webhook transport would be a
-    // lie that costs a subscriber real notifications: it would create a subscription, receive
-    // nothing, and have no way to find out why. The binding key exists precisely so that a client
-    // can be told (`[Notifiers §7.1]`).
+    // `read_ven_objects`, which both roles hold `[CL API-10]`: a VEN reads how to reach the
+    // notifiers that exist for it.
+    ctx.require(Scope::ReadVenObjects)?;
+    // `WEBHOOK` reports whether a transport is installed rather than a constant `true`, so a
+    // client is not told to subscribe to notifications it would never receive
+    // `[Def §Notifications]`.
     let response = NotifiersResponse {
         webhook: state.notifier.handles(crate::vtn::notify::Channel::Webhook),
+        // The same question `POST /subscriptions` asks before accepting a `WEBSOCKET` entry.
+        websocket: state.serves_websocket(),
         mqtt: state.config.mqtt.clone(),
     };
     ok(&state, &headers, &response)
@@ -81,10 +74,8 @@ macro_rules! collection_topics {
             ctx: Ctx,
             headers: HeaderMap,
         ) -> Result<Response, ApiError> {
-            // Authorization first, and only then configuration. The scope, not the inferred
-            // role: an operator can mint a token that reads objects without also being able to
-            // enumerate broker topics — and a caller that holds neither learns nothing about
-            // whether this deployment has a broker.
+            // Authorization before configuration, by scope rather than role: a caller without
+            // the scope learns nothing about whether a broker exists.
             ctx.require($scope)?;
             require_mqtt(&state)?;
             let t = topics(&state);
@@ -134,6 +125,41 @@ collection_topics!(
     "`GET /notifiers/mqtt/topics/resources`"
 );
 
+/// `GET /notifiers/mqtt/topics/upload/report` — where this VEN publishes its reports
+/// `[Def §MQTT Upstream]`.
+///
+/// The topic belongs to the caller's VEN, found by `clientID`. Business logic gets `403`; a caller
+/// with no VEN object gets `400`.
+pub async fn upload_report(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    ctx.require(Scope::ReadVenObjects)?;
+    if ctx.is_business_logic() {
+        return Err(ApiError::Forbidden(
+            "upload topics are for VENs; business logic writes over REST".into(),
+        ));
+    }
+    require_mqtt(&state)?;
+    if !state.config.mqtt_uploads() {
+        return Err(ApiError::NotImplemented(
+            "this VTN takes no uploads over MQTT (upstreamSupported is false); use POST /reports"
+                .into(),
+        ));
+    }
+    let Some(ven) = state.storage.get_ven_by_client(ctx.client_id()?).await? else {
+        return Err(ApiError::BadRequest(
+            "register a VEN first: an upload topic belongs to a VEN object".into(),
+        ));
+    };
+    ok(
+        &state,
+        &headers,
+        &TopicsResponse::upload(&topics(&state).upload_report(&ven.id)),
+    )
+}
+
 /// `GET /notifiers/mqtt/topics/programs/{id}`
 pub async fn program_by_id(
     State(state): State<AppState>,
@@ -144,7 +170,7 @@ pub async fn program_by_id(
     ctx.require(Scope::ReadAll)?;
     require_mqtt(&state)?;
     let id = parse_id(&id)?;
-    // Confirm the programme exists, so a caller cannot mint topic names for objects that do not.
+    // Confirm the programme exists, so topic names are not minted for missing objects.
     let _ = state.storage.get_program(&id).await?;
     let t = topics(&state);
     ok(
@@ -188,9 +214,8 @@ pub async fn ven_by_id(
     ok(
         &state,
         &headers,
-        // The same call the fan-out makes, so the topic a VEN is told to subscribe to is the topic
-        // the VTN publishes to. No CREATE: a VEN object's creation predates the snapshot that would
-        // route it, and a client that just created one does not need telling.
+        // The same call the fan-out makes, so the advertised topic is the published one. No
+        // CREATE: a VEN object's creation predates any routing snapshot.
         &TopicsResponse::under_without_create(&t.ven_scoped(ObjectType::Ven, &id)),
     )
 }
@@ -232,11 +257,8 @@ ven_scoped_topics!(
     ObjectType::Resource,
     "`GET /notifiers/mqtt/topics/vens/{id}/resources`"
 );
-// Beyond the document, and deliberately. The fan-out already publishes a VEN's own reports and
-// subscriptions to its private topics — they are owned objects, so ownership decides and the copy
-// goes to exactly one VEN — but 3.1.0 defines no endpoint that names those two topics. The choice
-// was between publishing to a name no client can discover and naming it; a VEN that wants to know
-// its subscription was deleted has no other way to hear.
+// Beyond the document: the fan-out publishes a VEN's own reports and subscriptions to its private
+// topics, but 3.1.0 defines no endpoint naming them, so these make them discoverable.
 ven_scoped_topics!(
     ven_reports,
     ObjectType::Report,
@@ -256,8 +278,7 @@ async fn require_own_ven(
     ctx: &Ctx,
     ven_id: &crate::model::ObjectId,
 ) -> Result<(), ApiError> {
-    // `read_ven_objects` is the scope the document puts on these paths. Ownership is checked below;
-    // the scope is checked first so that a token without it is refused before any lookup happens.
+    // Scope first, so a token without it is refused before any lookup.
     if !ctx.is_business_logic() {
         ctx.require(Scope::ReadVenObjects)?;
     }

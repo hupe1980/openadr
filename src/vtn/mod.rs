@@ -1,11 +1,10 @@
 //! The VTN server.
 //!
 //! [`Vtn::builder`] assembles storage, authentication and a notification transport into an
-//! [`axum::Router`]. The builder is a typestate: `build()` exists only once `storage()` has been
-//! called, so a VTN with no backing store is a compile error rather than a start-up panic.
+//! [`axum::Router`]. `build()` exists only once `storage()` has been called, so a VTN without a
+//! store is a compile error.
 //!
-//! Configuration, the endpoint surface and deployment shapes:
-//! <https://hupe1980.github.io/openadr/docs/vtn/>.
+//! Guide: <https://hupe1980.github.io/openadr/docs/vtn/>.
 //!
 //! ```no_run
 //! use openadr::vtn::{Vtn, auth::{StaticTokenAuth}, store::MemoryStorage};
@@ -60,7 +59,7 @@ use store::SharedStorage;
 /// How the VTN behaves.
 #[derive(Debug, Clone)]
 pub struct VtnConfig {
-    /// Path the API is mounted under, e.g. `/openadr3/3.1.0`.
+    /// Path the API is mounted under, e.g. `/openadr3/1.1.0`.
     pub base_path: String,
     /// How strictly payload values are checked against the enumerations.
     pub payload_policy: Policy,
@@ -70,66 +69,76 @@ pub struct VtnConfig {
     pub mqtt_topic_prefix: String,
     /// Broker usernames that may subscribe to collection-wide MQTT topics.
     ///
-    /// The broker asks `POST /internal/mqtt/acl` whether a client may subscribe to a topic, and the
-    /// answer for a VEN falls out of the topic itself: `…/vens/{venID}/…` is its own if the VEN's
-    /// `clientID` is the connecting username. A collection-wide topic carries every object with its
-    /// full target set, so it needs a stated decision instead — and an empty list is the safe one.
-    ///
-    /// Stated rather than derived from the caller's scopes because the broker's authorization
-    /// callback carries a username and no token, and a VTN behind a load balancer must not need to
-    /// remember the connection that authenticated.
+    /// A VEN's own `…/vens/{venID}/…` topics are authorized by its `clientID`; collection-wide
+    /// topics carry every object, so they need an explicit list. Empty (the default) is the safe
+    /// choice. Stated here because the broker's ACL callback carries a username, not a token.
     pub mqtt_business_logic_clients: Vec<crate::model::ClientId>,
     /// The `clientID` the VTN's own publisher connects to the broker as.
     ///
-    /// A VTN whose broker delegates authentication to `POST /internal/mqtt/auth` is a client of its
-    /// own broker, and `POST /internal/mqtt/acl` refuses every publish — deliberately, because a
-    /// client that could publish could forge a dispatch instruction. Without naming the publisher
-    /// somewhere, that refusal includes the VTN, and the fan-out reconnects for ever against its own
-    /// broker with `NotAuthorized`, which is a state nothing else reports.
-    ///
-    /// Naming it here is the smallest exception that works: **one** identity may publish, it must
-    /// still present a valid credential to `/auth` like everybody else, and it may publish only
-    /// under [`mqtt_topic_prefix`](VtnConfig::mqtt_topic_prefix). `None`, the default, keeps the
-    /// blanket refusal — which is right for a broker that authenticates the VTN by some other
-    /// means, such as its own user database or mutual TLS.
+    /// `POST /internal/mqtt/acl` refuses every publish so no client can forge a dispatch. When the
+    /// broker authenticates the VTN through `POST /internal/mqtt/auth`, this names the one identity
+    /// exempt from that, publishing only under
+    /// [`mqtt_topic_prefix`](VtnConfig::mqtt_topic_prefix). `None`, the default, keeps the blanket
+    /// refusal, which suits a broker that authenticates the VTN by other means.
     pub mqtt_publisher_client: Option<crate::model::ClientId>,
-    /// Whether `GET` responses carry `ETag` and honour `If-None-Match`.
-    ///
-    /// On by default. Real deployments poll — Dutch grid-aware charging re-reads a 48-hour window,
-    /// Fluvius polls every few minutes, Californian price clients poll hourly — and a `304` is the
-    /// difference between a kilobyte and a megabyte per client per poll.
+    /// Whether `GET` responses carry `ETag` and honour `If-None-Match`. On by default: clients
+    /// poll, and a `304` saves the whole body.
     pub http_caching: bool,
-    /// Whether `GET /programs?programName=` is accepted.
-    ///
-    /// Not declared by `openadr3.yaml`; served as an extension, and described as one in
-    /// `GET /openapi.json`.
-    pub program_name_lookup: bool,
-    /// Whether `/_inspect` — the read-only inspector page — is served.
-    ///
-    /// Off by default. It carries no data and reads the API with credentials the user supplies, so
-    /// it grants nothing; it is off because a page nobody asked for is surface nobody reviewed.
+    /// Whether `/_inspect` — the read-only inspector page — is served. Off by default.
     pub inspector: bool,
     /// Largest request body accepted, in bytes.
-    ///
-    /// An event carrying a year of quarter-hourly intervals is large but bounded; an unbounded body
-    /// is a denial-of-service vector the specification's security chapter asks an API gateway to
-    /// handle, which not every deployment has.
     pub max_body_bytes: usize,
     /// How long a request may take before it is abandoned.
     pub request_timeout: std::time::Duration,
-    /// Which webhook callback URLs a subscription may name.
-    ///
-    /// The same policy the transport applies before every delivery, so a URL cannot be accepted
-    /// here and refused for ever afterwards there.
+    /// Which webhook callback URLs a subscription may name — the same policy the transport applies
+    /// before every delivery.
     pub callback_policy: notify::CallbackPolicy,
     /// How the notification queue is drained.
     pub dispatch: DispatchConfig,
     /// What is aged out, and how often.
     ///
-    /// Off by default: `report` is the only object that grows without bound, and it is also
-    /// settlement data, so deleting it is a decision an operator makes rather than one this crate
-    /// makes for them `[D-113]`.
+    /// Off by default: reports are settlement data, so deleting them is the operator's call.
     pub retention: RetentionConfig,
+    /// WebSocket notifications at `GET /notifiers/ws` `[Def §Notifications > WebSocket]`. `None`,
+    /// the default, is off: `GET /notifiers` reports `WEBSOCKET: false` and such subscriptions are
+    /// refused.
+    pub websocket: Option<WebSocketPolicy>,
+}
+
+/// How the VTN serves WebSocket notifications `[Def §Notifications > WebSocket]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocketPolicy {
+    /// Refuse an upgrade that did not arrive over this VTN's own TLS listener
+    /// `[Def §Security > WebSocket]`.
+    ///
+    /// On by default: the upgrade carries a bearer token, which `ws://` would expose. Turn it off
+    /// only behind a same-host TLS proxy or on loopback. Forwarded-protocol headers are ignored.
+    pub require_tls: bool,
+    /// Close every connection this long after it opened, so a revoked token does not stay
+    /// connected; the client reconnects with a fresh one.
+    pub max_age: std::time::Duration,
+    /// Notifications queued per connection before the client counts as too slow and is dropped.
+    pub queue: usize,
+}
+
+impl Default for WebSocketPolicy {
+    fn default() -> Self {
+        Self {
+            require_tls: true,
+            max_age: std::time::Duration::from_secs(60 * 60),
+            queue: 64,
+        }
+    }
+}
+
+impl WebSocketPolicy {
+    /// Upgrades over plain HTTP too: tests, and `openadr dev` on loopback.
+    pub fn without_tls() -> Self {
+        Self {
+            require_tls: false,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for VtnConfig {
@@ -142,13 +151,13 @@ impl Default for VtnConfig {
             mqtt_business_logic_clients: Vec::new(),
             mqtt_publisher_client: None,
             http_caching: true,
-            program_name_lookup: true,
             inspector: false,
             max_body_bytes: 8 * 1024 * 1024,
             request_timeout: std::time::Duration::from_secs(30),
             callback_policy: notify::CallbackPolicy::default(),
             dispatch: DispatchConfig::default(),
             retention: RetentionConfig::default(),
+            websocket: None,
         }
     }
 }
@@ -168,6 +177,36 @@ pub struct AppState {
     pub notifier: Arc<dyn notify::Notifier>,
     /// Counters and histograms, served at `GET /metrics`.
     pub metrics: Metrics,
+    /// The open WebSocket connections, when [`VtnConfig::websocket`] is on.
+    #[cfg(feature = "websocket")]
+    pub websockets: Option<Arc<notify::WebSocketHub>>,
+}
+
+/// Request extension marking arrival over this VTN's own TLS listener; checked for
+/// [`WebSocketPolicy::require_tls`]. An extension because a client cannot forge it.
+#[cfg(any(feature = "tls", feature = "websocket"))]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))] // Without a TLS listener, nothing is over TLS.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServedOverTls;
+
+impl AppState {
+    /// Whether `GET /notifiers/ws` is served, so `WEBSOCKET` subscriptions can be delivered.
+    ///
+    /// Asks the hub, not [`Notifier::handles`](notify::Notifier::handles), which a recording or
+    /// null notifier answers `true` for every channel.
+    pub fn serves_websocket(&self) -> bool {
+        #[cfg(feature = "websocket")]
+        return self.websockets.is_some();
+        #[cfg(not(feature = "websocket"))]
+        false
+    }
+
+    /// The instant to stamp `createdDateTime` and `modificationDateTime` with: the clock, floored
+    /// to the whole second the wire carries `[Def §Datetime]` `[CL API-04]`, so a write's response
+    /// matches later reads.
+    pub fn stamp(&self) -> crate::model::Timestamp {
+        self.clock.now().floor_second()
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -184,6 +223,8 @@ pub struct Vtn {
     state: AppState,
     dispatcher: Dispatcher,
     retention: Retention,
+    #[cfg(feature = "mqtt")]
+    uploads: Option<notify::UploadIngest>,
 }
 
 /// Marks a builder that has not been given a storage backend yet.
@@ -196,23 +237,20 @@ pub struct Ready;
 
 /// Builds a [`Vtn`].
 ///
-/// The type parameter tracks whether a storage backend has been supplied: [`VtnBuilder::build`]
-/// exists only on `VtnBuilder<Ready>`, so a VTN without a store is a compile error rather than a
-/// panic at start-up.
+/// The type parameter tracks whether storage has been supplied: [`VtnBuilder::build`] exists only
+/// on `VtnBuilder<Ready>`.
 pub struct VtnBuilder<State = NeedsStorage> {
     storage: Option<SharedStorage>,
     authenticator: Option<SharedAuthenticator>,
     clock: Arc<dyn Clock>,
     config: VtnConfig,
-    /// What a granular setter asked for, applied *after* [`VtnBuilder::config`] regardless of the
-    /// order the two were called in.
-    ///
-    /// Without this, `.mqtt(binding).config(VtnConfig::default())` silently discards the binding —
-    /// the VTN starts, `GET /notifiers` reports no broker, every topic endpoint answers `501`, and
-    /// nothing anywhere says why. It is the shape of D-045 in a builder: a value is accepted and
-    /// then ignored.
+    /// What granular setters asked for, applied *after* [`VtnBuilder::config`] whatever the call
+    /// order, so `.mqtt(b).config(c)` does not lose `b`.
     overrides: Overrides,
     notifier: Option<Arc<dyn notify::Notifier>>,
+    /// The broker connection for the MQTT upload ingest, when uploads are offered.
+    #[cfg(feature = "mqtt")]
+    uploads: Option<notify::MqttConfig>,
     state: core::marker::PhantomData<State>,
 }
 
@@ -226,6 +264,7 @@ struct Overrides {
     mqtt_publisher_client: Option<crate::model::ClientId>,
     callback_policy: Option<notify::CallbackPolicy>,
     dispatch: Option<DispatchConfig>,
+    websocket: Option<WebSocketPolicy>,
 }
 
 impl Overrides {
@@ -252,6 +291,9 @@ impl Overrides {
         if let Some(v) = self.dispatch {
             config.dispatch = v;
         }
+        if let Some(v) = self.websocket {
+            config.websocket = Some(v);
+        }
     }
 }
 
@@ -272,6 +314,8 @@ impl Default for VtnBuilder<NeedsStorage> {
             config: VtnConfig::default(),
             overrides: Overrides::default(),
             notifier: None,
+            #[cfg(feature = "mqtt")]
+            uploads: None,
             state: core::marker::PhantomData,
         }
     }
@@ -287,6 +331,8 @@ impl VtnBuilder<NeedsStorage> {
             config: self.config,
             overrides: self.overrides,
             notifier: self.notifier,
+            #[cfg(feature = "mqtt")]
+            uploads: self.uploads,
             state: core::marker::PhantomData,
         }
     }
@@ -307,9 +353,7 @@ impl<S> VtnBuilder<S> {
 
     /// Replace the whole configuration.
     ///
-    /// Anything a granular setter asked for still wins, whichever order the two were called in —
-    /// see [`VtnBuilder::overrides`](VtnBuilder). Replacing them silently was a way to configure a
-    /// broker and then serve a VTN that had none.
+    /// Values from granular setters still win, whichever order the calls were made in.
     pub fn config(mut self, config: VtnConfig) -> Self {
         self.config = config;
         self
@@ -329,10 +373,10 @@ impl<S> VtnBuilder<S> {
 
     /// Advertise an MQTT notifier binding.
     ///
-    /// This is what turns the broker fan-out on: `GET /notifiers` starts naming a broker, the topic
-    /// endpoints start answering, and every write queues a copy per entitled VEN. A transport that
-    /// [`handles`](notify::Notifier::handles) [`Channel::Mqtt`](notify::Channel::Mqtt) has to be
-    /// installed alongside it, or those copies have nowhere to go — [`VtnBuilder::build`] says so.
+    /// Turns the broker fan-out on: `GET /notifiers` names the broker, topic endpoints answer, and
+    /// every write queues a copy per entitled VEN. Install a notifier that
+    /// [`handles`](notify::Notifier::handles) [`Channel::Mqtt`](notify::Channel::Mqtt) too, or
+    /// [`VtnBuilder::build`] logs an error.
     pub fn mqtt(mut self, binding: MqttNotifierBinding) -> Self {
         self.overrides.mqtt = Some(binding);
         self
@@ -349,8 +393,7 @@ impl<S> VtnBuilder<S> {
 
     /// Name the `clientID` the VTN's own publisher connects to the broker as.
     ///
-    /// See [`VtnConfig::mqtt_publisher_client`]. Needed only when the broker authenticates the VTN
-    /// through `POST /internal/mqtt/auth` like every other client.
+    /// See [`VtnConfig::mqtt_publisher_client`].
     pub fn mqtt_publisher_client(mut self, client: crate::model::ClientId) -> Self {
         self.overrides.mqtt_publisher_client = Some(client);
         self
@@ -373,17 +416,78 @@ impl<S> VtnBuilder<S> {
         self.overrides.dispatch = Some(config);
         self
     }
+
+    /// Serve WebSocket notifications at `GET /notifiers/ws` `[Def §Notifications > WebSocket]`.
+    ///
+    /// `GET /notifiers` then reports `WEBSOCKET: true`.
+    #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    pub fn websocket(mut self, policy: WebSocketPolicy) -> Self {
+        self.overrides.websocket = Some(policy);
+        self
+    }
+
+    /// Take report uploads over MQTT `[Def §MQTT Upstream]`, connecting to the broker with
+    /// `config` (the VTN's publisher identity).
+    ///
+    /// The binding then advertises `upstreamSupported: true`. [`Vtn::serve`] runs the ingest; an
+    /// embedder running the router itself spawns [`Vtn::uploads`].
+    #[cfg(feature = "mqtt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
+    pub fn mqtt_uploads(mut self, config: notify::MqttConfig) -> Self {
+        self.uploads = Some(config);
+        self
+    }
 }
 
 impl VtnBuilder<Ready> {
     /// Finish.
     ///
-    /// An authenticator defaults to [`AnonymousAuth`](auth::AnonymousAuth), which yields a
-    /// read-only public VTN — the specification's non-authenticating mode.
+    /// The authenticator defaults to [`AnonymousAuth`](auth::AnonymousAuth): a read-only public
+    /// VTN.
     pub fn build(mut self) -> Vtn {
-        // Last, so `.mqtt(x).config(y)` and `.config(y).mqtt(x)` mean the same thing.
         self.overrides.apply(&mut self.config);
+        // `upstreamSupported` is true exactly when an ingest runs.
+        #[cfg(feature = "mqtt")]
+        let uploads = self.uploads.take();
+        #[cfg(not(feature = "mqtt"))]
+        let uploads: Option<()> = None;
+        if let Some(binding) = self.config.mqtt.as_mut() {
+            binding.upstream_supported = uploads.is_some();
+        } else if uploads.is_some() {
+            tracing::error!(
+                "MQTT uploads were configured without an MQTT binding; they stay off. Advertise \
+                 the broker with `VtnBuilder::mqtt` too."
+            );
+        }
+        #[cfg(not(feature = "websocket"))]
+        if self.config.websocket.take().is_some() {
+            tracing::error!(
+                "WebSocket notifications were configured but this build lacks the `websocket` \
+                 feature; they stay off"
+            );
+        }
         let config = Arc::new(self.config);
+        // The hub claims only the WebSocket channel, so it goes in front of the embedder's
+        // transports.
+        #[cfg(feature = "websocket")]
+        let websockets = config
+            .websocket
+            .as_ref()
+            .map(|policy| Arc::new(notify::WebSocketHub::new(policy.queue)));
+        let notifier = self.notifier;
+        #[cfg(feature = "websocket")]
+        let notifier = match &websockets {
+            Some(hub) => {
+                let set = notify::Notifiers::new().with(hub.clone());
+                let set = match notifier {
+                    Some(rest) => set.with(rest),
+                    None => set,
+                };
+                Some(set.shared() as Arc<dyn notify::Notifier>)
+            }
+            None => notifier,
+        };
         let authenticator = self.authenticator.unwrap_or_else(|| {
             Arc::new(auth::AnonymousAuth::new(format!(
                 "{}/auth/token",
@@ -399,18 +503,13 @@ impl VtnBuilder<Ready> {
             authenticator,
             clock: self.clock,
             config: config.clone(),
-            // An *empty* set of transports rather than `NullNotifier`. The difference is what the
-            // VTN then says about itself: with no transport, `GET /notifiers` reports
-            // `WEBHOOK: false` and `POST /subscriptions` refuses, instead of accepting a
-            // subscription that could never be delivered. `NullNotifier` is still available for
-            // an embedder that genuinely wants deliveries dropped, and says so by installing it.
-            notifier: self
-                .notifier
-                .unwrap_or_else(|| Arc::new(notify::Notifiers::new())),
+            // An empty set rather than `NullNotifier`, so `GET /notifiers` reports
+            // `WEBHOOK: false` and undeliverable subscriptions are refused.
+            notifier: notifier.unwrap_or_else(|| Arc::new(notify::Notifiers::new())),
+            #[cfg(feature = "websocket")]
+            websockets,
         };
-        // A binding with no publisher behind it queues a copy per entitled VEN and has nowhere to
-        // put any of them. They are not lost — they land in the dead count `GET /health` reports —
-        // but the operator should hear it now rather than from a VEN that never woke up.
+        // A binding with no broker transport dead-letters every MQTT notification; say so now.
         if config.mqtt.is_some() && !state.notifier.handles(notify::Channel::Mqtt) {
             tracing::error!(
                 notifier = state.notifier.name(),
@@ -433,11 +532,26 @@ impl VtnBuilder<Ready> {
             config.retention.clone(),
         )
         .with_metrics(metrics);
+        #[cfg(feature = "mqtt")]
+        let uploads = uploads
+            .filter(|_| state.config.mqtt_uploads())
+            .map(|config| notify::UploadIngest::new(state.clone(), config));
         Vtn {
             state,
             dispatcher,
             retention,
+            #[cfg(feature = "mqtt")]
+            uploads,
         }
+    }
+}
+
+impl VtnConfig {
+    /// Whether VENs may upload reports over MQTT: the MQTT binding is offered and says
+    /// `upstreamSupported` `[Def §MQTT Upstream]`. Read from the advertised binding so every
+    /// consumer agrees.
+    pub fn mqtt_uploads(&self) -> bool {
+        self.mqtt.as_ref().is_some_and(|b| b.upstream_supported)
     }
 }
 
@@ -454,9 +568,9 @@ impl Vtn {
 
     /// The queue drainer.
     ///
-    /// [`Vtn::serve`] spawns it. An embedder that runs the router itself must spawn it too, or
-    /// nothing will ever be delivered — [`Dispatcher::spawn`] does that in one line. Tests
-    /// generally want [`Dispatcher::drain`] instead, which is deterministic.
+    /// [`Vtn::serve`] spawns it; an embedder running the router itself must call
+    /// [`Dispatcher::spawn`] or nothing is delivered. Tests want the deterministic
+    /// [`Dispatcher::drain`].
     pub fn dispatcher(&self) -> &Dispatcher {
         &self.dispatcher
     }
@@ -469,10 +583,19 @@ impl Vtn {
         &self.retention
     }
 
+    /// The MQTT upload ingest, when [`VtnBuilder::mqtt_uploads`] configured one.
+    ///
+    /// [`Vtn::serve`] spawns it. Tests call [`UploadIngest::handle`](notify::UploadIngest::handle),
+    /// which files one message deterministically.
+    #[cfg(feature = "mqtt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
+    pub fn uploads(&self) -> Option<&notify::UploadIngest> {
+        self.uploads.as_ref()
+    }
+
     /// The axum router, mounted under the configured base path.
     ///
-    /// The API is also mounted at the root so that a client configured with a bare base URL — which
-    /// the specification's enrollment flow permits — still works.
+    /// The API is also mounted at the root, for clients configured with a bare base URL.
     pub fn router(&self) -> Router {
         let api = self.api_router();
         let base = self
@@ -484,8 +607,7 @@ impl Vtn {
 
         let mut router = Router::new()
             .route("/health", get(api::health))
-            // Operational, not protocol: mounted at the root only, so it is not confused for part
-            // of the OpenADR surface and is trivial to keep off a public listener.
+            // Operational endpoints: root only, easy to keep off a public listener.
             .route("/admin/outbox", get(api::admin_outbox))
             .route("/admin/outbox/retry", post(api::admin_outbox_retry))
             .route("/admin/subscribers", get(api::admin_subscribers))
@@ -500,18 +622,11 @@ impl Vtn {
         }
 
         let config = &self.state.config;
-        // The order below is a correctness property, not a preference, and reads inside-out: the
-        // last `.layer` is the outermost.
-        //
-        // * The body limit and the timeout are *innermost* so that `problem_responses` sits outside
-        //   them and can turn their bare bodies — `length limit exceeded`, and nothing at all — into
-        //   `problem` documents. They were outside it for as long as the VTN answered `413` in
-        //   plain text `[D-104]`.
-        // * `problem_responses` is inside the compression layer, because it reads an error body back
-        //   to stamp `problem.instance` on it. Outside, it would be reading gzip and silently
-        //   leaving every problem unstamped for any client that accepts an encoding.
-        // * The metrics layer is outside `problem_responses`, so a series counts the status the
-        //   client saw, and inside the router, so the matched path is available to label it with.
+        // Layer order matters (last `.layer` is outermost):
+        // * body limit and timeout innermost, so `problem_responses` turns their bare bodies into
+        //   `problem` documents;
+        // * `problem_responses` inside compression, since it reads the error body back;
+        // * metrics outside `problem_responses`, so it counts the status the client saw.
         router
             .fallback(api::not_found)
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -527,9 +642,7 @@ impl Vtn {
                 self.state.clone(),
                 metrics::track,
             ))
-            // Compression is "encouraged" by the specification for bandwidth-constrained links,
-            // and an event with a year of quarter-hourly intervals compresses by an order of
-            // magnitude.
+            // Encouraged by the specification for bandwidth-constrained links.
             .layer(tower_http::compression::CompressionLayer::new())
             .layer(
                 tower_http::trace::TraceLayer::new_for_http().make_span_with(
@@ -547,9 +660,8 @@ impl Vtn {
                     },
                 ),
             )
-            // The id is minted before anything else runs and echoed back on the way out, so the
-            // `x-request-id` a client quotes, the `instance` in the problem body it received and
-            // the span in the log are all the same string. An id supplied by a proxy is kept.
+            // Outermost, so `x-request-id`, `problem.instance` and the log span share one id. A
+            // proxy-supplied id is kept.
             .layer(tower_http::request_id::PropagateRequestIdLayer::x_request_id())
             .layer(tower_http::request_id::SetRequestIdLayer::x_request_id(
                 tower_http::request_id::MakeRequestUuid,
@@ -558,12 +670,17 @@ impl Vtn {
     }
 
     fn api_router(&self) -> Router<AppState> {
-        Router::new()
-            // Under the base path, not only at the root: a deployment behind a proxy that exposes
-            // `/openadr3/3.1.0/*` and nothing else still has to be able to describe itself, and
-            // `openapi_url` in the mDNS record points at a document a VEN must be able to fetch.
-            // Unauthenticated, like `/auth/server`: it is what a client reads before it has a
-            // credential, and it discloses no object.
+        let router = Router::new();
+        // Routed only when on, so a VTN without it answers `404` before asking for a token.
+        #[cfg(feature = "websocket")]
+        let router = if self.state.websockets.is_some() {
+            router.route("/notifiers/ws", get(api::ws::connect))
+        } else {
+            router
+        };
+        router
+            // Under the base path too, so a proxy exposing only the base path still serves it.
+            // Unauthenticated: clients read it before they have a credential.
             .route("/openapi.json", get(openapi::describe))
             .route(
                 "/programs",
@@ -648,6 +765,10 @@ impl Vtn {
             )
             .route("/notifiers/mqtt/topics/vens", get(api::notifiers::vens))
             .route(
+                "/notifiers/mqtt/topics/upload/report",
+                get(api::notifiers::upload_report),
+            )
+            .route(
                 "/notifiers/mqtt/topics/vens/{id}",
                 get(api::notifiers::ven_by_id),
             )
@@ -697,9 +818,8 @@ impl Vtn {
 
     /// The same, over TLS.
     ///
-    /// With a client CA in the [`TlsConfig`](tls::TlsConfig) this is also the network gate: a peer
-    /// whose certificate that CA did not issue never reaches a handler. It is *not* an identity —
-    /// see [`tls`] for why the two are kept apart.
+    /// With a client CA in the [`TlsConfig`](tls::TlsConfig), peers without a certificate from
+    /// that CA never reach a handler. That is a network gate, not an identity — see [`tls`].
     #[cfg(feature = "tls")]
     #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
     pub async fn serve_tls(
@@ -707,8 +827,7 @@ impl Vtn {
         addr: impl tokio::net::ToSocketAddrs,
         config: tls::TlsConfig,
     ) -> std::io::Result<()> {
-        // Before binding: a certificate `rustls` refuses is a configuration mistake, and reporting
-        // it after the port is open makes it look like a runtime failure.
+        // Before binding, so a bad certificate reads as a configuration error.
         let server_config = config
             .server_config()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -737,16 +856,25 @@ impl Vtn {
     }
 
     /// Start everything that runs beside the router, and hand back one handle for all of it.
-    ///
-    /// One function rather than a line in each `serve`, because the two lists drifted: the TLS
-    /// listener spawned the dispatcher and not the retention sweeper, so a VTN configured to age
-    /// reports out and served over TLS simply never did — silently, and on precisely the deployment
-    /// that needs it most. `--tls-cert` is for the site controller with no room for a reverse proxy,
-    /// which is also the one whose SQLite file has nowhere to grow (D-128).
+    /// Shared by every `serve*` so their background tasks cannot drift apart.
     fn spawn_background(&self) -> Background {
+        #[cfg(feature = "mqtt")]
+        let uploads = self
+            .uploads
+            .clone()
+            .and_then(|ingest| match ingest.spawn() {
+                Ok(task) => Some(task),
+                Err(e) => {
+                    tracing::error!(error = %e, "MQTT upload ingest not started");
+                    None
+                }
+            });
+        #[cfg(not(feature = "mqtt"))]
+        let uploads = None;
         Background {
             dispatcher: self.dispatcher.clone().spawn(),
             sweeper: self.retention.clone().spawn(),
+            uploads,
         }
     }
 }
@@ -756,17 +884,19 @@ struct Background {
     dispatcher: tokio::task::JoinHandle<()>,
     /// `None` when retention is off, which is the default.
     sweeper: Option<tokio::task::JoinHandle<()>>,
+    /// `None` unless MQTT uploads are offered.
+    uploads: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Background {
-    /// Stop both.
-    ///
-    /// Whatever is still queued stays queued: it is durable, and the next process to start picks it
-    /// up. Aborting beats waiting on a delivery to a dead endpoint during shutdown.
+    /// Stop all of them. The queue is durable, so pending work is picked up on next start.
     fn abort(self) {
         self.dispatcher.abort();
         if let Some(sweeper) = self.sweeper {
             sweeper.abort();
+        }
+        if let Some(uploads) = self.uploads {
+            uploads.abort();
         }
     }
 }
@@ -801,11 +931,9 @@ mod tests {
 
     #[test]
     fn a_granular_setter_survives_a_whole_configuration_being_replaced() {
-        // `.mqtt(x).config(y)` used to discard `x` silently: the VTN started, `GET /notifiers`
-        // reported no broker, every topic endpoint answered `501`, and nothing said why. It is
-        // D-045's shape in a builder — a value accepted and then ignored — and `cargo xtask
-        // check-paths` is what tripped over it.
+        // `.mqtt(x).config(y)` must not discard `x`.
         let binding = MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: Serialization::Json,
             authentication: MqttAuthentication::Anonymous,

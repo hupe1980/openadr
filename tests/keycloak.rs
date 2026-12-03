@@ -289,7 +289,7 @@ async fn a_token_a_real_authorization_server_issued_is_accepted_end_to_end() {
         .storage(MemoryStorage::shared())
         .authenticator(Arc::new(authenticator))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -302,7 +302,7 @@ async fn a_token_a_real_authorization_server_issued_is_accepted_end_to_end() {
     });
 
     let client = openadr::client::Client::<openadr::client::BusinessLogic>::builder(&format!(
-        "http://{addr}/openadr3/3.1.0"
+        "http://{addr}/openadr3/1.1.0"
     ))
     .unwrap()
     .bearer_token(token)
@@ -321,7 +321,7 @@ async fn a_token_a_real_authorization_server_issued_is_accepted_end_to_end() {
     // 3. `GET /auth/server` points at the server that issued it, so a client holding only the VTN's
     //    URL can find where to get a credential.
     let advertised: serde_json::Value =
-        reqwest::get(format!("http://{addr}/openadr3/3.1.0/auth/server"))
+        reqwest::get(format!("http://{addr}/openadr3/1.1.0/auth/server"))
             .await
             .unwrap()
             .json()

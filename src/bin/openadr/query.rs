@@ -107,7 +107,7 @@ OPTIONS:
     --interval <SECONDS>       watch poll interval           [default: 30]
 
 EXAMPLES:
-    export OPENADR_URL=http://localhost:3000/openadr3/3.1.0 OPENADR_TOKEN=$TOKEN
+    export OPENADR_URL=http://localhost:3000/openadr3/1.1.0 OPENADR_TOKEN=$TOKEN
     openadr get programs
     openadr get events --program prg-00000001 --active
     openadr post programs --data '{{"programName":"grid-aware-charging"}}'
@@ -176,24 +176,11 @@ async fn get(
         None => invocation.collection.clone(),
     };
     if invocation.id.is_none() && invocation.all {
-        // `list_all` on the typed collection would need the concrete type; at this layer the body
-        // is JSON either way, so pagination is followed here in the same sequential shape and for
-        // the same reason: `skip`/`limit` has no cursor, so a parallel fetch can miss a record.
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        let mut skip = 0usize;
-        const PAGE: usize = 50;
-        loop {
-            let mut query = invocation.query.clone();
-            query = query.skip(skip).limit(PAGE);
-            let page: Vec<serde_json::Value> =
-                client.get_json(&path, &query).await.map_err(explain)?;
-            let received = page.len();
-            out.extend(page);
-            if received < PAGE {
-                break;
-            }
-            skip += PAGE;
-        }
+        // The VTN's `next` links, followed to the end `[Def §Pagination]`.
+        let out: Vec<serde_json::Value> = client
+            .get_all_json(&path, &invocation.query)
+            .await
+            .map_err(explain)?;
         print(&out);
         return Ok(());
     }
@@ -410,7 +397,7 @@ mod tests {
         let i = parse(&args(&[
             "events",
             "--url",
-            "http://vtn.test/openadr3/3.1.0",
+            "http://vtn.test/openadr3/1.1.0",
             "--program",
             "prg-1",
             "--targets",

@@ -16,7 +16,7 @@ use crate::std_shim::{String, ToString, Vec, format, vec};
 /// Quality of service for a publication.
 ///
 /// **There is no `ExactlyOnce`.** MQTT's QoS 2 needs a four-packet handshake and a store of
-/// in-flight state on both ends, and OpenADR needs neither: `[Notifiers §16.2]` tells a client to
+/// in-flight state on both ends, and OpenADR needs neither: `[Def §Notifications > MQTT]` tells a client to
 /// re-`GET` the object rather than trust the message, so a duplicate notification costs a
 /// conditional read that returns `304` and nothing else.
 ///
@@ -162,7 +162,7 @@ pub struct Connect {
     pub clean_session: bool,
     /// Username, when the broker authenticates.
     pub username: Option<String>,
-    /// Password — where OpenADR puts the access token `[Notifiers §12.2]`.
+    /// Password — where OpenADR puts the access token `[Def §Notifier Constants]`.
     pub password: Option<String>,
 }
 

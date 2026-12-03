@@ -169,12 +169,10 @@ async fn report(url: &str) -> Result<(), Box<dyn std::error::Error>> {
             "POST",
             "reports",
             Some(&json!({
-                "programID": curve["programID"],
                 "eventID": event_id,
                 "clientName": "ven-1",
                 "reportName": format!("usage-{}", openadr::model::Timestamp::now().as_second()),
                 "payloadDescriptors": [{
-                    "objectType": "REPORT_PAYLOAD_DESCRIPTOR",
                     "payloadType": "USAGE",
                     "readingType": "DIRECT_READ",
                     "units": "KWH",

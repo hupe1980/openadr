@@ -53,7 +53,7 @@ impl Report {
     }
 
     /// A [shields.io endpoint](https://shields.io/badges/endpoint-badge) document:
-    /// `OpenADR 3.1 · 51/52 required`, green, red, or grey when nothing was measured.
+    /// `OpenADR 3 1.1 · 51/52 required`, green, red, or grey when nothing was measured.
     pub fn badge(&self, meta: &RunMeta) -> serde_json::Value {
         let (passed, failed, _) = self.tally(Severity::Required);
         let (message, color) = match self.verdict() {
@@ -66,7 +66,7 @@ impl Report {
         };
         serde_json::json!({
             "schemaVersion": 1,
-            "label": format!("OpenADR {}", short_version(&meta.spec_version)),
+            "label": format!("OpenADR 3 {}", short_version(&meta.spec_version)),
             "message": message,
             "color": color,
         })
@@ -121,7 +121,7 @@ impl Report {
 </head>
 <body>
 <header>
-<p class="kicker">OpenADR {spec} conformance</p>
+<p class="kicker">OpenADR 3 {spec} conformance</p>
 <h1 class="{tone}">{headline}</h1>
 <p class="target">{target}</p>
 <p class="meta">{generated} · openadr {suite} · {count} checks</p>
@@ -169,7 +169,8 @@ fn row(finding: &Finding) -> String {
     )
 }
 
-/// `3.1.0` → `3.1`, the form a badge has room for.
+/// `1.1.0` → `1.1`, the form a badge has room for. "OpenADR 3" is the specification's name and
+/// `1.1.0` its version `[CL DEF-11]`, so the badge reads "OpenADR 3 1.1".
 fn short_version(version: &str) -> &str {
     match version.match_indices('.').nth(1) {
         Some((i, _)) => &version[..i],
@@ -246,13 +247,13 @@ mod tests {
         RunMeta {
             generated: "2026-11-21T12:00:00Z".into(),
             suite_version: "0.5.0".into(),
-            spec_version: "3.1.0".into(),
+            spec_version: "1.1.0".into(),
         }
     }
 
     fn report(findings: Vec<(Check, Outcome)>) -> Report {
         Report {
-            target: "https://vtn.example/openadr3/3.1.0".into(),
+            target: "https://vtn.example/openadr3/1.1.0".into(),
             findings: findings
                 .into_iter()
                 .map(|(check, outcome)| Finding { check, outcome })
@@ -326,7 +327,7 @@ mod tests {
             ),
         ]);
         let badge = r.badge(&meta());
-        assert_eq!(badge["label"], "OpenADR 3.1");
+        assert_eq!(badge["label"], "OpenADR 3 1.1");
         assert_eq!(badge["message"], "1/2 required");
         assert_eq!(badge["color"], "red");
         assert_eq!(badge["schemaVersion"], 1);

@@ -1,7 +1,9 @@
 # Inputs this project reasons from and does not own: what each looked like when somebody last read
 # it. `cargo xtask inputs` reports which have moved since; deciding what a move means is a person's
-# job. After reading the change, `cargo xtask inputs --update` records the new state. The
-# specification mirror itself is pinned in spec.lock and reported alongside.
+# job. After reading the change, `cargo xtask inputs --update` records the new state. The commit of
+# the enumeration schemas the build reads is pinned in spec.lock and reported alongside as
+# `spec-schemas`; the OpenADR 3 release package itself (OpenAPI document, Definition) cannot be
+# fetched without a registration form and is pinned by digest in spec.lock instead.
 #
 # name            kind    url                                                                       recorded
 schemas           head    https://github.com/oadr3-org/openadr3-schemas                             9912c340f816f4e3fe13315ed7cc1082d8fa1a8b

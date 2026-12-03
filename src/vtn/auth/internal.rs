@@ -318,6 +318,7 @@ impl Authenticator for InternalAuth {
         Ok(Principal {
             client_id: ClientId::new(data.claims.sub).ok(),
             scopes: Scopes::parse(&data.claims.scope),
+            expires_at: crate::model::Timestamp::from_second(data.claims.exp).ok(),
         })
     }
 

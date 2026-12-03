@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use crate::core::{Grant, GrantIndex, active_window};
 use crate::model::{
     ClientId, Event, EventRequest, ObjectId, ObjectType, Operation, Program, ProgramRequest,
-    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Timestamp, Ven,
+    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Targeting, Timestamp, Ven,
 };
 
 use super::outbox::support;
@@ -79,6 +79,7 @@ fn destination(delivery: &Delivery) -> String {
     match &delivery.route {
         crate::vtn::notify::Route::Webhook { callback_url, .. } => callback_url.clone(),
         crate::vtn::notify::Route::Topic { topic } => topic.clone(),
+        crate::vtn::notify::Route::Socket { client_id } => format!("websocket:{client_id}"),
     }
 }
 
@@ -229,7 +230,7 @@ impl Storage for MemoryStorage {
                     .as_ref()
                     .is_none_or(|n| &p.content.program_name == n)
             })
-            .filter(|p| query.access.admits(&p.content.targets))
+            .filter(|p| query.access.admits(p.content.targeting()))
             .cloned()
             .collect();
         let mut matched = matched;
@@ -267,7 +268,7 @@ impl Storage for MemoryStorage {
         // on it sees a change that did not happen.
         if existing.content != request {
             existing.content = request;
-            existing.modification_date_time = now;
+            existing.modification_date_time = super::advanced(existing.modification_date_time, now);
         }
         let updated = existing.clone();
         inner.queue(
@@ -386,7 +387,7 @@ impl Storage for MemoryStorage {
                     .is_none_or(|p| &e.event.content.program_id == p)
             })
             .filter(|e| query.active_at.is_none_or(|at| e.is_active_at(at)))
-            .filter(|e| query.access.admits(&e.event.content.targets))
+            .filter(|e| query.access.admits(e.event.content.targeting()))
             .map(|e| e.event.clone())
             .collect();
         let mut matched = matched;
@@ -417,7 +418,8 @@ impl Storage for MemoryStorage {
             })?;
         if existing.event.content != request {
             existing.event.content = request;
-            existing.event.modification_date_time = now;
+            existing.event.modification_date_time =
+                super::advanced(existing.event.modification_date_time, now);
             // The active window is derived from the intervals, so it is recomputed with them.
             *existing = StoredEvent::new(existing.event.clone(), now);
         }
@@ -561,7 +563,7 @@ impl Storage for MemoryStorage {
             })?;
         if existing.content != request {
             existing.content = request;
-            existing.modification_date_time = now;
+            existing.modification_date_time = super::advanced(existing.modification_date_time, now);
         }
         let updated = existing.clone();
         inner.queue(
@@ -727,7 +729,7 @@ impl Storage for MemoryStorage {
             })?;
         if existing.content != request {
             existing.content = request;
-            existing.modification_date_time = now;
+            existing.modification_date_time = super::advanced(existing.modification_date_time, now);
         }
         let updated = existing.clone();
         inner.queue(
@@ -811,7 +813,12 @@ impl Storage for MemoryStorage {
             .vens
             .values()
             .filter(|v| query.ven_name.as_ref().is_none_or(|n| &v.ven_name == n))
-            .filter(|v| query.access.requested_filter().admits(&v.targets))
+            .filter(|v| {
+                query.access.requested_filter().admits(Targeting {
+                    targets: &v.targets,
+                    nested: &[],
+                })
+            })
             .filter(|v| query.access.owns(Some(&v.client_id)))
             .cloned()
             .collect();
@@ -852,7 +859,7 @@ impl Storage for MemoryStorage {
             modification_date_time: if content_eq(existing, &ven) {
                 existing.modification_date_time
             } else {
-                ven.modification_date_time
+                super::advanced(existing.modification_date_time, ven.modification_date_time)
             },
             ..ven
         };
@@ -942,7 +949,12 @@ impl Storage for MemoryStorage {
                     .as_ref()
                     .is_none_or(|n| &r.resource_name == n)
             })
-            .filter(|r| query.access.requested_filter().admits(&r.targets))
+            .filter(|r| {
+                query.access.requested_filter().admits(Targeting {
+                    targets: &r.targets,
+                    nested: &[],
+                })
+            })
             // A resource is owned through its VEN, so the parent decides.
             .filter(|r| {
                 query
@@ -991,7 +1003,10 @@ impl Storage for MemoryStorage {
             modification_date_time: if resource_content_eq(existing, &resource) {
                 existing.modification_date_time
             } else {
-                resource.modification_date_time
+                super::advanced(
+                    existing.modification_date_time,
+                    resource.modification_date_time,
+                )
             },
             ..resource
         };

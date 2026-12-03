@@ -153,7 +153,7 @@ impl Harness {
             .clock(Arc::new(FixedClock::new(now())))
             .notifier(notifier.clone())
             .config(VtnConfig {
-                base_path: "/openadr3/3.1.0".into(),
+                base_path: "/openadr3/1.1.0".into(),
                 // The API must accept the same URLs the transport will deliver to.
                 callback_policy: openadr::vtn::notify::CallbackPolicy::permissive(),
                 dispatch: DispatchConfig {
@@ -279,7 +279,7 @@ impl Harness {
 
         let req = Request::builder()
             .method(method)
-            .uri(format!("/openadr3/3.1.0{path}"))
+            .uri(format!("/openadr3/1.1.0{path}"))
             .header(header::AUTHORIZATION, format!("Bearer {token}"));
         let req = match body {
             Some(b) => req
@@ -310,7 +310,6 @@ impl Harness {
                 "/vens",
                 BL,
                 Some(json!({
-                    "objectType": "BL_VEN_REQUEST",
                     "clientID": "client-a",
                     "venName": "ven-a",
                     "targets": ["group1"],
@@ -361,7 +360,7 @@ impl Harness {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-// `[Def §Subscriptions]`: "A VTN SHALL make a request to the callback URL when the conditions are
+// `[Def §Notifications > Webhooks]`: "A VTN SHALL make a request to the callback URL when the conditions are
 // met." Over a real socket, through the outbox, because a fan-out that computes the right recipients
 // and posts to none of them looks identical from inside.
 async fn a_notification_reaches_the_subscriber() {
@@ -384,8 +383,9 @@ async fn a_notification_reaches_the_subscriber() {
     assert_eq!(received.body["objectType"], "EVENT");
     assert_eq!(received.body["operation"], "CREATE");
     assert_eq!(received.body["object"]["eventName"], "curtailment");
-    // Target hiding applies to notifications too.
-    assert_eq!(received.body["targets"], json!(["group1"]));
+    // Target hiding applies to notifications too; 1.1.0 has no envelope `targets` `[CL API-08]`.
+    assert!(received.body.get("targets").is_none());
+    assert_eq!(received.body["object"]["targets"], json!(["group1"]));
 
     // The subscriber's own token, so it can authenticate the caller.
     assert_eq!(
@@ -443,7 +443,98 @@ async fn the_payload_is_signed_and_a_receiver_can_verify_it() {
 }
 
 #[tokio::test]
-// `[Def §program and event objects - targeting]`, the notification half: "When evaluating whether
+async fn a_subscriber_sees_only_its_own_targets() {
+    // Target hiding on the wire, not on a struct field: the body a VEN's endpoint receives must not
+    // name a target group it was not granted, in the embedded object or anywhere else (D-150).
+    let receiver = Receiver::new();
+    let callback = receiver.start().await;
+    let h = Harness::new();
+    let program = h.seed(&callback).await;
+
+    // ven-a is in group1 only.
+    assert_eq!(
+        h.create_event(&program, "shared", json!(["group1", "group2"]))
+            .await,
+        StatusCode::CREATED
+    );
+    h.drain().await;
+
+    let delivered = receiver.deliveries();
+    assert_eq!(delivered.len(), 1, "ven-a is entitled to the event");
+    let body = delivered[0].body.to_string();
+    assert_eq!(delivered[0].body["object"]["targets"], json!(["group1"]));
+    assert!(
+        !body.contains("group2"),
+        "the notification revealed another target group: {body}"
+    );
+}
+
+#[tokio::test]
+// `[Def §Targeted Objects]`: "Where a subscription object contains a targets list, this list
+// functions identically to a targets list provided as a query parameter" — it narrows what the
+// grant allows, and it cannot be used to probe for a target the VEN lacks (the query erratum).
+async fn a_subscriptions_targets_narrow_delivery_and_cannot_probe() {
+    let receiver = Receiver::new();
+    let callback = receiver.start().await;
+    let h = Harness::new();
+    let (_, program) = h
+        .call("POST", "/programs", BL, Some(json!({"programName": "gac"})))
+        .await;
+    let program = program["id"].as_str().unwrap().to_string();
+    let (status, body) = h
+        .call(
+            "POST",
+            "/vens",
+            BL,
+            Some(json!({"clientID": "client-a", "venName": "ven-a", "targets": ["group1", "group3"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for wanted in [json!(["group3"]), json!(["group2"])] {
+        let (status, body) = h
+            .call(
+                "POST",
+                "/subscriptions",
+                VEN,
+                Some(json!({
+                    "clientName": "ven-a",
+                    "targets": wanted,
+                    "objectOperations": [{
+                        "objects": ["EVENT"], "operations": ["CREATE"], "callbackUrl": callback,
+                    }]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    h.create_event(&program, "granted-not-asked", json!(["group1"]))
+        .await;
+    h.create_event(&program, "granted-and-asked", json!(["group3"]))
+        .await;
+    h.create_event(&program, "probe", json!(["group1", "group2"]))
+        .await;
+    h.drain().await;
+
+    let names: Vec<String> = receiver
+        .deliveries()
+        .iter()
+        .map(|d| {
+            d.body["object"]["eventName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["granted-and-asked".to_string()],
+        "only the event the grant allows and the subscription asks for is delivered"
+    );
+}
+
+#[tokio::test]
+// `[Def §Targeted Objects]`, the notification half: "When evaluating whether
 // to send a notification of a change of state of an object with targets, the VTN SHALL use the
 // clientID of …" — which is why a subscription stores what its owner *was* and not only who it was
 // (D-095).
@@ -689,7 +780,7 @@ async fn a_subscription_is_refused_unless_its_endpoint_answers_the_challenge() {
 }
 
 #[tokio::test]
-// `[Def §Webhooks]`: the VTN MUST verify the callback URL belongs to the requestor with a `GET`
+// `[Def §Security > Webhooks]`: the VTN MUST verify the callback URL belongs to the requestor with a `GET`
 // carrying an `echo` parameter, and MUST NOT create the subscription when the check fails.
 async fn the_echo_challenge_proves_control_of_the_endpoint() {
     let receiver = Receiver::new();

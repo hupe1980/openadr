@@ -8,7 +8,7 @@
 //! network. So the interesting parts here are the refusals.
 //!
 //! * **The echo challenge** proves the subscriber controls the endpoint before the VTN will ever
-//!   post to it `[Def §Webhooks]`.
+//!   post to it `[Def §Security > Webhooks]`.
 //! * **The address is checked where the socket is opened**, not beside it: names resolve through
 //!   [`GuardedResolver`], so the answer that is refused is the answer the connection would have
 //!   used. Resolving separately and letting the HTTP client resolve again inspects one answer and

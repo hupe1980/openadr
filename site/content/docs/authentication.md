@@ -4,12 +4,12 @@ description = "OAuth2 scopes, the VTN's own token endpoint, JWT validation again
 weight = 40
 +++
 
-Deployments disagree about identity. Belgian Fluvius' NetFlex profile authenticates through
-Microsoft Entra ID with a certificate credential, Californian price servers are anonymous, and Dutch
-grid-aware charging uses Keycloak. A VTN that assumes one of those cannot serve the others.
+Deployments differ: Belgian Fluvius' NetFlex profile authenticates through Microsoft Entra ID with a
+certificate credential, Californian price servers are anonymous, and Dutch grid-aware charging uses
+Keycloak.
 
 So authentication is a trait. `Authenticator` resolves a credential to a `Principal` — a client id
-and a set of scopes — and nothing else in the VTN knows how that happened.
+and a set of scopes — and nothing else in the VTN depends on how.
 
 ## Choosing a backend
 
@@ -23,33 +23,38 @@ and a set of scopes — and nothing else in the VTN knows how that happened.
 
 ## Scopes
 
-The specification never labels a token "business logic" or "VEN". The distinction falls out of the
-scopes, and this crate treats any of `read_all`, `write_programs` or `write_events` as business
-logic.
+The specification never labels a token "business logic" or "VEN"; the role follows from the scopes.
+This crate treats any of `read_all`, `write_programs` or `write_events` as business logic.
 
-`read_bl` is deliberately **not** in that list, despite the name. It is a permission on five
-endpoints — the collection-wide MQTT topic listings — and a token carrying only it is an ordinary
-identified client everywhere else, with object privacy applying in full.
+`read_bl` is **not** in that list. It grants only the five collection-wide MQTT topic listings; a
+token carrying only it is an ordinary identified client elsewhere, with object privacy in full.
 
 | Scope | Grants |
 |---|---|
 | `read_all` | Unrestricted read; also the MQTT programme topic endpoints |
 | `read_bl` | The collection-wide MQTT topic endpoints, and only those |
-| `read_targets` | Reading targeted programmes and events, by naming matching targets |
-| `read_ven_objects` | Reading one's own `ven`, `resource`, `report`, `subscription` objects |
+| `read_targets` | Reading programmes and events, targeted ones as far as the grant covers them |
+| `read_ven_objects` | Reading one's own `ven`, `resource`, `report`, `subscription` objects, and `GET /notifiers` |
 | `write_programs`, `write_events` | Business logic |
-| `write_reports` | Creating and updating one's own reports |
+| `write_reports` | Creating and updating one's own reports — a VEN's; business logic does not hold it |
+| `delete_reports` | `DELETE /reports/{id}`: business logic, or a VEN on its own reports `[CL API-05]` |
 | `write_subscriptions` | Managing one's own subscriptions |
 | `write_vens` | Writing `ven` and `resource` objects |
 
-Unknown scopes in a token are ignored rather than rejected — an authorization server shared with
-other applications hands out scopes that mean nothing here.
+Unknown scopes are ignored, not rejected, so a shared authorization server works.
+
+Refusals `[CL API-09]`:
+
+| Situation | Response |
+|---|---|
+| No token | `401`, `WWW-Authenticate: Bearer realm="openadr"` |
+| Invalid or expired token | `401`, with `error="invalid_token"` in the challenge |
+| Authenticator cannot check (e.g. key set unreachable) | `503`, no challenge |
 
 ## Its own token endpoint
 
 `POST /auth/token` is optional in the specification. A VTN that delegates answers `501` and points
-at `GET /auth/server`. One built with `internal-auth` runs the client-credentials grant itself,
-which is what makes the single-binary deployment possible.
+at `GET /auth/server`. One built with `internal-auth` runs the client-credentials grant itself.
 
 ```console
 $ openadr vtn --database ./openadr.sqlite \
@@ -62,7 +67,7 @@ $ openadr vtn --database ./openadr.sqlite \
 ```rust
 use openadr::vtn::auth::{InternalAuth, Scope, Scopes};
 
-let auth = InternalAuth::builder("https://vtn.example.com/openadr3/3.1.0/auth/token")
+let auth = InternalAuth::builder("https://vtn.example.com/openadr3/1.1.0/auth/token")
     .client("bl-1", &bl_secret, Scopes::new(Scope::BUSINESS_LOGIC))?
     .client_hashed("ven-1", &stored_argon2_hash, Scopes::new(Scope::VEN))
     .signing_key(signing_key)
@@ -70,35 +75,32 @@ let auth = InternalAuth::builder("https://vtn.example.com/openadr3/3.1.0/auth/to
     .build();
 ```
 
-It is a real grant, not a token table with an HTTP endpoint in front of it:
-
-- **Secrets are stored Argon2id-hashed**, as PHC strings. `InternalAuth::hash_secret` produces one
-  so an operator never has to keep the plaintext; `client_hashed` takes it back.
+- **Secrets are stored Argon2id-hashed**, as PHC strings. `InternalAuth::hash_secret` produces one;
+  `client_hashed` takes it.
 - **An unknown `client_id` costs the same as a known one.** Verification runs against a fixed decoy
-  hash when no client matches, so response time does not enumerate clients. That also means an
-  *unauthenticated* request pays a full Argon2id verification, so the work runs on a blocking thread
+  hash when no client matches, so response time does not enumerate clients. Because an
+  unauthenticated request pays a full Argon2id verification, the work runs on a blocking thread
   behind a bound — `max_concurrent_verifications`, defaulting to the machine's parallelism capped at
   eight — and a caller beyond it queues and eventually gets a `503`. See
   [the security model](@/docs/security.md).
 - **A client may ask for fewer scopes than it holds, never more.** Requesting only scopes it does
   not hold is `invalid_scope`, not a token with an empty grant.
-- **Tokens are signed JWTs**, so validating one is arithmetic rather than a lookup — which is what
-  lets several VTN instances share `--token-key` and accept each other's tokens with no shared
-  session store.
+- **Tokens are signed JWTs**, so several VTN instances sharing `--token-key` accept each other's
+  tokens with no shared session store.
 
-Without `--token-key` each process generates a random one, so a restart invalidates outstanding
-tokens and clients simply fetch another. The binary warns.
+Without `--token-key` each process generates a random key, so a restart invalidates outstanding
+tokens and clients fetch new ones. The binary warns.
 
-Errors are RFC 6749 bodies with a `400` — except a `503`, which says the VTN could not attempt the
-check rather than that the credential was wrong:
+Errors are RFC 6749 bodies with a `400`, except a `503`, which means the VTN could not attempt the
+check:
 
 ```json
 { "error": "invalid_client", "error_description": "unknown client, or the secret does not match" }
 ```
 
-Including `invalid_client`: §5.2 requires `401` only when the client authenticated through the
-`Authorization` header, and here the credentials are in the body — which is also what the OpenAPI
-document's `badRequestOAuth` on `400` describes.
+`invalid_client` is a `400` too: §5.2 requires `401` only when the client authenticated through the
+`Authorization` header, and here the credentials are in the body, matching the OpenAPI document's
+`badRequestOAuth`.
 
 ### Keep the secret out of the process table
 
@@ -107,10 +109,9 @@ $ HASH=$(openadr hash-secret "$SECRET")          # or: openadr hash-secret -   (
 $ openadr vtn --client-hashed "bl-1:$HASH:bl"
 ```
 
-`--client id:secret:role` puts the plaintext in the process table, where every other process on the
-machine can read it, and in shell history. `--client-hashed` takes the Argon2id PHC string instead —
-safe in a configuration file or a database, because it identifies the secret without being usable as
-one.
+`--client id:secret:role` exposes the plaintext in the process table and shell history.
+`--client-hashed` takes the Argon2id PHC string instead, which is safe to store because it cannot be
+used as the secret.
 
 Both flags are repeatable and can be mixed. Prefer the hashed one anywhere but development.
 
@@ -135,55 +136,42 @@ let auth = JwtAuthenticator::new(
 )?;
 ```
 
-Five details are load-bearing, and each is a documented way of getting JWT validation wrong.
+Validation rules:
 
-**The algorithm comes from the key, never from the token.** A token claiming `alg: HS256` against a
-JWKS full of RSA public keys is the classic confusion attack: the "signature" becomes an HMAC over a
-key the attacker can read. The accepted algorithm is derived from the JWK's `alg`, or from its key
-material when it has none. A symmetric key published in a JWKS is refused outright — a shared secret
-that is not secret cannot authenticate anybody.
+- **The algorithm comes from the key, never from the token.** This prevents the `alg: HS256`
+  confusion attack against a JWKS of RSA public keys. The accepted algorithm is derived from the
+  JWK's `alg`, or from its key material when it has none. A symmetric key published in a JWKS is
+  refused outright.
+- **Encryption keys are not used for verification.** A key stating `use: "enc"`, or a `key_ops`
+  without `verify`, is skipped (RFC 7517 §4.2, §4.3). A key stating neither is accepted, because
+  most authorization servers publish a signing-only set without saying so.
+- **`nbf` is checked**: a token valid from tomorrow is refused today. Clock-skew leeway still
+  applies.
+- **Rotation is a cache miss, not a timer.** An unknown `kid` refetches the key set, rate-limited so
+  tokens naming random key ids cannot turn the VTN into a load generator against your authorization
+  server. The cache also expires, which bounds how long a *withdrawn* key keeps working.
+  - Revocation runs from the last *successful* fetch; the rate limit from the last **attempt**, so
+    the limit holds while the authorization server is down.
+  - While the key set cannot be refreshed, a token whose key the VTN holds is accepted; one whose
+    key it does not hold is a `503`, not a `401`, because the VTN cannot tell whether it is good.
+- **`clientID` is a configurable claim.** Keycloak puts it in `azp`, many servers in `client_id`,
+  some only in `sub`; the specification says the VTN discovers it "by means not specified here".
+  The default order is `azp`, `client_id`, `sub`. A token with no recognisable client identity
+  yields a principal with none, which owns nothing.
 
-**A key published for encryption is not a key for verification.** A key set may carry both, and
-`use` and `key_ops` are how its publisher says which is which (RFC 7517 §4.2, §4.3). A key stating
-`use: "enc"`, or a `key_ops` without `verify`, is skipped — verifying a signature against it would
-be using a key outside the purpose its owner declared. A key stating neither is accepted, because
-most authorization servers publish a signing-only set and say nothing.
-
-**`nbf` is checked**, which the JWT library skips unless asked: a token valid from tomorrow is
-refused today. Clock-skew leeway still applies, so a small difference
-between the two servers is not a refusal.
-
-**Rotation is a cache miss, not a timer.** An unknown `kid` refetches the key set, rate-limited so
-that a stream of tokens naming random key ids cannot turn the VTN into a load generator aimed at
-your authorization server. The cache also expires, which is what bounds how long a *withdrawn* key
-keeps working — a revocation window rather than a cache tuning knob.
-
-The two windows have separate anchors: revocation runs from the last *successful* fetch, the rate
-limit from the last **attempt**, successful or not — so the limit still holds while your
-authorization server is down, which is when it matters most. While the key set cannot be refreshed, a
-token whose key the VTN holds is accepted, and one whose key it does not is a `503` rather than a
-`401`: the VTN cannot tell whether the credential is good, and saying it is bad sends you looking in
-the wrong place.
-
-**`clientID` is a configurable claim.** Keycloak puts it in `azp`, many servers in `client_id`, some
-only in `sub`, and the specification says only that the VTN discovers it "by means not specified
-here". The default order is `azp`, `client_id`, `sub`. A token with no recognisable client identity
-yields a principal with none, which owns nothing.
-
-Scopes are read from `scope` (a space-separated string) or `scp` (an array); both shapes occur.
+Scopes are read from `scope` (a space-separated string) or `scp` (an array).
 
 > **Configure an audience.** Without one, any token that server issued for any application is
-> accepted here. The binary warns; the warning is the whole message.
+> accepted here. The binary warns.
 
-`--audience` makes the claim **required**, not merely matched: a token carrying no `aud` is refused.
-Configure the other half too. Keycloak puts no `aud` on a `client_credentials` token until somebody
-adds an audience mapper (*Clients → your client → Client scopes → dedicated → Add mapper →
-Audience*), so `--audience` without one refuses every token.
+`--audience` makes the claim **required**: a token carrying no `aud` is refused. Keycloak puts no
+`aud` on a `client_credentials` token until you add an audience mapper (*Clients → your client →
+Client scopes → dedicated → Add mapper → Audience*); without it, `--audience` refuses every token.
 
-Held by tests that mint real tokens with a real key against a real JWKS — a forged signature, the
-wrong issuer, the wrong audience, *no* issuer, *no* audience, a missing `exp`, an `nbf` in the
-future, an encryption key, a symmetric key, and twenty-five unknown key ids producing one fetch — and
-by one against a real Keycloak, end to end: realm, service-account client, token, write.
+Tests mint real tokens with a real key against a real JWKS — a forged signature, the wrong issuer,
+the wrong audience, *no* issuer, *no* audience, a missing `exp`, an `nbf` in the future, an
+encryption key, a symmetric key, and twenty-five unknown key ids producing one fetch — and one test
+runs end to end against a real Keycloak.
 
 ## Pre-shared tokens
 
@@ -191,12 +179,11 @@ by one against a real Keycloak, end to end: realm, service-account client, token
 $ openadr vtn --bl-token $BL --ven-token $VEN
 ```
 
-Not an OAuth2 grant — a fixed table, compared in constant time. Two situations where it is the right
-answer:
+A fixed table, compared in constant time; not an OAuth2 grant. Use it for:
 
 - **Development.** No authorization server to stand up.
-- **A gateway that already authenticated the caller** — a TLS-terminating proxy that maps a client
-  certificate to a token, for a deployment that authenticates with mutual TLS rather than OAuth2.
+- **A gateway that already authenticated the caller** — e.g. a TLS-terminating proxy that maps a
+  client certificate to a token, for a deployment using mutual TLS rather than OAuth2.
 
 ## Anonymous
 
@@ -204,15 +191,14 @@ answer:
 $ openadr vtn --anonymous --database ./tariffs.sqlite
 ```
 
-The specification explicitly permits a VTN that publishes only public information to serve
-unauthenticated readers, and `GET /auth/server` must still exist.
+The specification permits a VTN that publishes only public information to serve unauthenticated
+readers; `GET /auth/server` must still exist.
 
-**It is read-only by construction, not by configuration.** An anonymous principal holds no scopes,
-and every write requires one. There is no flag to misconfigure and no code path where an anonymous
-write could be allowed by accident.
+**It is read-only by construction.** An anonymous principal holds no scopes, and every write
+requires one; there is no flag that enables anonymous writes.
 
-Anonymous readers also see no targeted object — an empty grant intersected with anything is empty —
-so a public VTN can carry private events beside public tariffs without leaking them.
+Anonymous readers see no targeted object, because an empty grant covers no target, so a public VTN
+can carry private events beside public tariffs.
 
 ## Writing your own
 
@@ -231,6 +217,8 @@ impl Authenticator for MyAuth {
         Ok(Principal {
             client_id: Some(record.client_id),
             scopes: Scopes::new(Scope::VEN),
+            // When the credential ends, if it does. A WebSocket opened with it closes then.
+            expires_at: Some(record.expires_at),
         })
     }
 
@@ -240,17 +228,15 @@ impl Authenticator for MyAuth {
 }
 ```
 
-Two optional methods matter if you want a working `/auth/token`: `issues_tokens` and `issue_token`.
-The default pair answers `501`, which is what a delegating VTN should say.
+For a working `/auth/token`, implement the optional `issues_tokens` and `issue_token`. The defaults
+answer `501`, which is correct for a delegating VTN.
 
-Everything downstream — object privacy, ownership, scope checks — works from the `Principal` alone.
-There is nothing else to implement.
+Object privacy, ownership and scope checks work from the `Principal` alone.
 
 ## What the VTN does with the identity
 
-The `clientID` is the key of the entire privacy model. It is **stamped from the token** onto every
-VEN-created object and matched on read; a request body can never set it. That is why
-`VEN_VEN_REQUEST` has no `clientID` field at all: the privilege is unreachable rather than merely
-unauthorised.
+The `clientID` is the key of the privacy model. It is **stamped from the token** onto every
+VEN-created object and matched on read; a VEN's request body can never set it. A VEN that sends a
+`clientID` — or a `venID` on a resource — is refused with `403` `[CL API-02]`.
 
-See [Object privacy](@/docs/object-privacy.md) for what follows from that.
+See [Object privacy](@/docs/object-privacy.md).

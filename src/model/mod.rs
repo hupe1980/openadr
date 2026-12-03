@@ -1,4 +1,4 @@
-//! The OpenADR 3.1 wire model.
+//! The OpenADR 3 (1.1.0) wire model.
 //!
 //! Types here mirror the Alliance's OpenAPI document, with three deliberate departures:
 //!
@@ -34,16 +34,16 @@ pub use ids::{
 };
 pub use notification::Notification;
 pub use notifier::{
-    MqttAuthentication, MqttNotifierBinding, NotifierTopics, NotifiersResponse, Serialization,
-    TopicsResponse,
+    MqttAuthentication, MqttNotifierBinding, MqttUploadRequest, NotifierTopics, NotifiersResponse,
+    Serialization, TopicsResponse, UploadOperation,
 };
 pub use objects::{
-    BlResourceRequest, BlVenRequest, Event, EventPayloadDescriptor, EventRequest, Interval,
-    IntervalPeriod, ObjectMetadata, ObjectOperation, ObjectType, Operation, PayloadDescriptor,
-    Priority, Program, ProgramDescription, ProgramRequest, Report, ReportDescriptor,
-    ReportIntervals, ReportPayloadDescriptor, ReportRequest, ReportResource, Resource,
-    ResourceRequest, Subscription, SubscriptionRequest, UnknownObjectType, Ven, VenRequest,
-    VenResourceRequest, VenVenRequest,
+    ConditionError, Conditions, CurveUnits, Event, EventPayloadDescriptor, EventRequest, Interval,
+    IntervalPeriod, Mechanism, ObjectMetadata, ObjectOperation, ObjectType, Operation,
+    PayloadDescription, Priority, Program, ProgramDescription, ProgramRequest, Report,
+    ReportDescriptor, ReportIntervals, ReportPayloadDescriptor, ReportRequest, ReportResource,
+    Resource, ResourceRequest, Subscription, SubscriptionRequest, Targeting, UnknownObjectType,
+    Ven, VenRequest, find_descriptor, resolve_payload_type,
 };
 pub use problem::Problem;
 pub use time::{
@@ -55,15 +55,14 @@ pub use values::{PayloadType, Point, ReadingType, Unit, Value, ValuesMap};
 /// `rust_decimal` dependency of its own.
 pub use rust_decimal::Decimal;
 
-/// The page size the schema caps `limit` at `[API /programs limit]`.
+/// The page size `limit` defaults to, and the least a VTN must be willing to serve
+/// `[CL API-16; Def §Pagination]`.
 ///
-/// One number for three layers: the VTN clamps a request to it, the client pages with it, and the
-/// VEN runtime compares a page's length against it to decide whether one page was the whole
-/// collection.
+/// One number for three layers: the VTN's default and its cap (a VTN *may* serve more; this one
+/// serves exactly this, so a client that asks for more gets this many and a `next` link rather than
+/// a `400`), the client's page size, and the VEN runtime's.
 ///
-/// Note what the schema does **not** say: there is a maximum for `limit` and no *default*. A VTN
-/// sent no `limit` may answer with a page of any size, so "was that page full?" is only a sound
-/// question when the reader named the limit itself.
+/// What ends a walk is the absence of a `Link: rel="next"`, never a short page `[CL API-15]`.
 pub const MAX_PAGE_LIMIT: usize = 50;
 
 /// Deserialize `null` as the type's default instead of failing.
@@ -77,4 +76,98 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The most strings a `targets` list, or lists a `nestedTargets`, may carry `[CL API-14]`.
+pub const MAX_TARGETS: usize = 128;
+
+/// A `targets` list as 1.1.0 bounds it: `null` reads as empty (the specification's own matching
+/// pseudocode treats the two alike, `[Def §Targeted Objects]`) and more than [`MAX_TARGETS`] is a
+/// `400` `[CL API-14, DEF-01]`.
+pub(crate) fn bounded_targets<'de, D>(d: D) -> Result<alloc::vec::Vec<Target>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let targets: alloc::vec::Vec<Target> = null_as_default(d)?;
+    if targets.len() > MAX_TARGETS {
+        return Err(serde::de::Error::invalid_length(
+            targets.len(),
+            &"at most 128 targets [CL API-14]",
+        ));
+    }
+    Ok(targets)
+}
+
+/// A `nestedTargets` list `[Def §Targeted Objects]`: at most [`MAX_TARGETS`] lists, each of one to
+/// [`MAX_TARGETS`] strings. An empty inner list would match every VEN — "every string of the list
+/// is granted" is vacuously true — so the schema's `minItems: 1` is a privacy rule, not a nicety.
+pub(crate) fn nested_targets<'de, D>(
+    d: D,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<Target>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let lists: alloc::vec::Vec<alloc::vec::Vec<Target>> = null_as_default(d)?;
+    if lists.len() > MAX_TARGETS {
+        return Err(serde::de::Error::invalid_length(
+            lists.len(),
+            &"at most 128 nested target lists [CL API-14]",
+        ));
+    }
+    for list in &lists {
+        if list.is_empty() || list.len() > MAX_TARGETS {
+            return Err(serde::de::Error::invalid_length(
+                list.len(),
+                &"a nested target list of 1 to 128 targets [CL API-14]",
+            ));
+        }
+    }
+    Ok(lists)
+}
+
+/// An optional string the 1.1.0 document bounds by length, counted in characters
+/// `[CL DEF-01, API-04]`.
+pub(crate) fn bounded_string<'de, D, const MIN: usize, const MAX: usize>(
+    d: D,
+) -> Result<Option<alloc::string::String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<alloc::string::String>::deserialize(d)?;
+    if let Some(v) = &value {
+        let len = v.chars().count();
+        if !(MIN..=MAX).contains(&len) {
+            return Err(serde::de::Error::invalid_length(
+                len,
+                &LengthBound(MIN, MAX),
+            ));
+        }
+    }
+    Ok(value)
+}
+
+struct LengthBound(usize, usize);
+
+impl serde::de::Expected for LengthBound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} to {} characters [CL DEF-01, API-04]", self.0, self.1)
+    }
+}
+
+/// `confidence`: an integer percentage, `0..=100` `[API reportPayloadDescriptor]`. A `u8` alone
+/// admits 101 to 255.
+pub(crate) fn percent<'de, D>(d: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u8>::deserialize(d)?;
+    if let Some(v) = value
+        && v > 100
+    {
+        return Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Unsigned(u64::from(v)),
+            &"a confidence of 0 to 100",
+        ));
+    }
+    Ok(value)
 }

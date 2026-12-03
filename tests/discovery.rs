@@ -30,7 +30,7 @@ fn unique_instance() -> String {
 async fn a_ven_finds_a_vtn_that_advertises_itself() {
     let instance = unique_instance();
     let service = VtnService::new(&instance, 3000)
-        .with_base_path("/openadr3/3.1.0")
+        .with_base_path("/openadr3/1.1.0")
         .with_program_names(["local-tariff", "curtailment"])
         .requiring_auth(false)
         .with_openapi_url("http://x.local:3000/openapi.json");
@@ -65,7 +65,7 @@ async fn a_ven_finds_a_vtn_that_advertises_itself() {
     // The record a real responder published and a real browser parsed, not one this test built.
     assert_eq!(discovered.port, 3000);
     assert_eq!(discovered.version, openadr::SPEC_VERSION);
-    assert_eq!(discovered.base_path, "openadr3/3.1.0");
+    assert_eq!(discovered.base_path, "openadr3/1.1.0");
     assert!(!discovered.requires_auth);
     assert_eq!(
         discovered.program_names,
@@ -76,7 +76,7 @@ async fn a_ven_finds_a_vtn_that_advertises_itself() {
         Some("http://x.local:3000/openapi.json")
     );
     assert!(
-        discovered.local_url().ends_with(":3000/openadr3/3.1.0"),
+        discovered.local_url().ends_with(":3000/openadr3/1.1.0"),
         "a VEN would dial {}",
         discovered.local_url()
     );

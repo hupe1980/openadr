@@ -38,8 +38,10 @@ pub enum Scope {
     WritePrograms,
     /// Write events. Business logic only.
     WriteEvents,
-    /// Write reports.
+    /// Write reports. A VEN's, on its own `[CL API-05]`.
     WriteReports,
+    /// Delete reports: business logic and VENs `[CL API-05]`.
+    DeleteReports,
     /// Write subscriptions.
     WriteSubscriptions,
     /// Write VENs and resources.
@@ -57,13 +59,14 @@ impl Scope {
             Scope::WritePrograms => "write_programs",
             Scope::WriteEvents => "write_events",
             Scope::WriteReports => "write_reports",
+            Scope::DeleteReports => "delete_reports",
             Scope::WriteSubscriptions => "write_subscriptions",
             Scope::WriteVens => "write_vens",
         }
     }
 
     /// Every scope.
-    pub const ALL: [Scope; 9] = [
+    pub const ALL: [Scope; 10] = [
         Scope::ReadAll,
         Scope::ReadBl,
         Scope::ReadTargets,
@@ -71,26 +74,31 @@ impl Scope {
         Scope::WritePrograms,
         Scope::WriteEvents,
         Scope::WriteReports,
+        Scope::DeleteReports,
         Scope::WriteSubscriptions,
         Scope::WriteVens,
     ];
 
-    /// The scopes a business-logic client normally holds.
-    pub const BUSINESS_LOGIC: [Scope; 7] = [
+    /// The scopes a business-logic client normally holds. `read_ven_objects` is in it because
+    /// `GET /notifiers` asks for it `[CL API-10]`; `write_reports` is not, because only VENs write
+    /// reports, while both may delete them `[CL API-05]`.
+    pub const BUSINESS_LOGIC: [Scope; 8] = [
         Scope::ReadAll,
         Scope::ReadBl,
+        Scope::ReadVenObjects,
         Scope::WritePrograms,
         Scope::WriteEvents,
         Scope::WriteSubscriptions,
         Scope::WriteVens,
-        Scope::WriteReports,
+        Scope::DeleteReports,
     ];
 
     /// The scopes a VEN normally holds.
-    pub const VEN: [Scope; 5] = [
+    pub const VEN: [Scope; 6] = [
         Scope::ReadTargets,
         Scope::ReadVenObjects,
         Scope::WriteReports,
+        Scope::DeleteReports,
         Scope::WriteSubscriptions,
         Scope::WriteVens,
     ];
@@ -186,6 +194,12 @@ pub struct Principal {
     pub client_id: Option<ClientId>,
     /// The scopes the credential carries.
     pub scopes: Scopes,
+    /// When the credential stops being valid, when it says: a JWT's `exp`.
+    ///
+    /// What lets a long-lived connection end with its token rather than outlive it
+    /// `[Def §Security > WebSocket]`. `None` for a credential with no expiry of its own, such as
+    /// a pre-shared token.
+    pub expires_at: Option<crate::model::Timestamp>,
 }
 
 impl Principal {
@@ -194,6 +208,7 @@ impl Principal {
         Self {
             client_id: None,
             scopes: Scopes::none(),
+            expires_at: None,
         }
     }
 
@@ -344,6 +359,7 @@ impl StaticTokenAuth {
             Principal {
                 client_id: Some(client_id),
                 scopes: Scopes::new(Scope::BUSINESS_LOGIC),
+                expires_at: None,
             },
         );
         self
@@ -356,6 +372,7 @@ impl StaticTokenAuth {
             Principal {
                 client_id: Some(client_id),
                 scopes: Scopes::new(Scope::VEN),
+                expires_at: None,
             },
         );
         self
@@ -373,6 +390,7 @@ impl StaticTokenAuth {
             Principal {
                 client_id: Some(client_id),
                 scopes,
+                expires_at: None,
             },
         );
         self

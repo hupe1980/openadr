@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ids::{ObjectId, Target},
-    objects::{Event, ObjectType, Operation, Program, Report, Resource, Subscription, Ven},
+    objects::{
+        Event, ObjectType, Operation, Program, Report, Resource, Subscription, Targeting, Ven,
+    },
 };
 
 /// The object a notification is about, discriminated by `objectType`.
@@ -60,15 +62,36 @@ impl AnyObject {
         }
     }
 
-    /// The targets carried by the wrapped object, which drive notification filtering.
-    pub fn targets(&self) -> &[Target] {
+    /// Who may read the wrapped object: a programme's or event's targeting, and nothing for the
+    /// owned types (`ven`, `resource`, `subscription`, `report`), whose privacy is ownership
+    /// `[Def §Object Privacy]`.
+    pub fn targeting(&self) -> Targeting<'_> {
         match self {
-            AnyObject::Program(o) => &o.content.targets,
-            AnyObject::Event(o) => &o.content.targets,
-            AnyObject::Ven(o) => &o.targets,
-            AnyObject::Resource(o) => &o.targets,
-            AnyObject::Subscription(o) => &o.content.targets,
-            AnyObject::Report(_) => &[],
+            AnyObject::Program(o) => o.content.targeting(),
+            AnyObject::Event(o) => o.content.targeting(),
+            _ => Targeting::NONE,
+        }
+    }
+
+    /// The same object with its targeting replaced, for the types target hiding applies to.
+    ///
+    /// `program` and `event` carry the targets a recipient may see `[Def §Targeted Objects]`;
+    /// every other type is returned unchanged, because target hiding "is not performed on ven,
+    /// resource, or subscription objects" `[Def §Object Privacy]` and a report has none.
+    #[must_use]
+    pub fn with_targeting(self, targets: Vec<Target>, nested: Vec<Vec<Target>>) -> Self {
+        match self {
+            AnyObject::Program(mut o) => {
+                o.content.targets = targets;
+                o.content.nested_targets = nested;
+                AnyObject::Program(o)
+            }
+            AnyObject::Event(mut o) => {
+                o.content.targets = targets;
+                o.content.nested_targets = nested;
+                AnyObject::Event(o)
+            }
+            other => other,
         }
     }
 
@@ -91,32 +114,16 @@ pub struct Notification {
     /// The object it happened to, plus its `objectType` discriminator.
     #[serde(flatten)]
     pub object: AnyObject,
-    /// The targets that caused this notification to be delivered.
-    ///
-    /// Subject to the same target hiding as a read: a subscriber only ever sees the targets it was
-    /// granted, never the full set on the object.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "super::null_as_default"
-    )]
-    pub targets: Vec<Target>,
 }
 
 impl Notification {
     /// Build a notification.
+    ///
+    /// No envelope `targets`: 1.1.0 removed the field, and the object carries the targets its
+    /// recipient may see `[CL API-08]`. A peer that still sends one is read (the schema allows
+    /// additional properties) and ignored.
     pub fn new(operation: Operation, object: AnyObject) -> Self {
-        Self {
-            operation,
-            object,
-            targets: Vec::new(),
-        }
-    }
-
-    /// Restrict the visible targets.
-    pub fn with_targets(mut self, targets: Vec<Target>) -> Self {
-        self.targets = targets;
-        self
+        Self { operation, object }
     }
 }
 

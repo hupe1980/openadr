@@ -1,15 +1,13 @@
 //! The VEN runtime: registration, event synchronisation, a maintained timeline, and reporting.
 //!
-//! The [`client`](crate::client) module is the transport; this is the loop a real VEN runs on top
-//! of it. Everything a VEN must do that is not business logic lives here, and nothing that *is*
-//! business logic does: what the load actually does with a price and what a meter reads are the
-//! user's, and they arrive through [`Meter`].
+//! Built on the [`client`](crate::client) transport. Business logic stays with the user: meter
+//! readings arrive through [`Meter`], and acting on the schedule is the caller's.
 //!
 //! ```no_run
 //! use openadr::ven::{VenConfig, VenRuntime};
 //! use openadr::client::{Client, VirtualEndNode};
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let client = Client::<VirtualEndNode>::builder("https://vtn.example.com/openadr3/3.1.0")?
+//! let client = Client::<VirtualEndNode>::builder("https://vtn.example.com/openadr3/1.1.0")?
 //!     .bearer_token("…")
 //!     .build()?;
 //!
@@ -27,27 +25,17 @@
 //! # }
 //! ```
 //!
-//! ## Why polling
+//! ## Polling and push
 //!
-//! Because it is what deployments do. A VEN inside a residential appliance cannot receive an
-//! inbound `POST`, an MQTT session is a connection it may not be able to hold, and every profile
-//! surveyed — Dutch grid-aware charging, Belgian NetFlex, Californian price servers — polls. So the
-//! loop is a poll, and it is a *conditional* one: [`VenRuntime::sync`] carries the previous `ETag`
-//! and a cycle in which nothing changed costs a `304` with no body.
+//! The loop polls, conditionally: [`VenRuntime::sync`] sends the previous `ETag`, so an unchanged
+//! cycle costs a `304`. Push is only a hint on top: [`MqttPush`] calls [`Waker::wake`], which
+//! shortens the wait in [`VenRuntime::wait_for_work`]; the payload is never read.
 //!
-//! Push is an optimisation on top and not a replacement: a VEN told about a change still has to
-//! `GET` the object, and a VEN that hears nothing must not conclude that nothing happened. So it is
-//! present, and it is present as a *hint*: [`MqttPush`] subscribes to the VEN's own topics and calls
-//! [`Waker::wake`], which shortens the wait in [`VenRuntime::wait_for_work`]. The payload is never
-//! read. What a broker can do to a VEN here is make it sync sooner than it needed to.
+//! ## State
 //!
-//! ## What the runtime holds
-//!
-//! One [`Timeline`] per programme, rebuilt on every change, plus the report
-//! schedule each event's descriptors imply. Both are derived — they are never the source of truth,
-//! which is the VTN — so losing them costs one sync and nothing else. What is *not* derivable is
-//! which reports have already been sent, and that is the one piece of state
-//! [`VenRuntime::exported_state`] hands out for a VEN that persists across restarts.
+//! One [`Timeline`] per programme plus each event's report schedule, both derived from the VTN and
+//! rebuilt on change. The only non-derivable state is which reports were already sent, exported by
+//! [`VenRuntime::exported_state`] for persistence across restarts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -57,13 +45,13 @@ use async_trait::async_trait;
 
 use crate::client::{Client, ClientError, Query, VirtualEndNode};
 use crate::core::{
-    Clock, IntervalExpander, ReportSchedule, ScheduleOptions, Segment, SystemClock, Timeline,
+    Clock, Decision, ExceptionState, Exceptions, IntervalExpander, ReportSchedule, ScheduleOptions,
+    Segment, StartJitter, SystemClock, Timeline,
 };
 use crate::model::{
-    ClientName, Duration, Event, Interval, ObjectId, PayloadType, Program, ProgramName, Report,
+    ClientName, Event, Interval, ObjectId, PayloadType, Program, ProgramName, Report,
     ReportPayloadDescriptor, ReportRequest, ReportResource, Resource, ResourceName,
-    ResourceRequest, Target, Timestamp, Unit, Ven, VenName, VenRequest, VenResourceRequest,
-    VenVenRequest,
+    ResourceRequest, Timestamp, Unit, Ven, VenName, VenRequest,
 };
 
 #[cfg(feature = "mqtt")]
@@ -72,7 +60,15 @@ mod push;
 
 #[cfg(feature = "mqtt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
-pub use push::{MqttPush, MqttPushConfig};
+pub use push::{MqttPush, MqttPushConfig, MqttUpload};
+
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+mod ws;
+
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use ws::WebSocketPush;
 
 /// Why the runtime could not do something.
 #[derive(Debug, thiserror::Error)]
@@ -85,10 +81,7 @@ pub enum VenError {
     NotRegistered,
     /// The VTN's clock and this one disagree by more than the configured tolerance.
     ///
-    /// Fatal on purpose. Every interval in OpenADR is an absolute instant, so a VEN whose clock is
-    /// wrong curtails at the wrong time — and does so confidently, reporting compliance it did not
-    /// achieve. Fluvius' NetFlex profile requires drift within five seconds for exactly this
-    /// reason.
+    /// Fatal: intervals are absolute instants, so a wrong clock acts at the wrong time.
     #[error(
         "the VTN's clock is {skew_seconds}s away from ours, which exceeds the {tolerance}s tolerance"
     )]
@@ -115,16 +108,9 @@ pub struct VenConfig {
     pub client_name: ClientName,
     /// Resources to make sure exist under this VEN.
     ///
-    /// Reconciled on [`VenRuntime::register`]: missing ones are created, existing ones are left
-    /// alone, and extra ones are *not* deleted — another operator may have created them, and a
-    /// runtime that removes what it did not put there is a runtime nobody can share a VEN with.
+    /// Reconciled on [`VenRuntime::register`]: missing ones are created; extra ones are not
+    /// deleted, since someone else may own them.
     pub resources: Vec<ResourceName>,
-    /// Targets to name on programme and event reads.
-    ///
-    /// Object privacy makes this load-bearing rather than a filter: a VEN that names no targets
-    /// sees only untargeted objects `[Def §Object Privacy]`. Whatever business logic granted this
-    /// VEN belongs here.
-    pub targets: Vec<Target>,
     /// Only follow these programmes. Empty means every programme the VEN can see.
     pub programs: Vec<ProgramName>,
     /// How long a quiet cycle waits before polling again.
@@ -133,19 +119,15 @@ pub struct VenConfig {
     pub max_clock_skew: StdDuration,
     /// Seed for `randomizeStart`.
     ///
-    /// The offset is derived from this and the interval's identity rather than drawn fresh, so a
-    /// VEN that restarts mid-event resumes with the same offset instead of jumping. A fleet
-    /// deployed from one image must give each unit a different seed, or they will all randomize
-    /// identically and the randomization will have achieved nothing.
+    /// The offset is derived from this and the event's identity, so it is stable across restarts.
+    /// Give each unit in a fleet a different seed, or they all randomize identically.
     pub randomization_seed: u64,
     /// The reading of the ambiguous corners of §7.5.
     pub schedule: ScheduleOptions,
     /// How far back a cycle looks for reports it owes.
     ///
-    /// A report stays on offer until it is filed, so this only has to cover downtime: a VEN that
-    /// was away for an hour still owes the reports that fell due while it was. It is not a licence
-    /// to refile — [`VenState::reported`] is what stops that, and persisting it across a restart is
-    /// what stops a restarted VEN sending a day of duplicates into somebody's settlement data.
+    /// Only needs to cover downtime. Duplicates are prevented by [`VenState::reported`], which
+    /// should be persisted across restarts.
     pub report_catchup: StdDuration,
 }
 
@@ -158,7 +140,6 @@ impl VenConfig {
             ven_name,
             client_name,
             resources: Vec::new(),
-            targets: Vec::new(),
             programs: Vec::new(),
             poll_interval: StdDuration::from_secs(60),
             max_clock_skew: StdDuration::from_secs(30),
@@ -171,12 +152,6 @@ impl VenConfig {
     /// Register these resources.
     pub fn with_resources(mut self, names: impl IntoIterator<Item = ResourceName>) -> Self {
         self.resources = names.into_iter().collect();
-        self
-    }
-
-    /// Name these targets when reading programmes and events.
-    pub fn with_targets(mut self, targets: impl IntoIterator<Item = Target>) -> Self {
-        self.targets = targets.into_iter().collect();
         self
     }
 
@@ -220,16 +195,23 @@ pub struct DueReport {
     pub sequence: u64,
     /// What to measure.
     pub payload_type: PayloadType,
+    /// The descriptor's `payloadLabel` `[CL API-17]`, used as the payloads' `type` (see
+    /// [`DueReport::wire_type`]). A meter may ignore it: payloads typed as
+    /// [`payload_type`](Self::payload_type) are relabelled before filing.
+    pub payload_label: Option<String>,
+    /// Set when the descriptor reports by exception `[CL API-13]`.
+    ///
+    /// The report is then offered every cycle and filed only when a condition or the heartbeat
+    /// fires. A meter need not look at it.
+    pub exceptions: Option<Exceptions>,
     /// How to measure it, if the descriptor said.
     pub reading_type: Option<crate::model::ReadingType>,
     /// The unit, if the descriptor said.
     pub units: Option<Unit>,
     /// Report one aggregated series rather than one per resource `[UG §7.7]`.
     ///
-    /// A [`Meter`] may ignore this and return one series per resource: the runtime sums them and
-    /// names the result `AGGREGATED_REPORT`. Return a single series already carrying that name to
-    /// aggregate it yourself, which a deployment must whenever the sum is not a sum of the numbers
-    /// the VEN holds.
+    /// A [`Meter`] may ignore this: the runtime sums per-resource series into
+    /// `AGGREGATED_REPORT`. Return a single series with that name to aggregate yourself.
     pub aggregate: bool,
     /// The interval ids to quote, empty when the VEN chooses its own.
     pub interval_ids: Vec<i32>,
@@ -240,6 +222,15 @@ pub struct DueReport {
 }
 
 impl DueReport {
+    /// The `type` to put on this report's payloads: the descriptor's `payloadLabel` when it has
+    /// one, else its `payloadType` `[CL API-17]`.
+    pub fn wire_type(&self) -> PayloadType {
+        self.payload_label
+            .as_deref()
+            .and_then(|label| PayloadType::new(label).ok())
+            .unwrap_or_else(|| self.payload_type.clone())
+    }
+
     /// The key under which this report is remembered as sent.
     fn key(&self) -> (ObjectId, usize, u64) {
         (self.event_id.clone(), self.descriptor, self.sequence)
@@ -248,22 +239,19 @@ impl DueReport {
 
 /// Where a report's numbers come from.
 ///
-/// The one thing the runtime cannot supply: what a meter read is business logic, and every
-/// deployment's is different. Implement this and the runtime handles the rest — when a report is
-/// due, which intervals it covers, and not sending the same one twice.
+/// The runtime handles timing, coverage and de-duplication; this supplies the readings.
 #[async_trait]
 pub trait Meter: Send + Sync + 'static {
     /// Produce the resource series for one due report.
     ///
-    /// Returning an empty vector skips the report *without* marking it sent, so a meter that is
-    /// briefly unavailable gets asked again on the next cycle rather than losing the window.
+    /// An empty vector skips the report without marking it sent, so it is offered again next
+    /// cycle.
     async fn read(&self, due: &DueReport) -> Result<Vec<ReportResource>, VenError>;
 }
 
 /// A meter with nothing to say.
 ///
-/// The default, and the right one for a VEN that only follows prices: it reports nothing, which is
-/// what a `reportDescriptor`-free programme asks for anyway.
+/// The default, for a VEN that only follows a schedule and files no reports.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoMeter;
 
@@ -271,6 +259,34 @@ pub struct NoMeter;
 impl Meter for NoMeter {
     async fn read(&self, _due: &DueReport) -> Result<Vec<ReportResource>, VenError> {
         Ok(Vec::new())
+    }
+}
+
+/// A report [`VenRuntime::submit_due_reports`] filed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FiledReport {
+    /// Created over REST: the VTN's object, with its id.
+    Created(Report),
+    /// Published over MQTT `[Def §MQTT Upstream]` and acknowledged by the broker. There is no id,
+    /// and a refusal by the VTN is not visible.
+    Uploaded(ReportRequest),
+}
+
+impl FiledReport {
+    /// The VTN's id for the report, when it said one.
+    pub fn id(&self) -> Option<&ObjectId> {
+        match self {
+            FiledReport::Created(report) => Some(&report.id),
+            FiledReport::Uploaded(_) => None,
+        }
+    }
+
+    /// What was filed.
+    pub fn request(&self) -> &ReportRequest {
+        match self {
+            FiledReport::Created(report) => &report.content,
+            FiledReport::Uploaded(request) => request,
+        }
     }
 }
 
@@ -296,9 +312,8 @@ impl SyncOutcome {
 
 /// The part of a VEN's state that a restart would otherwise lose.
 ///
-/// Everything else — the events, the timeline, the schedule — is re-derived from the VTN on the
-/// next sync and is not worth persisting. This is not: a report already filed and filed again is a
-/// duplicate in the utility's settlement data.
+/// Everything else is re-derived from the VTN on the next sync. Persist this to avoid refiling
+/// reports after a restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenState {
@@ -318,10 +333,7 @@ pub struct VenRuntime<M = NoMeter> {
     inner: RwLock<Inner>,
     /// Shortens the next wait when something tells the VEN not to bother sleeping.
     ///
-    /// `Notify` and not a channel because the signal carries nothing and needs no queue: the
-    /// question a hint answers is "is it worth syncing now", and two hints are the same hint. It
-    /// does hold one permit, so a hint that arrives *during* a sync is not lost — which matters,
-    /// because that is exactly when a notification about the write you are reading turns up.
+    /// `Notify` holds one permit, so a hint arriving mid-sync is kept and repeated hints collapse.
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -330,25 +342,27 @@ struct Inner {
     ven_id: Option<ObjectId>,
     /// The resources this VEN means to have.
     ///
-    /// Seeded from [`VenConfig::resources`] and extendable at runtime through
-    /// [`VenRuntime::add_resource`]. It is state rather than configuration because a gateway
-    /// discovers appliances while it runs, which is the case [`VenRuntime::sync_resources`]
-    /// documented and — until this moved — could not reach: the configuration is consumed at
-    /// construction, so there was no way to name a resource the runtime did not start with
-    /// (D-144).
+    /// Seeded from [`VenConfig::resources`]; grows through [`VenRuntime::add_resource`].
     desired: Vec<ResourceName>,
     resources: BTreeMap<ResourceName, ObjectId>,
     events_etag: Option<String>,
     events: BTreeMap<ObjectId, Event>,
-    /// The instant each event's `0001-01-01` sentinel resolves to: when this version of it was
-    /// first read. See [`Timeline::build_with`] — re-resolving it on a rebuild slides a "do it
-    /// now" event forward for ever.
+    /// The instant each event's `0001-01-01` start resolves to: when this version was first read.
+    /// Fixed so that rebuilds do not slide a "now" event forward (see [`Timeline::build_with`]).
     anchors: BTreeMap<ObjectId, Timestamp>,
     programs: BTreeMap<ObjectId, Program>,
     timelines: BTreeMap<ObjectId, Timeline>,
     /// When the timelines were last built, which is what makes them expire.
     built_at: Option<Timestamp>,
     reported: BTreeSet<(ObjectId, usize, u64)>,
+    /// What each resource last reported for each conditioned descriptor, which every condition is
+    /// measured from. Not persisted: after a restart the first reading is a fresh baseline.
+    exceptions: BTreeMap<(ObjectId, usize, ResourceName), ExceptionState>,
+    /// How many reports each conditioned descriptor has filed, which numbers the next.
+    exception_counts: BTreeMap<(ObjectId, usize), u64>,
+    /// Files reports over MQTT instead of REST, once installed.
+    #[cfg(feature = "mqtt")]
+    uploader: Option<Arc<MqttUpload>>,
 }
 
 impl Inner {
@@ -359,10 +373,8 @@ impl Inner {
 
     /// Whether the timelines no longer reach far enough ahead to act on.
     ///
-    /// They are built over a fixed horizon from the instant of the last build, so a schedule that
-    /// simply never changes — a tariff looping for ever is the ordinary case, and a VTN answers
-    /// every poll for one with a `304` — would otherwise run off the end of that horizon and leave
-    /// the VEN with nothing in force, silently.
+    /// Timelines cover a fixed horizon from the last build, so an unchanging schedule (every poll
+    /// a `304`) still needs periodic rebuilds.
     fn timelines_are_stale(&self, now: Timestamp) -> bool {
         match self.built_at {
             None => !self.events.is_empty(),
@@ -371,33 +383,30 @@ impl Inner {
     }
 
     /// Rebuild every programme's timeline against the current anchors.
-    fn rebuild_timelines(&mut self, now: Timestamp, poll_interval: StdDuration) {
-        self.timelines = build_timelines(&self.events, &self.anchors, now, poll_interval);
+    fn rebuild_timelines(&mut self, now: Timestamp, config: &VenConfig) {
+        self.timelines = build_timelines(
+            &self.events,
+            &self.anchors,
+            now,
+            config.poll_interval,
+            config.randomization_seed,
+        );
         self.built_at = Some(now);
     }
 }
 
 /// Shortens a VEN's next wait.
 ///
-/// The whole of the push story in this crate, deliberately. A notification says *something
-/// changed*, and a VEN told that still has to `GET` the object — so the useful content of a push
-/// message is its arrival, not its body. Acting on the body would mean trusting a broker, or a
-/// callback endpoint, with a dispatch instruction that the VTN is the only authority on; waking and
-/// re-reading costs one conditional `GET`, which is a `304` when the hint was spurious.
-///
-/// That also makes a push source unable to do harm: the worst a compromised or misconfigured one
-/// achieves is a VEN that polls more often than it needs to.
-///
-/// Cheap to clone, and safe to call from anywhere.
+/// Push sources only wake the VEN, which then re-reads from the VTN; message bodies are never
+/// trusted, so a bad push source can at worst cause extra polls. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Waker(Arc<tokio::sync::Notify>);
 
 impl Waker {
     /// Cut the current wait short.
     ///
-    /// One permit is stored if nobody is waiting, so a hint that arrives mid-sync is honoured on
-    /// the next wait rather than lost. Further hints before that wait collapse into it, which is
-    /// right: two "something changed" signals are one sync.
+    /// If nobody is waiting, one permit is stored for the next wait; further hints collapse into
+    /// it.
     pub fn wake(&self) {
         self.0.notify_one();
     }
@@ -468,16 +477,13 @@ impl<M: Meter> VenRuntime<M> {
         self.clock.now()
     }
 
-    /// The registered VEN object's id, once [`VenRuntime::register`] has run.
-    /// The client this runtime talks to.
-    ///
-    /// For wiring something alongside the loop — a push subscriber, a second reader — onto the same
-    /// credentials and base URL rather than a second configuration of them.
+    /// The client this runtime talks to, for wiring a push subscriber or similar onto the same
+    /// credentials.
     pub fn client(&self) -> &Client<VirtualEndNode> {
         &self.client
     }
 
-    /// The VEN object's id, once registered.
+    /// The VEN object's id, once [`VenRuntime::register`] has run.
     pub fn ven_id(&self) -> Option<ObjectId> {
         self.read().ven_id.clone()
     }
@@ -486,13 +492,8 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Make sure this VEN and its resources exist at the VTN.
     ///
-    /// Idempotent, and deliberately so: a VEN restarts, and re-registering must not create a second
-    /// object or fail because the first one exists. The VEN object is found by name — the
-    /// specification requires `venName` to be unique within a VTN — and created only if absent.
-    ///
-    /// Targets are never written here. Only business logic may grant them `[Def §Object Privacy]`,
-    /// and `VEN_VEN_REQUEST` has no `targets` member to write them with, so a VEN that tried could
-    /// not express it.
+    /// Idempotent: the VEN is looked up by its unique `venName` and created only if absent.
+    /// Targets are never written; only business logic grants them `[Def §Object Privacy]`.
     pub async fn register(&self) -> Result<Ven, VenError> {
         self.check_clock().await?;
 
@@ -509,10 +510,7 @@ impl<M: Meter> VenRuntime<M> {
             None => {
                 self.client
                     .vens()
-                    .create(&VenRequest::Ven(VenVenRequest {
-                        ven_name: self.config.ven_name.clone(),
-                        attributes: None,
-                    }))
+                    .create(&VenRequest::new(self.config.ven_name.clone()))
                     .await?
             }
         };
@@ -524,11 +522,7 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Add a resource this VEN should have, and create it at the VTN if it is missing.
     ///
-    /// For a gateway that discovers an appliance behind it after it has already registered — the
-    /// case [`VenRuntime::sync_resources`] was written for and, until the wanted set moved out of
-    /// the immutable configuration, could not express (D-144).
-    ///
-    /// Idempotent: naming one that already exists reconciles and changes nothing.
+    /// For a gateway that discovers appliances after registering. Idempotent.
     pub async fn add_resource(&self, name: ResourceName) -> Result<(), VenError> {
         {
             let mut inner = self.write();
@@ -541,8 +535,8 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Re-run resource reconciliation without re-reading the VEN object.
     ///
-    /// Creates any wanted resource the VTN does not have — after a restart, or after business logic
-    /// removed one. [`VenRuntime::add_resource`] is how the wanted set grows.
+    /// Creates any wanted resource the VTN lacks. [`VenRuntime::add_resource`] grows the wanted
+    /// set.
     pub async fn sync_resources(&self) -> Result<(), VenError> {
         let ven_id = self.read().ven_id.clone().ok_or(VenError::NotRegistered)?;
         self.reconcile_resources(&ven_id).await
@@ -576,13 +570,8 @@ impl<M: Meter> VenRuntime<M> {
             let created = self
                 .client
                 .resources()
-                .create(&ResourceRequest::Ven(VenResourceRequest {
-                    resource_name: name.clone(),
-                    // 3.1.0 wanted the parent id in the body and 3.1.1 removed it. Sending it is
-                    // accepted by both; omitting it is refused by the first.
-                    ven_id: Some(ven_id.clone()),
-                    attributes: None,
-                }))
+                // No `venID`: the VTN writes it, and a VEN that names it is refused `[CL API-02]`.
+                .create(&ResourceRequest::new(name.clone()))
                 .await?;
             by_name.insert(name.clone(), created.id);
         }
@@ -594,11 +583,8 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Re-read the schedule, conditionally.
     ///
-    /// One `GET /events` carrying the previous `ETag`. A cycle in which nothing changed is a `304`
-    /// with no body, which is the whole reason a VEN can poll a 48-hour window every minute without
-    /// anybody minding.
-    ///
-    /// Rebuilds the timelines when — and only when — something moved.
+    /// One `GET /events` with the previous `ETag`; an unchanged cycle is a `304`. Rebuilds the
+    /// timelines when something changed or they are about to run out.
     pub async fn sync(&self) -> Result<SyncOutcome, VenError> {
         let etag = self.read().events_etag.clone();
         let query = self.event_query();
@@ -609,28 +595,18 @@ impl<M: Meter> VenRuntime<M> {
             .list_if_changed(&query, etag.as_deref())
             .await?
         else {
-            // Nothing at the VTN moved. The timelines still age: they reach a fixed distance ahead
-            // of the instant they were built at, and a schedule that never changes answers every
-            // poll with a `304` for as long as it runs.
+            // Nothing changed, but the timelines' horizon still ages.
             let now = self.clock.now();
             let mut inner = self.write();
             if inner.timelines_are_stale(now) {
-                inner.rebuild_timelines(now, self.config.poll_interval);
+                inner.rebuild_timelines(now, &self.config);
             }
             return Ok(SyncOutcome::default());
         };
 
-        // `list_if_changed` reads one page. A VEN following more events than fit in one needs the
-        // whole set, and the tag is only meaningful for the page it came from — so the tag is kept
-        // when one page was enough and dropped when it was not.
-        //
-        // "Was that page full?" is only answerable because [`VenRuntime::event_query`] *named* the
-        // limit. The schema caps `limit` and gives it no default `[API /events limit]`, so a VTN
-        // sent none may answer with a page of any size it likes; comparing an unrequested page's
-        // length against this crate's own default would read a peer that pages at twenty as a VTN
-        // with twenty events, and the VEN would follow a truncated schedule with nothing anywhere
-        // reporting an error.
-        let full_page = page.value.len() >= crate::model::MAX_PAGE_LIMIT;
+        // `list_if_changed` reads one page. If there may be more (a `next` link `[CL API-16]`, or
+        // a full page), read them all and drop the `ETag`, which only covers the first page.
+        let full_page = page.more || page.value.len() >= crate::model::MAX_PAGE_LIMIT;
         let events: Vec<Event> = if full_page {
             self.client.events().list_all(&query).await?
         } else {
@@ -664,32 +640,29 @@ impl<M: Meter> VenRuntime<M> {
 
         let now = self.clock.now();
         if outcome.changed {
-            // Anchor every event this cycle brought or changed. An event whose timing is unchanged
-            // keeps the instant it was first read, so its `0001-01-01` start stays where it was.
+            // Anchor new and changed events; unchanged ones keep their first-read anchor.
             for id in outcome.added.iter().chain(&outcome.updated) {
                 inner.anchors.insert(id.clone(), now);
             }
             inner.events = incoming;
             let live: BTreeSet<ObjectId> = inner.events.keys().cloned().collect();
             inner.anchors.retain(|id, _| live.contains(id));
-            inner.rebuild_timelines(now, self.config.poll_interval);
-            // A cancelled event's reports are moot; forgetting them keeps the persisted state from
-            // growing for the lifetime of the VEN.
+            inner.rebuild_timelines(now, &self.config);
+            // Forget a cancelled event's reports so persisted state does not grow unbounded.
             for id in &outcome.removed {
                 inner.reported.retain(|(event, _, _)| event != id);
             }
         } else if inner.timelines_are_stale(now) {
-            inner.rebuild_timelines(now, self.config.poll_interval);
+            inner.rebuild_timelines(now, &self.config);
         }
         Ok(outcome)
     }
 
     /// Re-read the programmes this VEN follows.
     ///
-    /// Separate from [`VenRuntime::sync`] because programmes change far less often than events do,
-    /// and a VEN polling its schedule every minute has no reason to re-read the tariff with it.
+    /// Separate from [`VenRuntime::sync`] because programmes change far less often than events.
     pub async fn sync_programs(&self) -> Result<Vec<Program>, VenError> {
-        let mut query = Query::new().targets(&self.config.targets);
+        let mut query = Query::new();
         if let [only] = self.config.programs.as_slice() {
             query = query.program_name(only);
         }
@@ -704,13 +677,9 @@ impl<M: Meter> VenRuntime<M> {
     }
 
     fn event_query(&self) -> Query {
-        // The limit is named rather than left to the VTN. See `sync`: the page's length is only
-        // evidence about the collection if the reader chose the page size.
-        let mut query = Query::new()
-            .targets(&self.config.targets)
-            .limit(crate::model::MAX_PAGE_LIMIT);
-        // Events whose intervals have all elapsed are not worth carrying: the VTN can drop them
-        // inside the query, which is cheaper than transferring them to be ignored here.
+        // No `targets`: the grant already decides what this VEN sees `[Def §Object Privacy]`.
+        let mut query = Query::new().limit(crate::model::MAX_PAGE_LIMIT);
+        // Let the VTN drop events whose intervals have all elapsed.
         query = query.active(true);
         if self.config.programs.len() == 1
             && let Some((id, _)) = self
@@ -738,10 +707,8 @@ impl<M: Meter> VenRuntime<M> {
 
     /// What is in force at an instant, across every programme.
     ///
-    /// Priority resolves overlaps *within* a programme, which is what the specification defines. A
-    /// VEN enrolled in two programmes at once holds two schedules and the choice between them is
-    /// its own; this returns the highest-priority segment across both, and
-    /// [`VenRuntime::active_segments`] returns them all for a VEN that would rather decide.
+    /// The specification only resolves overlaps within a programme; across programmes this returns
+    /// the highest-priority segment. [`VenRuntime::active_segments`] returns them all.
     pub fn active_at(&self, at: Timestamp) -> Option<Segment> {
         self.active_segments(at).into_iter().min_by(|a, b| {
             a.priority
@@ -757,7 +724,6 @@ impl<M: Meter> VenRuntime<M> {
             .timelines
             .values()
             .filter_map(|t| t.at(at).cloned())
-            .map(|segment| self.randomized(segment))
             .collect()
     }
 
@@ -773,15 +739,7 @@ impl<M: Meter> VenRuntime<M> {
 
     /// How long to sleep: until the schedule moves, or until the next poll, whichever is sooner.
     ///
-    /// Bounded by the poll interval rather than by the next change alone, because a VEN that slept
-    /// until its own next transition would never learn about an event created in the meantime.
-    ///
-    /// Measured to the nanosecond, not to the second. Truncating both instants to whole seconds
-    /// before subtracting gets the answer wrong in both directions and neither is benign: a
-    /// transition 1 ms away rounds to a wait of zero, and the loop then spins through real HTTP
-    /// syncs until the second turns over; a transition 999 ms away also rounds to a whole second,
-    /// and the VEN curtails a second late. Both are invisible in a test whose fixtures land on
-    /// whole seconds, which is every fixture in this crate (D-122).
+    /// Measured to the nanosecond: rounding to whole seconds would either spin or act late.
     pub fn time_to_next_wakeup(&self) -> StdDuration {
         let now = self.clock.now();
         let until_change = self.next_change(now).map(|t| {
@@ -796,13 +754,7 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Sleep until there is something to do.
     ///
-    /// [`VenRuntime::time_to_next_wakeup`] says how long that is *if nothing interrupts*; this is
-    /// that sleep raced against a [`Waker`]. It is what a loop should await, and a loop that awaits
-    /// the bare sleep instead simply never notices a hint.
-    ///
-    /// A hint is not information. It shortens a wait that would have happened anyway, so a VEN with
-    /// no push source behaves exactly as it did, and one whose push source is wrong, silent or
-    /// hostile still syncs on its poll interval and still learns the truth from the VTN.
+    /// Sleeps for [`VenRuntime::time_to_next_wakeup`], ending early if a [`Waker`] fires.
     pub async fn wait_for_work(&self) {
         let delay = self.time_to_next_wakeup();
         tokio::select! {
@@ -813,51 +765,21 @@ impl<M: Meter> VenRuntime<M> {
 
     /// A handle that shortens the next [`VenRuntime::wait_for_work`].
     ///
-    /// Hand one to anything that learns about a change sooner than the poll interval would — an
-    /// MQTT subscriber ([`MqttPush`]), a webhook endpoint of your own, a button on the front panel.
+    /// For anything that learns of changes sooner than the poll would, such as [`MqttPush`].
     pub fn waker(&self) -> Waker {
         Waker(self.wake.clone())
-    }
-
-    /// Apply `randomizeStart` to a segment.
-    ///
-    /// Derived from the seed and the segment's identity, never drawn: a VEN that restarted
-    /// mid-event and re-randomized would jump, which is worse than not randomizing at all. The
-    /// specification puts this on the VEN — a VTN that applied it would defeat the purpose, which
-    /// is that a fleet does not all switch on the same second.
-    fn randomized(&self, mut segment: Segment) -> Segment {
-        let Some(window) = segment.randomize_start.as_ref().and_then(Duration::as_secs) else {
-            return segment;
-        };
-        if window <= 0 {
-            return segment;
-        }
-        let offset = deterministic_offset(
-            self.config.randomization_seed,
-            segment.event_id.as_str(),
-            segment.interval_id,
-            window,
-        );
-        if let Ok(start) = segment.start.checked_add_seconds(offset) {
-            segment.start = start;
-        }
-        segment
     }
 
     // -- reporting ---------------------------------------------------------
 
     /// The reports that are due now and have not been filed.
     ///
-    /// Pure: it reads the synchronised events and the runtime's memory of what it has sent, and
-    /// touches neither the network nor that memory. [`VenRuntime::submit_due_reports`] is the one
-    /// that acts.
+    /// Pure: no network access and no state change. [`VenRuntime::submit_due_reports`] files them.
     pub fn due_reports(&self, at: Timestamp) -> Vec<DueReport> {
         let inner = self.read();
         let mut due = Vec::new();
 
-        // How far back to look. A report is offered again on every cycle until it is filed, so the
-        // window only has to cover downtime: a VEN that comes back after an outage still owes the
-        // reports that fell due while it was away.
+        // How far back to look; only needs to cover downtime.
         let from = at
             .checked_sub(StdDuration::from_secs(self.config.report_catchup.as_secs()))
             .unwrap_or(Timestamp::MIN);
@@ -866,16 +788,61 @@ impl<M: Meter> VenRuntime<M> {
             let Some(descriptors) = event.content.report_descriptors.as_ref() else {
                 continue;
             };
-            // The event's own anchor, for the same reason the timeline uses one: a report schedule
-            // computed against a sliding `0001-01-01` would owe its first report again on every
-            // cycle, for ever.
+            // The event's own anchor, so a `0001-01-01` start does not slide.
             let expander = inner.expander(&event.id, at);
             let Ok(sequence) = expander.sequence(&event.content) else {
-                // An event that cannot be placed in time cannot be reported on either, and one
-                // malformed event must not stop the others being reported.
+                // Skip a malformed event without blocking the others.
                 continue;
             };
             for (index, descriptor) in descriptors.iter().enumerate() {
+                // Reporting by exception replaces the schedule. The heartbeat counts intervals,
+                // so it needs an interval's length.
+                let period_secs = sequence
+                    .declared()
+                    .first()
+                    .and_then(|first| Some(first.end?.as_second() - first.start.as_second()));
+                match Exceptions::for_descriptor(descriptor, period_secs) {
+                    Ok(Some(rule)) => {
+                        // Probed only while the event runs.
+                        let ends = sequence.lifespan_end().or_else(|| {
+                            (!sequence.repeats())
+                                .then(|| sequence.declared().last().and_then(|i| i.end))
+                                .flatten()
+                        });
+                        let running = sequence.start() <= at && ends.is_none_or(|end| at < end);
+                        if running {
+                            due.push(DueReport {
+                                event_id: event.id.clone(),
+                                program_id: event.content.program_id.clone(),
+                                descriptor: index,
+                                sequence: inner
+                                    .exception_counts
+                                    .get(&(event.id.clone(), index))
+                                    .copied()
+                                    .unwrap_or(0),
+                                payload_type: descriptor.payload_type.clone(),
+                                payload_label: descriptor.payload_label.clone(),
+                                exceptions: Some(rule),
+                                reading_type: descriptor.reading_type.clone(),
+                                units: descriptor.units.clone(),
+                                aggregate: descriptor.aggregate,
+                                interval_ids: Vec::new(),
+                                covers_from: period_secs
+                                    .and_then(|secs| at.checked_add_seconds(-secs).ok())
+                                    .unwrap_or(at),
+                                covers_to: Some(at),
+                            });
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Do not guess at conditions the VTN should have refused.
+                        tracing::warn!(event = %event.id, descriptor = index, error = %e,
+                            "report conditions this VEN cannot evaluate; descriptor skipped");
+                        continue;
+                    }
+                }
                 let schedule = ReportSchedule::compute_with(
                     descriptor,
                     &sequence,
@@ -890,6 +857,8 @@ impl<M: Meter> VenRuntime<M> {
                         descriptor: index,
                         sequence: report.sequence,
                         payload_type: descriptor.payload_type.clone(),
+                        payload_label: descriptor.payload_label.clone(),
+                        exceptions: None,
                         reading_type: descriptor.reading_type.clone(),
                         units: descriptor.units.clone(),
                         aggregate: descriptor.aggregate,
@@ -908,11 +877,13 @@ impl<M: Meter> VenRuntime<M> {
 
     /// File every due report the meter can answer.
     ///
-    /// A report the meter declines to fill in is left due rather than marked sent, so a meter that
-    /// was briefly unavailable gets asked again next cycle instead of losing the window. A report
-    /// the VTN accepts is remembered, because filing one twice is a duplicate in somebody's
-    /// settlement data.
-    pub async fn submit_due_reports(&self) -> Result<Vec<Report>, VenError> {
+    /// A report the meter returns empty stays due; a filed report is remembered so it is never
+    /// filed twice.
+    ///
+    /// # Errors
+    ///
+    /// The first meter, aggregation or filing failure; reports filed before it stay recorded.
+    pub async fn submit_due_reports(&self) -> Result<Vec<FiledReport>, VenError> {
         let now = self.clock.now();
         let mut filed = Vec::new();
         for due in self.due_reports(now) {
@@ -920,16 +891,35 @@ impl<M: Meter> VenRuntime<M> {
             if resources.is_empty() {
                 continue;
             }
-            // `[UG §7.7]`: a descriptor asking to aggregate is asking for **one** series named
-            // `AGGREGATED_REPORT`, and "aggregation means the data from a set of resources are
-            // summed". The arithmetic is the specification's, so it is the runtime's; what the
-            // meter owes is the readings. A meter that has already aggregated — because a sum
-            // across resources is not always a sum of the numbers a VEN can see — passes through
-            // untouched.
+            // `[UG §7.7]`: aggregation sums resources into one `AGGREGATED_REPORT` series. A
+            // meter that already aggregated passes through untouched.
             let resources = if due.aggregate {
                 crate::core::aggregate(resources).map_err(|e| VenError::Meter(e.to_string()))?
             } else {
                 resources
+            };
+            // Payloads must carry the descriptor's label `[CL API-17]`.
+            let resources = relabel(resources, &due.payload_type, &due.wire_type());
+            // By exception: file only when some resource's reading fires, then reset every
+            // resource's baseline.
+            let readings = match &due.exceptions {
+                Some(rule) => {
+                    let readings = latest_readings(&resources, &due.wire_type());
+                    let inner = self.read();
+                    let fire = readings.iter().any(|(name, value)| {
+                        let last = inner.exceptions.get(&(
+                            due.event_id.clone(),
+                            due.descriptor,
+                            name.clone(),
+                        ));
+                        rule.decide(last, *value, now) != Decision::Hold
+                    });
+                    if !fire {
+                        continue;
+                    }
+                    readings
+                }
+                None => Vec::new(),
             };
             let mut request = ReportRequest::new(
                 due.event_id.clone(),
@@ -938,34 +928,76 @@ impl<M: Meter> VenRuntime<M> {
             );
             request.report_name = Some(format!(
                 "{}-{}-{}",
-                due.payload_type.as_str(),
+                due.wire_type().as_str(),
                 due.descriptor,
                 due.sequence
             ));
-            // `[UG §7.6]`: "the values in payload with type of PRICE are simply numbers, and an
-            // accompanying payloadDescriptor supplies the units … necessary to fully interpret"
-            // them — and "reports contain payloadDescriptors".
-            //
-            // The runtime has all three parts already: the requesting `reportDescriptor` named the
-            // payload type, and optionally the reading type and the unit, and `DueReport` carries
-            // them. Filing without one sends a series of bare numbers whose unit is a guess, which
-            // is a thing this project's own conformance suite fails a peer for.
+            // `[UG §7.6]`: reports carry payloadDescriptors so values have units.
             let mut descriptor = ReportPayloadDescriptor::new(due.payload_type.clone());
             descriptor.reading_type = due.reading_type.clone();
             descriptor.units = due.units.clone();
+            // With a label, the payloads say the label and this descriptor says what it means.
+            descriptor.payload_label = due.payload_label.clone();
             request.payload_descriptors = Some(vec![descriptor]);
-            let report = self.client.reports().create(&request).await?;
-            self.write().reported.insert(due.key());
+            let report = self.file(request).await?;
+            {
+                let mut inner = self.write();
+                if due.exceptions.is_some() {
+                    for (name, value) in readings {
+                        inner.exceptions.insert(
+                            (due.event_id.clone(), due.descriptor, name),
+                            ExceptionState { value, at: now },
+                        );
+                    }
+                    *inner
+                        .exception_counts
+                        .entry((due.event_id.clone(), due.descriptor))
+                        .or_default() += 1;
+                } else {
+                    inner.reported.insert(due.key());
+                }
+            }
             filed.push(report);
         }
         Ok(filed)
     }
 
+    /// File one report: over MQTT when [`VenRuntime::upload_over`] installed an uploader, else
+    /// over REST.
+    async fn file(&self, request: ReportRequest) -> Result<FiledReport, VenError> {
+        #[cfg(feature = "mqtt")]
+        {
+            // Cloned out first: the lock guard must not live across the publish.
+            let uploader = self.read().uploader.clone();
+            if let Some(uploader) = uploader {
+                uploader.upload(&request).await?;
+                return Ok(FiledReport::Uploaded(request));
+            }
+        }
+        Ok(FiledReport::Created(
+            self.client.reports().create(&request).await?,
+        ))
+    }
+
+    /// File reports over the VTN's broker from now on `[Def §MQTT Upstream]`.
+    ///
+    /// ```no_run
+    /// # async fn run(ven: &openadr::ven::VenRuntime) -> Result<(), openadr::ven::VenError> {
+    /// // `None` on a VTN that takes no uploads: the runtime keeps using REST.
+    /// if let Some(upload) = openadr::ven::MqttUpload::connect(ven).await? {
+    ///     ven.upload_over(upload);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[cfg(feature = "mqtt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
+    pub fn upload_over(&self, upload: MqttUpload) {
+        self.write().uploader = Some(Arc::new(upload));
+    }
+
     /// Build the interval series a meter usually wants: one per covered interval, values supplied.
     ///
-    /// A convenience rather than a rule — a meter is free to build its own — but it gets the timing
-    /// right, which is the part that is easy to get wrong: report intervals quote the *event's*
-    /// interval ids so the VTN can correlate them `[UG §7.5]`.
+    /// Report intervals quote the event's interval ids so the VTN can correlate them `[UG §7.5]`.
     pub fn intervals_for(
         &self,
         due: &DueReport,
@@ -977,7 +1009,7 @@ impl<M: Meter> VenRuntime<M> {
                 Interval::new(
                     *id,
                     crate::std_shim::vec![crate::model::ValuesMap::new(
-                        due.payload_type.clone(),
+                        due.wire_type(),
                         values(*id),
                     )],
                 )
@@ -989,14 +1021,15 @@ impl<M: Meter> VenRuntime<M> {
 
     /// Compare this VEN's clock with the VTN's.
     ///
-    /// Every interval in OpenADR is an absolute instant, so a VEN whose clock is wrong acts at the
-    /// wrong time — and reports compliance it did not achieve, confidently. The VTN's `Date` header
-    /// is the only reference available over the protocol, and it is enough: the question is whether
-    /// the two are seconds apart, not milliseconds.
+    /// Uses the VTN's `Date` header and returns the skew in seconds (VTN minus local), or `0` when
+    /// the VTN sends no `Date`.
+    ///
+    /// # Errors
+    ///
+    /// [`VenError::ClockSkew`] beyond [`VenConfig::max_clock_skew`], or a request failure.
     pub async fn check_clock(&self) -> Result<i64, VenError> {
         let Some(server) = self.client.server_time().await? else {
-            // A VTN behind a proxy that strips `Date` cannot be checked, and refusing to run
-            // against one would be refusing to run against a correct deployment.
+            // A proxy may strip `Date`; that is not an error.
             return Ok(0);
         };
         let skew = server.as_second() - self.clock.now().as_second();
@@ -1019,6 +1052,45 @@ impl<M: Meter> VenRuntime<M> {
     }
 }
 
+/// Rename every payload typed `from` to `to`; nothing else is touched.
+fn relabel(
+    mut resources: Vec<ReportResource>,
+    from: &PayloadType,
+    to: &PayloadType,
+) -> Vec<ReportResource> {
+    if from != to {
+        resources
+            .iter_mut()
+            .flat_map(|r| r.intervals.iter_mut())
+            .flat_map(|i| i.payloads.iter_mut())
+            .filter(|p| p.value_type == *from)
+            .for_each(|p| p.value_type = to.clone());
+    }
+    resources
+}
+
+/// Each resource's latest numeric reading of `wire_type`: the first value of that payload in its
+/// last interval that carries one. A resource with none is not measured.
+fn latest_readings(
+    resources: &[ReportResource],
+    wire_type: &PayloadType,
+) -> Vec<(ResourceName, rust_decimal::Decimal)> {
+    resources
+        .iter()
+        .filter_map(|resource| {
+            let value = resource.intervals.iter().rev().find_map(|interval| {
+                interval
+                    .payloads
+                    .iter()
+                    .find(|p| p.value_type == *wire_type)
+                    .and_then(|p| p.values.first())
+                    .and_then(crate::model::Value::as_decimal)
+            })?;
+            Some((resource.resource_name.clone(), value))
+        })
+        .collect()
+}
+
 /// How far ahead a timeline is built.
 ///
 /// Far enough to schedule against, not so far that a repeating event expands for ever.
@@ -1027,27 +1099,22 @@ const TIMELINE_HORIZON: StdDuration = StdDuration::from_secs(48 * 60 * 60);
 /// How much of that horizon may elapse before the timelines are rebuilt, in seconds.
 ///
 /// Half of it, so a timeline always reaches at least a day ahead of the instant it is read at.
-/// The rebuild is arithmetic over the events already held — no request, no allocation per poll —
-/// so the only reason not to do it every cycle is that there is no reason to.
 const TIMELINE_REFRESH: i64 = TIMELINE_HORIZON.as_secs() as i64 / 2;
 
 /// One timeline per programme, over a window that reaches past the next poll.
 ///
-/// The window matters: a timeline built only over "now" has no `next_change` to sleep until, and a
-/// VEN that slept on that would wake only when its poll interval said so — turning a 15-minute
-/// curtailment that starts in 20 seconds into one that starts a minute late.
-///
-/// `anchors` says what `0001-01-01` means for each event: the instant this VEN first read it, not
-/// the instant of this rebuild.
+/// The window gives [`Timeline::next_change`] something to sleep until. `anchors` resolves each
+/// event's `0001-01-01` start; `seed` drives `randomizeStart`, applied during expansion so the
+/// switch instant itself shifts.
 fn build_timelines(
     events: &BTreeMap<ObjectId, Event>,
     anchors: &BTreeMap<ObjectId, Timestamp>,
     now: Timestamp,
     poll_interval: StdDuration,
+    seed: u64,
 ) -> BTreeMap<ObjectId, Timeline> {
     let horizon = now.checked_add(TIMELINE_HORIZON).unwrap_or(Timestamp::MAX);
-    // Back to the start of the current interval, so an event already running is still in the
-    // timeline rather than having been missed by a window that began after it did.
+    // Start one poll back so an event already running is included.
     let from = now
         .checked_sub(StdDuration::from_secs(poll_interval.as_secs().max(1)))
         .unwrap_or(now);
@@ -1065,7 +1132,12 @@ fn build_timelines(
             let timeline = Timeline::build_with(
                 events.iter().map(|e| {
                     let anchor = anchors.get(&e.id).copied().unwrap_or(now);
-                    (&e.id, &e.content, IntervalExpander::at(anchor))
+                    let jitter = StartJitter::new(seed, e.id.as_str(), e.modification_date_time);
+                    (
+                        &e.id,
+                        &e.content,
+                        IntervalExpander::at(anchor).with_jitter(jitter),
+                    )
                 }),
                 from,
                 horizon,
@@ -1075,31 +1147,13 @@ fn build_timelines(
         .collect()
 }
 
-/// A stable offset in `[-window, +window]` for one interval of one event.
-///
-/// Deterministic on purpose — see [`VenRuntime::randomized`]. FNV-1a because it is four lines and
-/// the requirement is "spread out", not "unpredictable": an adversary who can guess a charge
-/// point's start offset has learned nothing worth having.
-fn deterministic_offset(seed: u64, event_id: &str, interval_id: i32, window: i64) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
-    for byte in event_id.as_bytes().iter().chain(&interval_id.to_le_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    let span = window.saturating_mul(2).saturating_add(1).max(1);
-    (hash % span as u64) as i64 - window
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The runtime's futures must be `Send`: a real VEN spawns its loop.
     ///
-    /// Worth asserting rather than assuming. The state is behind a `std::sync::RwLock`, and a guard
-    /// held across a single `await` anywhere in this module would make the whole future `!Send` —
-    /// at which point `tokio::spawn` stops compiling for every user, in their code rather than in
-    /// this file.
+    /// A `std::sync::RwLock` guard held across an `await` would break this.
     #[allow(dead_code)]
     fn futures_are_send() {
         fn assert_send<T: Send>(_: T) {}
@@ -1111,32 +1165,6 @@ mod tests {
             assert_send(runtime.check_clock());
         }
         let _ = check;
-    }
-
-    #[test]
-    fn a_randomized_offset_is_stable_and_inside_its_window() {
-        // Stability is the property that matters. A VEN that restarts mid-event and draws a fresh
-        // offset jumps, which is worse for the grid than not randomizing at all.
-        for interval in 0..64 {
-            let a = deterministic_offset(7, "evt-1", interval, 300);
-            let b = deterministic_offset(7, "evt-1", interval, 300);
-            assert_eq!(a, b, "the same input gave two offsets");
-            assert!((-300..=300).contains(&a), "{a} is outside the window");
-        }
-    }
-
-    #[test]
-    fn different_seeds_spread_a_fleet() {
-        // A fleet deployed from one image with one seed randomizes identically, which is a fleet
-        // that has not randomized. The seed is what makes each unit different.
-        let offsets: BTreeSet<i64> = (0..32)
-            .map(|seed| deterministic_offset(seed, "evt-1", 0, 600))
-            .collect();
-        assert!(
-            offsets.len() > 20,
-            "32 seeds produced only {} distinct offsets",
-            offsets.len()
-        );
     }
 
     #[test]
@@ -1182,7 +1210,13 @@ mod tests {
             .map(|e| (e.id.clone(), e))
             .collect();
 
-        let timelines = build_timelines(&events, &BTreeMap::new(), now, StdDuration::from_secs(60));
+        let timelines = build_timelines(
+            &events,
+            &BTreeMap::new(),
+            now,
+            StdDuration::from_secs(60),
+            0,
+        );
         assert_eq!(timelines.len(), 2, "one timeline per programme");
         for timeline in timelines.values() {
             assert_eq!(timeline.segments().len(), 1);
@@ -1192,7 +1226,7 @@ mod tests {
     // -- the wake-up ------------------------------------------------------
 
     fn runtime() -> VenRuntime {
-        let client = Client::<VirtualEndNode>::builder("http://vtn.test/openadr3/3.1.0")
+        let client = Client::<VirtualEndNode>::builder("http://vtn.test/openadr3/1.1.0")
             .unwrap()
             .bearer_token("t")
             .build()
@@ -1202,19 +1236,20 @@ mod tests {
 
     /// A VEN wakes *at* the transition, not at the second boundary nearest it.
     ///
-    /// Every fixture in this crate lands on a whole second, which is exactly why the arithmetic
-    /// went unexamined: truncating both instants before subtracting is invisible until an event
-    /// does not. It is wrong in both directions and neither is benign — a transition 1 ms away
-    /// rounds to a wait of zero and the loop spins through real syncs until the second turns over,
-    /// and one 999 ms away rounds to a full second late (D-122).
+    /// Truncating to seconds would turn a 1 ms wait into a spin and a 999 ms wait into a late
+    /// switch.
     #[test]
     fn the_wait_is_measured_to_the_transition_not_to_the_second() {
         use crate::core::FixedClock;
         use crate::model::{EventRequest, IntervalPeriod, ObjectType, StartTime, Value, ValuesMap};
 
-        // `now` and the transition are inside the same second, in that order.
-        let now: Timestamp = "2026-02-11T06:00:00.100Z".parse().unwrap();
-        let starts_at: Timestamp = "2026-02-11T06:00:00.900Z".parse().unwrap();
+        // A transition at :01 seen at :00.100 is 900 ms away.
+        let now: Timestamp = "2026-02-11T06:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .checked_add(core::time::Duration::from_millis(100))
+            .unwrap();
+        let starts_at: Timestamp = "2026-02-11T06:00:01Z".parse().unwrap();
 
         let mut content = EventRequest::new("prg-1".parse().unwrap());
         content.interval_period = Some(IntervalPeriod::new(
@@ -1240,7 +1275,7 @@ mod tests {
         {
             let mut inner = ven.write();
             inner.events.insert(event.id.clone(), event);
-            inner.rebuild_timelines(now, ven.config.poll_interval);
+            inner.rebuild_timelines(now, &ven.config);
         }
 
         assert_eq!(
@@ -1250,17 +1285,93 @@ mod tests {
         );
         assert_eq!(
             ven.time_to_next_wakeup(),
-            StdDuration::from_millis(800),
+            StdDuration::from_millis(900),
             "a sub-second transition became a wait of zero, which is a spin, or of a whole \
              second, which is late"
         );
     }
 
+    /// `randomizeStart` moves the instant the VEN acts, not only the `start` it reports.
+    ///
+    /// For every seed, `next_change` must agree with `active_at`, and across seeds the instants
+    /// must spread over the window.
+    #[test]
+    fn randomize_start_moves_the_switch_instant() {
+        use crate::core::FixedClock;
+        use crate::model::{EventRequest, IntervalPeriod, ObjectType, StartTime, Value, ValuesMap};
+
+        let nominal: Timestamp = "2026-02-11T18:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-02-11T17:45:00Z".parse().unwrap();
+        let window = 600_i64;
+
+        let mut content = EventRequest::new("prg-1".parse().unwrap());
+        content.interval_period = Some(
+            IntervalPeriod::new(StartTime::At(nominal), "PT1H".parse().unwrap())
+                .with_randomize_start("PT10M".parse().unwrap()),
+        );
+        content.intervals = Some(crate::std_shim::vec![Interval::new(
+            0,
+            crate::std_shim::vec![ValuesMap::single(
+                "PRICE".parse().unwrap(),
+                Value::Integer(1)
+            )],
+        )]);
+        let event = Event {
+            id: "evt-1".parse().unwrap(),
+            created_date_time: now,
+            modification_date_time: now,
+            object_type: ObjectType::Event,
+            content,
+        };
+
+        let mut instants = BTreeSet::new();
+        for seed in 0..64 {
+            let mut config = VenConfig::new("ven-1".parse().unwrap()).with_randomization_seed(seed);
+            config.poll_interval = StdDuration::from_secs(60);
+            let client = Client::<VirtualEndNode>::builder("http://vtn.test/openadr3/1.1.0")
+                .unwrap()
+                .bearer_token("t")
+                .build()
+                .unwrap();
+            let ven = VenRuntime::new(client, config).with_clock(Arc::new(FixedClock::new(now)));
+            {
+                let mut inner = ven.write();
+                inner.events.insert(event.id.clone(), event.clone());
+                inner.rebuild_timelines(now, &ven.config);
+            }
+            let switch = ven.next_change(now).expect("the event starts");
+            let offset = switch.as_second() - nominal.as_second();
+            assert!(
+                (-window..=window).contains(&offset),
+                "seed {seed}: switch {switch} is outside the window"
+            );
+            let before = switch.checked_sub(StdDuration::from_secs(1)).unwrap();
+            assert!(
+                ven.active_at(before).is_none(),
+                "seed {seed}: the event is in force before its own switch instant"
+            );
+            let segment = ven.active_at(switch).expect("in force at the switch");
+            assert_eq!(
+                segment.start, switch,
+                "seed {seed}: reported start ≠ switch"
+            );
+            assert_eq!(
+                segment.end.map(|e| e.as_second() - switch.as_second()),
+                Some(3600),
+                "seed {seed}: the shift shortened or stretched the interval"
+            );
+            instants.insert(switch);
+        }
+        assert!(
+            instants.len() > 48,
+            "64 seeds switched at only {} distinct instants",
+            instants.len()
+        );
+    }
+
     #[tokio::test]
     async fn a_hint_that_arrives_while_the_ven_is_busy_is_not_lost() {
-        // The case this exists for: a notification about the very write the VEN is in the middle of
-        // reading. If the hint only counted when somebody was already waiting, the VEN would sync,
-        // miss it, and sleep out the poll interval on data it had just been told was stale.
+        // A hint delivered before the wait (e.g. mid-sync) must still end it.
         let ven = runtime();
         ven.waker().wake();
         tokio::time::timeout(StdDuration::from_millis(50), ven.wait_for_work())

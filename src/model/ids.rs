@@ -215,7 +215,7 @@ constrained_string!(
 constrained_string!(
     /// A targeting label (`target`).
     ///
-    /// In OpenADR 3.1 targets are plain strings; 3.0's `{type, values}` pairs are gone.
+    /// Since OpenADR 3.1.0 targets are plain strings; 3.0's `{type, values}` pairs are gone.
     ///
     /// **Narrower than the schema by one character: no comma.** `openadr3.yaml` says only `string`,
     /// 1..=128, but a target is the one identifier this API also carries in a *list* query

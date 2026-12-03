@@ -1,11 +1,11 @@
 //! Payload specifications generated from the OpenADR enumeration schemas.
 //!
-//! **Generated file — do not edit.** Regenerate with `cargo xtask codegen` after updating
-//! `openadr3-specification/<version>/enumerations/*.schema.yaml`, the mirror `cargo xtask
-//! spec-sync` fetches.
+//! **Generated file — do not edit.** Regenerate with `cargo xtask codegen` after moving
+//! the `schemas-commit` pin in `spec.lock`: the source is
+//! `openadr3-schemas/OpenADR_Alliance/*.schema.yaml`, which `cargo xtask spec-sync` fetches.
 //!
-//! All six enumeration files are read: the four that describe a `valuesMap` become
-//! [`PAYLOAD_SPECS`], and the two that constrain a descriptor field become string tables.
+//! The four files that describe a `valuesMap` become [`PAYLOAD_SPECS`], and the two that
+//! name the values of a descriptor field become string tables of known values.
 //! The descriptions are the Alliance's text: © OpenADR Alliance, Apache License 2.0.
 
 use super::{PayloadGroup, PayloadSpec, ValueKinds};
@@ -266,7 +266,7 @@ pub(super) static PAYLOAD_SPECS: &[PayloadSpec] = &[
         kinds: ValueKinds::NUMBER,
         min_items: 1,
         max_items: Some(1),
-        minimum: Some(dec!(0)),
+        minimum: None,
         maximum: None,
         min_length: None,
         max_length: None,
@@ -661,7 +661,7 @@ pub(super) static PAYLOAD_SPECS: &[PayloadSpec] = &[
         min_length: None,
         max_length: None,
         allowed: &[],
-        description: "Power usage for an interval, i.e. Real Power. Payload value is a float, units defined in payloadDescriptor. Reading type indicates MEAN, PEAK, FORECAST.",
+        description: "Power usage for an interval, i.e. Real Power. Payload value is a float, units defined in payloadDescriptor. Reading type indicates MEAN, PEAK, FORECAST or DIRECT_READ.",
     },
     PayloadSpec {
         name: "DOWN_REGULATION_AVAILABLE",

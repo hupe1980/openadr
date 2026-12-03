@@ -21,7 +21,7 @@ use std::time::Duration;
 use openadr::mqtt::{BrokerAddress, Connection, ConnectionConfig, Incoming, QoS};
 use openadr::{
     client::{BusinessLogic, Client},
-    model::{BlVenRequest, EventRequest, Interval, IntervalPeriod, ProgramRequest, VenRequest},
+    model::{EventRequest, Interval, IntervalPeriod, ProgramRequest, VenRequest},
 };
 use testcontainers::compose::DockerCompose;
 
@@ -29,7 +29,7 @@ const BL_TOKEN: &str = "bl-secret";
 const VEN_TOKEN: &str = "ven-secret";
 /// The `clientID` `--ven-token` authenticates as, and so the MQTT username a VEN connects with.
 const VEN_CLIENT: &str = "ven";
-const PREFIX: &str = "openadr3/3.1.0";
+const PREFIX: &str = "openadr3/1.1.0";
 
 /// The stack under test: either one this brought up, or one already running.
 struct Stack {
@@ -94,7 +94,7 @@ impl Stack {
     }
 
     fn api(&self) -> String {
-        format!("{}/openadr3/3.1.0", self.vtn)
+        format!("{}/openadr3/1.1.0", self.vtn)
     }
 
     /// Wait until the broker's answers are the VTN's, in **both** directions.
@@ -326,15 +326,14 @@ async fn ven_for(
     name: &str,
     targets: &[&str],
 ) -> String {
-    let request = VenRequest::Bl(BlVenRequest {
-        client_id: client_id.parse().expect("a client id"),
-        ven_name: name.parse().expect("a ven name"),
-        targets: targets
+    let request = VenRequest::for_client(
+        client_id.parse().expect("a client id"),
+        name.parse().expect("a ven name"),
+        targets
             .iter()
             .map(|t| t.parse().expect("a target"))
             .collect(),
-        attributes: None,
-    });
+    );
     let existing = bl
         .vens()
         .list()
@@ -373,7 +372,7 @@ async fn targeted_event(bl: &Client<BusinessLogic>, program: &str, name: &str, t
 
 #[tokio::test]
 #[ignore = "brings up deploy/compose.yaml: run with --ignored --nocapture"]
-// `[Notifiers §9.4]` and `[Def §MQTT]`: "A VTN MUST configure, and enforce, access to the MQTT
+// `[Def §Targeted Objects]` and `[Def §Security > MQTT]`: "A VTN MUST configure, and enforce, access to the MQTT
 // broker's topics in accordance with its security and access policy … by any means necessary."
 // Enforced by a real broker calling the real callbacks, which is the only arrangement in which
 // "enforce" means anything.
@@ -437,8 +436,9 @@ async fn object_privacy_holds_across_a_real_broker() {
     );
     assert_eq!(body["operation"], "CREATE", "{body}");
     // Parsed, not grepped: the claim is that the copy carries *this VEN's* target and no other.
+    // 1.1.0 dropped the envelope's `targets` `[CL API-08]`: the trimmed list is the object's own.
     assert_eq!(
-        body["targets"],
+        body["object"]["targets"],
         serde_json::json!(["group1"]),
         "the notification did not carry exactly this VEN's own target: {body}"
     );
@@ -491,4 +491,94 @@ async fn object_privacy_holds_across_a_real_broker() {
         "a VEN published a forged dispatch instruction and a subscriber received it"
     );
     println!("ok   a VEN's publish reached no subscriber");
+
+    // 5. Uploads `[Def §MQTT Upstream]` (SC-001): a VEN files reports on its own upload topic and on
+    //    nobody else's.
+    //
+    // The refusal first, asserted as a refusal: EMQX's `deny_action = disconnect` closes the
+    // connection of a client publishing where the VTN said no.
+    let other = publish_result(
+        &stack,
+        "upload-forger",
+        &format!("{PREFIX}/upload/reports/{ven_b}"),
+        upload_body(&program_event(&bl, &program, &run).await),
+    )
+    .await;
+    assert!(
+        other.is_err(),
+        "a VEN published on another VEN's upload topic and the broker let it"
+    );
+    println!("ok   the broker refused an upload on another VEN's topic");
+
+    // Then the VEN's own topic, observed as the notification business logic receives for the
+    // report it produced — an event, not a poll.
+    let mut reports = Subscriber::connect(
+        &stack,
+        "reports-watch",
+        "business-logic",
+        BL_TOKEN,
+        &format!("{PREFIX}/reports/create"),
+    )
+    .await;
+    let event = program_event(&bl, &program, &run).await;
+    publish_result(
+        &stack,
+        "uploader",
+        &format!("{PREFIX}/upload/reports/{ven_a}"),
+        upload_body(&event),
+    )
+    .await
+    .expect("a VEN may publish on its own upload topic");
+    let (_, body) = reports
+        .next(Duration::from_secs(30))
+        .await
+        .expect("the uploaded report was never filed");
+    assert_eq!(body["object"]["eventID"], event.as_str(), "{body}");
+    assert_eq!(body["object"]["clientID"], VEN_CLIENT, "{body}");
+    println!("ok   a VEN's own upload was filed under its clientID");
+}
+
+/// An untargeted event, which every VEN may report on.
+async fn program_event(bl: &Client<BusinessLogic>, program: &str, run: &u64) -> String {
+    let mut event = EventRequest::new(program.parse().expect("a program id"));
+    event.event_name = Some(format!("upload-{run}").parse().expect("an event name"));
+    bl.events()
+        .create(&event)
+        .await
+        .expect("the event is created")
+        .id
+        .to_string()
+}
+
+fn upload_body(event: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "objectType": "REPORT",
+        "operation": "POST",
+        "object": { "eventID": event, "clientName": "broker-check", "resources": [] },
+    }))
+    .expect("JSON")
+}
+
+/// Connect as the stack's VEN, publish once at QoS 1, and say whether the broker took it.
+///
+/// `Err` when the broker refused: with `deny_action = disconnect` the connection closes instead of
+/// acknowledging, which reaches the publisher as an error.
+async fn publish_result(
+    stack: &Stack,
+    id: &str,
+    topic: &str,
+    payload: Vec<u8>,
+) -> Result<(), String> {
+    let (connection, mut events) = stack.mqtt(id, VEN_CLIENT, VEN_TOKEN, Vec::new());
+    match tokio::time::timeout(Duration::from_secs(20), events.recv()).await {
+        Ok(Some(Incoming::Connected(ack))) if ack.is_accepted() => {}
+        other => return Err(format!("no accepted CONNACK: {other:?}")),
+    }
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        connection.publish(topic, payload, QoS::AtLeastOnce, false),
+    )
+    .await
+    .map_err(|_| "the broker neither acknowledged nor refused within 20s".to_string())?
+    .map_err(|e| e.to_string())
 }

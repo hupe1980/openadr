@@ -92,6 +92,9 @@ impl ApiError {
             ApiError::BadRequest(_) | ApiError::InvalidPayload(_) => StatusCode::BAD_REQUEST,
             ApiError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            // The token was never judged: a `401` would tell the client its credential is bad and
+            // send it to fetch another from the very service that is down `[CL API-09]`.
+            ApiError::Unauthorized(AuthError::Unavailable(_)) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             ApiError::MissingScope(_) | ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound { .. } | ApiError::NoSuchRoute => StatusCode::NOT_FOUND,
@@ -116,6 +119,7 @@ impl ApiError {
             ApiError::UnsupportedMediaType(_) => "unsupported-media-type",
             ApiError::PayloadTooLarge(_) => "payload-too-large",
             ApiError::InvalidPayload(_) => "invalid-payload",
+            ApiError::Unauthorized(AuthError::Unavailable(_)) => "unavailable",
             ApiError::Unauthorized(_) => "unauthorized",
             ApiError::MissingScope(_) => "missing-scope",
             ApiError::Forbidden(_) => "forbidden",
@@ -168,11 +172,23 @@ impl IntoResponse for ApiError {
         }
 
         let mut headers = HeaderMap::new();
-        // RFC 6750: a 401 must say how to authenticate.
+        // RFC 6750 §3, which 1.1.0 requires `[Def §Invalid Tokens]` `[CL API-09]`: a 401 says how
+        // to authenticate, and a rejected token says so — `invalid_token` — so a client knows to
+        // fetch a new one rather than retry. No credential at all carries no error code (§3.1).
         if status == StatusCode::UNAUTHORIZED {
+            let challenge = match &self {
+                ApiError::Unauthorized(AuthError::Expired) => {
+                    "Bearer realm=\"openadr\", error=\"invalid_token\", \
+                     error_description=\"the access token expired\""
+                }
+                ApiError::Unauthorized(AuthError::Invalid) => {
+                    "Bearer realm=\"openadr\", error=\"invalid_token\""
+                }
+                _ => "Bearer realm=\"openadr\"",
+            };
             headers.insert(
                 header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"openadr\""),
+                HeaderValue::from_static(challenge),
             );
         }
         headers.insert(
@@ -188,6 +204,40 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use crate::model::{ObjectId, ObjectType};
+
+    #[test]
+    fn a_rejected_token_is_told_so_and_an_outage_is_not_a_rejection() {
+        // `[Def §Invalid Tokens]` `[CL API-09]`, RFC 6750 §3.
+        let challenge = |e: ApiError| {
+            let response = e.into_response();
+            (
+                response.status(),
+                response
+                    .headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        };
+        let (status, header) = challenge(ApiError::Unauthorized(AuthError::Invalid));
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(header.unwrap().contains(r#"error="invalid_token""#));
+
+        let (_, header) = challenge(ApiError::Unauthorized(AuthError::Expired));
+        assert!(header.unwrap().contains(r#"error="invalid_token""#));
+
+        // No credential: a challenge, and no error code (§3.1).
+        let (status, header) = challenge(ApiError::Unauthorized(AuthError::Missing));
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(header.as_deref(), Some(r#"Bearer realm="openadr""#));
+
+        // The authorization service is down: 503, and no challenge to send the client for a new
+        // token from the service that is down.
+        let (status, header) = challenge(ApiError::Unauthorized(AuthError::Unavailable(
+            "jwks".into(),
+        )));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(header, None);
+    }
 
     #[test]
     fn storage_errors_map_to_the_documented_statuses() {

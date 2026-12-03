@@ -1,0 +1,90 @@
+# The section headings of the OpenADR 3 Definition, release 1.1.0, each with the number
+# of normative statements (lines carrying MUST or SHALL) directly under it. No prose: the
+# Definition is not redistributable (spec/NOTICE). Written by `cargo xtask trace --update`
+# from Definition-v1.1.0.adoc; `cargo xtask trace` traces from it when that is absent.
+definition-sha256 = b7303afb76ea526e934584c1790dd14b62c71e5f2b7de7dea0ebe5f193a55b3a
+0	OpenADR 3 1.1.0 Definitions
+0	Contact Information
+0	Introduction
+0	Reading This Document
+0	Revision 3.1.1 Introduction
+0	Normative References
+0	Informative References
+0	Terms and Definitions
+0	OpenADR Terms
+0	General Terms
+0	Notifier Terms and Definitions
+0	Messaging Protocol Terms and Definitions
+0	Overview
+0	System Architecture
+0	Local Scenarios
+0	Discovery and Configuration of Local VTNs
+0	Example mDNS Responses
+0	PTR Record - Service Type → Service Instance
+0	SRV Record - Service Instance → hostname and Port
+0	A Record - hostname → IPv4 Address
+0	AAAA Record - hostname → IPv6 Address (If Available)
+0	TXT Record - Service Metadata
+2	VEN Enrollment
+0	General Usage
+3	Object Metadata
+0	Required and Optional Properties
+1	Response Codes and Errors
+1	Problem
+1	Invalid Tokens
+1	POST and PUT
+0	Compression
+0	Support for Strongly Typed languages
+2	Message Validation
+1	Notifications
+0	Notifications > Webhooks
+0	Notifications via Additional Protocols
+0	Notifications > MQTT
+2	MQTT Upstream
+8	Notifications > WebSocket
+1	Response Filtering
+9	Pagination
+0	Object Names
+0	Object Privacy
+6	VEN Created Object Privacy
+2	VEN PUSH
+0	BL Created Object Privacy
+0	VEN and Resource Objects
+16	Targeted Objects
+0	Datetime and Duration
+6	Datetime
+2	Duration
+5	Object Deletion
+0	API Definition
+0	Revision
+0	Extensibility
+0	Model Extension
+0	Private Strings
+0	Enumerations
+0	Notifier Constants
+0	Security
+0	Security Objectives
+0	Assumptions
+0	Client Scenarios
+0	Non-Authenticating VTNs
+2	HTTPS/TLS
+3	Security > MQTT
+5	Security > WebSocket
+0	API Gateway
+0	OAuth 2.0 Client Credential Flow
+0	OpenAPI Specification
+1	Token Endpoint Discovery
+0	Bearer Tokens
+7	Security > Webhooks
+0	Additional Guidelines
+0	Enhanced Security Profiles
+0	Baseline Security Features
+0	Enhanced Security Profile Definitions
+0	ESP-1: mutual TLS (mTLS)
+0	ESP-2: Client Authentication of Server Signed Payloads
+0	ESP-3: Bidirectional Message Signing
+0	Reference Implementation
+0	Step 1: Trade clientID/clientSecret for Access Token
+0	Step 2: Include Access Token in API Requests
+0	Step 3: Resolve Token to Scopes
+0	Step 4: Enforce Access Control

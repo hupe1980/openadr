@@ -7,13 +7,24 @@ use crate::std_shim::{String, ToString};
 use core::{fmt, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Unexpected};
 
-/// An instant on the wire, RFC 3339 with an offset.
+/// An instant on the wire: RFC 3339, whole seconds, `Z` or an offset `[Def §Datetime]`.
 ///
-/// Parsing accepts an offset and formatting emits UTC. To exchange an instant with jiff, enable
-/// the `jiff` feature for `From` both ways; with any other library, use
-/// [`as_nanosecond`](Self::as_nanosecond) and [`from_nanosecond`](Self::from_nanosecond).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+/// OpenADR 3 1.1.0 narrows RFC 3339 `[CL DEF-02, API-04]`: a capital `T`, a capital `Z` for UTC,
+/// never the `-00:00` offset, and no fractional seconds — so a value is exactly 20 characters
+/// (`2026-01-20T01:01:00Z`) or 25 (`2026-01-20T02:01:00+01:00`). Parsing enforces exactly that,
+/// which is what makes a VTN answer `400` to `2026-01-20T01:01:00.000Z` from JavaScript's
+/// `toISOString()`.
+///
+/// The wire carries whole seconds; the type does not insist on them, because a local clock
+/// measuring a wait to the next transition needs better than a second (D-122). Formatting —
+/// `Display` and `Serialize` alike — therefore writes the instant [floored to the
+/// second](Self::floor_second), in UTC, so nothing this crate emits breaks the rule above. A VTN
+/// stamps `createdDateTime` and `modificationDateTime` already floored, so what it stores is what
+/// it serves.
+///
+/// To exchange an instant with jiff, enable the `jiff` feature for `From` both ways; with any
+/// other library, use [`as_second`](Self::as_second) and [`from_second`](Self::from_second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(pub(crate) jiff::Timestamp);
 
 impl Timestamp {
@@ -28,6 +39,15 @@ impl Timestamp {
     #[cfg(feature = "std")]
     pub fn now() -> Self {
         Self(jiff::Timestamp::now())
+    }
+
+    /// The instant floored to the whole second: what the wire can carry `[CL API-04]`.
+    pub fn floor_second(self) -> Self {
+        let mut second = self.0.as_second();
+        if self.0.subsec_nanosecond() < 0 {
+            second -= 1;
+        }
+        jiff::Timestamp::from_second(second).map_or(self, Self)
     }
 
     /// Construct an instant from signed Unix seconds.
@@ -92,30 +112,44 @@ fn out_of_range(error: jiff::Error) -> TimeError {
     TimeError::OutOfRange(error.to_string())
 }
 
+/// The wire form: whole seconds, UTC, `Z`.
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+        fmt::Display::fmt(&self.floor_second().0, f)
     }
 }
 
 impl FromStr for Timestamp {
     type Err = TimeError;
 
+    /// The 1.1.0 form only `[Def §Datetime]` `[CL DEF-02, API-04]`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.parse()
-            .map(Self)
-            .map_err(|_| TimeError::Timestamp(text.to_string()))
+        let bad = || TimeError::Timestamp(text.to_string());
+        let bytes = text.as_bytes();
+        let shape_ok = match bytes.len() {
+            20 => bytes[19] == b'Z',
+            25 => matches!(bytes[19], b'+' | b'-') && bytes[22] == b':' && &text[19..] != "-00:00",
+            _ => false,
+        };
+        if !shape_ok || bytes[10] != b'T' {
+            return Err(bad());
+        }
+        text.parse::<jiff::Timestamp>().map(Self).map_err(|_| bad())
     }
 }
 
-/// The sentinel start value meaning "now", in the two forms the User Guide allows.
-const NOW_SENTINELS: &[&str] = &[
-    "0001-01-01",
-    "0001-01-01T00:00:00",
-    "0001-01-01T00:00:00Z",
-    "0001-01-01T00:00:00.000Z",
-    "0001-01-01T00:00:00+00:00",
-];
+impl Serialize for Timestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 /// Canonical rendering of the "now" sentinel when we serialize.
 const NOW_CANONICAL: &str = "0001-01-01T00:00:00Z";
@@ -129,8 +163,11 @@ const FOREVER_YEARS: i64 = 9999;
 /// Errors from parsing a spec time value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TimeError {
-    /// Not a valid RFC 3339 timestamp.
-    #[error("invalid RFC 3339 timestamp: {0}")]
+    /// Not a timestamp in the form OpenADR 3 1.1.0 requires.
+    #[error(
+        "invalid timestamp {0:?}: OpenADR wants RFC 3339 with a capital T, `Z` or an offset other \
+         than -00:00, and whole seconds, such as 2026-01-20T01:01:00Z [CL DEF-02, API-04]"
+    )]
     Timestamp(String),
     /// Not a valid ISO 8601 duration, or one the schema's pattern forbids.
     #[error("invalid ISO 8601 duration: {0}")]
@@ -188,19 +225,15 @@ impl From<Timestamp> for StartTime {
 impl FromStr for StartTime {
     type Err = TimeError;
 
+    /// A 1.1.0 timestamp; the instant `0001-01-01T00:00:00Z`, however its offset is written, is
+    /// the "now" sentinel.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        if NOW_SENTINELS
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(trimmed))
-        {
-            return Ok(StartTime::Now);
+        let at: Timestamp = s.parse()?;
+        if at.to_string() == NOW_CANONICAL {
+            Ok(StartTime::Now)
+        } else {
+            Ok(StartTime::At(at))
         }
-        // A bare date is legal in the sentinel forms only; anything else must be a full timestamp.
-        trimmed
-            .parse::<Timestamp>()
-            .map(StartTime::At)
-            .map_err(|_| TimeError::Timestamp(trimmed.to_string()))
     }
 }
 
@@ -222,9 +255,8 @@ impl Serialize for StartTime {
 impl<'de> Deserialize<'de> for StartTime {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(|_| {
-            serde::de::Error::invalid_value(Unexpected::Str(&s), &"an RFC 3339 timestamp")
-        })
+        // The parse error names the 1.1.0 rule, which is what a developer sent a `400` needs.
+        s.parse::<StartTime>().map_err(serde::de::Error::custom)
     }
 }
 
@@ -310,7 +342,11 @@ impl FiniteDuration {
 }
 
 impl Duration {
-    /// The schema default, `PT0S`.
+    /// A zero-length span, `PT0S`.
+    ///
+    /// Not a default: 1.1.0's `duration` defaults to `null`, and an absent duration means "not
+    /// stated", which is not "zero" — an absent `event.duration` does not truncate the event
+    /// `[CL API-06]`. So `Duration` has no `Default`.
     pub fn zero() -> Self {
         Duration::Finite(FiniteDuration(jiff::Span::new()))
     }
@@ -411,12 +447,8 @@ impl TryFrom<jiff::SignedDuration> for Duration {
     }
 }
 
-impl Default for Duration {
-    fn default() -> Self {
-        Duration::zero()
-    }
-}
-
+/// An ISO 8601 duration in the schema's pattern; anything else is refused, which the VTN answers
+/// with `400` `[Def §Duration]`.
 impl FromStr for Duration {
     type Err = TimeError;
 
@@ -608,8 +640,20 @@ mod tests {
             assert_eq!(ours.as_nanosecond(), instant.as_nanosecond());
             assert_eq!(jiff::Timestamp::from(ours), instant);
         }
-        assert_eq!(Timestamp::from(jiff::Timestamp::MIN), Timestamp::MIN);
-        assert_eq!(Timestamp::from(jiff::Timestamp::MAX), Timestamp::MAX);
+    }
+
+    #[test]
+    fn a_sub_second_instant_is_written_floored() {
+        let at = Timestamp::from_nanosecond(1_773_446_400_999_999_999).unwrap();
+        assert_eq!(at.to_string(), "2026-03-14T00:00:00Z");
+        assert_eq!(
+            serde_json::to_string(&at).unwrap(),
+            r#""2026-03-14T00:00:00Z""#
+        );
+        // Floored, not truncated: before the epoch the fraction rounds down too.
+        let before = Timestamp::from_nanosecond(-1).unwrap();
+        assert_eq!(before.floor_second().as_second(), -1);
+        assert_eq!(before.to_string(), "1969-12-31T23:59:59Z");
     }
 
     #[test]
@@ -703,20 +747,49 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_preserves_offset_and_fraction_as_a_utc_instant() {
-        let at: Timestamp =
-            serde_json::from_str(r#""1970-01-01T00:59:59.999999999+01:00""#).unwrap();
-        assert_eq!(at.as_nanosecond(), -1);
-        assert_eq!(Timestamp::from_nanosecond(-1).unwrap(), at);
+    fn timestamps_take_the_1_1_0_form_only() {
+        // `[Def §Datetime]` `[CL DEF-02, API-04]`.
+        for good in [
+            "2026-01-20T01:01:00Z",
+            "2026-01-20T02:01:00+01:00",
+            "2026-01-20T00:01:00-01:00",
+            "2026-01-20T01:01:00+00:00",
+        ] {
+            assert!(good.parse::<Timestamp>().is_ok(), "{good}");
+        }
+        for bad in [
+            "2026-01-20t01:01:00Z",
+            "2026-01-20T01:01:00z",
+            "2026-01-20 01:01:00Z",
+            "2026-01-20T01:01:00-00:00",
+            "2026-01-20T01:01:00.000Z",
+            "2026-01-20T01:01:00.123456Z",
+            "2026-01-20T01:01:00",
+            "2026-01-20",
+            "2026-01-20T01:01Z",
+            "",
+        ] {
+            assert!(bad.parse::<Timestamp>().is_err(), "{bad}");
+            assert!(
+                serde_json::from_str::<Timestamp>(&alloc::format!("{bad:?}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_offset_reads_as_its_utc_instant_and_writes_as_z() {
+        let at: Timestamp = serde_json::from_str(r#""1970-01-01T00:59:59+01:00""#).unwrap();
+        assert_eq!(at.as_second(), -1);
         assert_eq!(
             serde_json::to_string(&at).unwrap(),
-            r#""1969-12-31T23:59:59.999999999Z""#
+            r#""1969-12-31T23:59:59Z""#
         );
-        let tick = core::time::Duration::from_nanos(1);
-        assert_eq!(at.checked_add(tick).unwrap(), Timestamp::UNIX_EPOCH);
-        assert_eq!(Timestamp::UNIX_EPOCH.checked_sub(tick).unwrap(), at);
-        assert!(Timestamp::MAX.checked_add(tick).is_err());
-        assert!(Timestamp::MIN.checked_sub(tick).is_err());
+        let second = core::time::Duration::from_secs(1);
+        assert_eq!(at.checked_add(second).unwrap(), Timestamp::UNIX_EPOCH);
+        assert_eq!(Timestamp::UNIX_EPOCH.checked_sub(second).unwrap(), at);
+        assert!(Timestamp::MAX.checked_add(second).is_err());
+        assert!(Timestamp::MIN.checked_sub(second).is_err());
     }
 
     fn ts(s: &str) -> Timestamp {
@@ -724,9 +797,17 @@ mod tests {
     }
 
     #[test]
-    fn now_sentinels_are_recognised_in_every_documented_form() {
-        for form in ["0001-01-01", "0001-01-01T00:00:00", "0001-01-01T00:00:00Z"] {
+    fn the_now_sentinel_is_the_instant_not_a_spelling() {
+        for form in ["0001-01-01T00:00:00Z", "0001-01-01T01:00:00+01:00"] {
             assert_eq!(form.parse::<StartTime>().unwrap(), StartTime::Now, "{form}");
+        }
+        // The bare-date and fractional spellings 3.1.0 readers accepted break `[CL DEF-02]`.
+        for form in [
+            "0001-01-01",
+            "0001-01-01T00:00:00",
+            "0001-01-01T00:00:00.000Z",
+        ] {
+            assert!(form.parse::<StartTime>().is_err(), "{form}");
         }
     }
 
@@ -903,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_duration_renders_as_the_schema_default() {
+    fn zero_renders_as_pt0s() {
         assert_eq!(Duration::zero().to_string(), "PT0S");
         assert!(Duration::zero().is_zero());
     }

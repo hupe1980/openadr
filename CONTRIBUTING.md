@@ -1,7 +1,7 @@
 # Contributing
 
-Thanks for looking. This is a pre-1.0 implementation of a grid-control protocol, so the most
-valuable contributions are the ones that find where it is wrong.
+This is a pre-1.0 implementation of a grid-control protocol; the most valuable contributions find
+where it is wrong.
 
 ## The single most useful thing
 
@@ -9,16 +9,15 @@ valuable contributions are the ones that find where it is wrong.
 
 ```console
 $ cargo run --features vtn,client,conformance -- conformance \
-      --url https://your-vtn.example.com/openadr3/3.1.0 \
+      --url https://your-vtn.example.com/openadr3/1.1.0 \
       --bl-token "$BL" --ven-token "$VEN" --ven-client-id your-ven-client
 ```
 
-The suite runs black-box over HTTP against any OpenADR 3.1 VTN and cites the sentence of the
-specification behind every check. Some failures will be your VTN's; some will be this suite's, and
-those are the most useful of all.
+The suite runs black-box over HTTP against any OpenADR 3 (1.1.0) VTN and cites the specification
+sentence behind every check. A failure may be your VTN's or the suite's; report both.
 
-`cargo test --all-features --test interop -- --ignored --nocapture` does the same against another
-implementation, in containers it starts itself.
+`cargo test --all-features --test interop -- --ignored --nocapture` runs it against another
+implementation in containers it starts itself.
 
 ## Building and testing
 
@@ -34,10 +33,9 @@ $ cargo xtask check-suite          # fails if a Storage method or a written beha
 $ cargo xtask trace                # fails if a MUST or SHALL sits in a section nothing cites
 ```
 
-The PostgreSQL storage tests start their own container when no server is configured, so an ordinary
-`cargo test` exercises all three backends. `OPENADR_TEST_POSTGRES` points them at one you already
-have, which is what CI does. Each test creates a database of its own, so they may run in parallel
-like everything else:
+The PostgreSQL storage tests start their own container when no server is configured, so
+`cargo test` exercises all three backends. `OPENADR_TEST_POSTGRES` points them at an existing
+server, as CI does. Each test creates its own database, so tests run in parallel:
 
 ```console
 $ docker run -d --rm --name pg -e POSTGRES_PASSWORD=openadr -e POSTGRES_USER=openadr \
@@ -50,24 +48,28 @@ $ OPENADR_TEST_POSTGRES=postgres://openadr:openadr@localhost:5432/openadr \
 $ cargo test --all-features --test broker -- --ignored --nocapture
 ```
 
-Brings up `deploy/compose.yaml` — the shipped image, the shipped `emqx.conf`, a real EMQX — and
-asserts four things about what actually arrives on the broker, including that one VEN cannot read
-another's topic. Worth running for any change to MQTT or object privacy. Set `OPENADR_VTN_URL` and
-`OPENADR_BROKER` to point it at a stack you already have.
+Brings up `deploy/compose.yaml` (the shipped image and `emqx.conf`, a real EMQX) and asserts four
+things about what arrives on the broker, including that one VEN cannot read another's topic. Run it
+for any change to MQTT or object privacy. `OPENADR_VTN_URL` and `OPENADR_BROKER` point it at an
+existing stack.
 
-`cargo xtask spec-sync` puts the public specification mirror at the commit `spec.lock` pins, in a
-git-ignored reference directory (set `OPENADR_REFERENCE` to choose one); it is not vendored here.
-Some tests and the payload-table generator need it. `cargo xtask spec-sync --update` moves the pin
-to the mirror's head and prints what changed — commit that one-line diff on its own, after reading
-the output. The OpenAPI document and the enumeration files are Apache-2.0; never commit the
-Definition or User Guide.
-`cargo xtask inputs` reports which other inputs — peer releases, profile validators, the Fluvius
-PDF — have moved since `inputs.lock` recorded them; CI runs it weekly and files an issue.
+The specification inputs are pinned in `spec.lock`. The OpenAPI document is vendored as
+`spec/openadr3-v<version>.yaml` and verified against its digest before anything reads it.
+- `cargo xtask spec-sync` puts the Alliance's public enumeration schemas at the pinned commit in a
+  git-ignored reference directory (`OPENADR_REFERENCE` chooses it); the payload-table generator and
+  `check-drift` need it. `--update` moves the pin to the schemas' head and prints what changed —
+  commit that diff on its own.
+- The Definition is not redistributable. `cargo xtask trace` reads it from
+  `OpenADR-3-specification-v<version>/` in the reference directory when you have the release
+  package, otherwise from the checked-in section index `spec/definition-v<version>.sections`
+  (headings and counts only), which `cargo xtask trace --update` rewrites. Never commit the
+  Definition or User Guide.
+- `cargo xtask inputs` reports which other inputs — peer releases, profile validators, the Fluvius
+  PDF — have moved since `inputs.lock` recorded them; CI runs it weekly and files an issue.
 
 ## Reviewing a public interface change
 
-Run the same read-only check as release CI. The first command installs the pinned development tools
-and checks the inventory. Subsequent checks can use the second command.
+Run the same read-only check as release CI. The first command also installs the pinned tools:
 
 ```sh
 python3 .github/compatibility/check.py --install-tools
@@ -77,9 +79,8 @@ python3 .github/compatibility/check.py
 A diff lists the affected signatures, features or compiler floor. For an intentional change, run
 `python3 .github/compatibility/check.py --update`, inspect the diff in
 `.github/compatibility/public-api.txt`, and describe the consumer impact in the changelog.
-CI uses Linux. The renderer omits blanket implementations and retains derived and auto-trait
-implementations. The inventory covers the all-features library. CLI behavior and other feature
-combinations have separate tests. [Compatibility policy](https://hupe1980.github.io/openadr/docs/compatibility/)
+CI uses Linux. The inventory covers the all-features library, omitting blanket implementations
+and keeping derived and auto-trait ones. [Compatibility policy](https://hupe1980.github.io/openadr/docs/compatibility/)
 
 ## Cutting a release
 
@@ -90,28 +91,23 @@ container image and a Homebrew formula. The Homebrew job uses a GitHub App scope
 
 ## What a change should come with
 
-- **A test that fails without it.** For a bug fix this is the whole argument; for a feature it is
-  what stops the feature quietly disappearing later.
-- **A note on *why*, not what.** The code says what it does. Comments here carry the reason, and
-  especially the alternative that was rejected.
-- **A storage behaviour, if it touches storage.** The three backends are interchangeable only to the
-  extent `src/vtn/store/suite.rs` says so — a rule the suite does not name is a rule they may
-  differ on, and have. The list is written out by hand so adding one fails to compile until every
-  backend runs it.
-- **A conformance check, if it is a specification rule.** With the clause it tests. A check that
-  cannot cite a sentence is an opinion, and belongs at `Severity::Extension`.
+- **A test that fails without it.**
+- **A comment on *why*, not what** — including the alternative rejected.
+- **A storage behaviour, if it touches storage.** The backends are interchangeable only as far as
+  `src/vtn/store/suite.rs` says. The list is written by hand, so adding one fails to compile until
+  every backend runs it.
+- **A conformance check, if it is a specification rule**, citing the clause it tests. A check that
+  cannot cite a sentence belongs at `Severity::Extension`.
 
 ## Things that will come up in review
 
-- **Filter, then order, then paginate** — in the query, never after. Filtering a page after it is
-  cut silently drops records.
+- **Filter, then order, then paginate** — in the query, never after.
 - **Sentinels are types.** `P9999Y` and `0001-01-01` never travel as ordinary values.
 - **Money is `Decimal`,** never `f64`.
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **`model`, `schema` and `core` must build with `--no-default-features`** for
   `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. CI checks it.
-- **A feature flag no `cfg` reads is a claim the manifest makes and nothing keeps.** Same for a
-  function with no caller.
+- **No unused feature flags** (every flag is read by a `cfg`), and no functions without a caller.
 
 ## Licence
 

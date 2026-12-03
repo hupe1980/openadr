@@ -33,6 +33,8 @@ pub mod reports;
 pub mod resources;
 pub mod subscriptions;
 pub mod vens;
+#[cfg(feature = "websocket")]
+pub mod ws;
 
 /// The caller, resolved once per request.
 ///
@@ -261,6 +263,8 @@ impl Params {
     }
 
     /// The `skip` and `limit` parameters, validated against the schema's bounds.
+    /// `skip` and `limit` `[Def §Pagination]`: `limit` defaults to 50 and is capped at the page
+    /// size this VTN serves, never refused for being large `[CL API-16]`.
     pub fn page(&self) -> Result<Page, ApiError> {
         let skip = self.parse_one::<i64>("skip")?.unwrap_or(0);
         if skip < 0 {
@@ -269,15 +273,12 @@ impl Params {
         let limit = self
             .parse_one::<i64>("limit")?
             .unwrap_or(Page::MAX_LIMIT as i64);
-        if !(0..=Page::MAX_LIMIT as i64).contains(&limit) {
-            return Err(ApiError::BadRequest(format!(
-                "limit must be between 0 and {}",
-                Page::MAX_LIMIT
-            )));
+        if limit < 0 {
+            return Err(ApiError::BadRequest("limit must not be negative".into()));
         }
         Ok(Page {
             skip: skip as usize,
-            limit: limit as usize,
+            limit: (limit as usize).min(Page::MAX_LIMIT),
         })
     }
 
@@ -410,7 +411,7 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonBody {
 
 /// Parse a request body, reporting the offending field rather than "invalid JSON".
 ///
-/// `[Def §Required and optional properties]` and `[Def §Message validation]`: a body missing a
+/// `[Def §Required and Optional Properties]` and `[Def §Message Validation]`: a body missing a
 /// required property is a `400` and creates nothing. Both fall out of the request types having no
 /// `Option` where the schema has no default — serde refuses the body, and the message names the
 /// field it was looking for, which is the part a `400` is worth anything for.
@@ -446,10 +447,23 @@ pub fn check_payloads(
     payloads: &[crate::model::ValuesMap],
     group: PayloadGroup,
 ) -> Result<(), ApiError> {
+    check_labelled_payloads::<crate::model::EventPayloadDescriptor>(state, payloads, group, &[])
+}
+
+/// [`check_payloads`] for payloads that may be typed with a `payloadLabel`: each is checked as the
+/// type its descriptor names, so a labelled `CURVE` is held to the curve rules `[CL API-17]`.
+pub fn check_labelled_payloads<D: crate::model::PayloadDescription>(
+    state: &AppState,
+    payloads: &[crate::model::ValuesMap],
+    group: PayloadGroup,
+    descriptors: &[D],
+) -> Result<(), ApiError> {
     if state.config.payload_policy == Policy::Off {
         return Ok(());
     }
-    let violations = schema::validate_all(payloads, group);
+    let violations = schema::validate_all_as(payloads, group, |t| {
+        crate::model::resolve_payload_type(t, descriptors)
+    });
     if violations.is_empty() {
         return Ok(());
     }
@@ -479,6 +493,46 @@ pub fn ok<T: serde::Serialize>(
         .into_response())
 }
 
+/// One page of a collection `[Def §Pagination]`.
+///
+/// `items` was read with [`Page::probe`] — one more than the page — so whether objects remain is
+/// known without a count. When they do, the response carries `Link: <…>; rel="next"`
+/// `[CL API-15]`: the same collection and query, `skip` advanced by the page. The target is a
+/// relative reference built from the configured base path and the parsed query, never from `Host`
+/// or a forwarding header, so a client behind any proxy resolves it against the URL it used.
+pub fn ok_page<T: serde::Serialize>(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &Params,
+    collection: &str,
+    page: Page,
+    mut items: Vec<T>,
+) -> Result<Response, ApiError> {
+    let more = items.len() > page.limit;
+    items.truncate(page.limit);
+    let mut response = ok(state, headers, &items)?;
+    // An empty page has no last object for anything to remain after, and a `next` link that does
+    // not advance would send a follower round for ever (`?limit=0`).
+    if more && !items.is_empty() {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in params.0.iter().filter(|(key, _)| key != "skip") {
+            query.append_pair(key, value);
+        }
+        query.append_pair("skip", &(page.skip + items.len()).to_string());
+        let link = format!(
+            "<{}/{collection}?{}>; rel=\"next\"",
+            state.config.base_path.trim_end_matches('/'),
+            query.finish()
+        );
+        let value = axum::http::HeaderValue::from_str(&link)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        response
+            .headers_mut()
+            .insert(axum::http::header::LINK, value);
+    }
+    Ok(response)
+}
+
 /// A `201` with the created object.
 pub fn created<T: serde::Serialize>(value: &T) -> Result<Response, ApiError> {
     Ok((StatusCode::CREATED, Json(value)).into_response())
@@ -488,19 +542,43 @@ pub fn created<T: serde::Serialize>(value: &T) -> Result<Response, ApiError> {
 // Privacy helpers
 // ---------------------------------------------------------------------------
 
+/// A programme or an event: the two types target hiding applies to `[Def §Targeted Objects]`.
+pub trait Targeted {
+    /// Who may read it.
+    fn targeting(&self) -> crate::model::Targeting<'_>;
+    /// Replace its targeting with what a reader may see.
+    fn hide(&mut self, visible: crate::core::Visible);
+}
+
+impl Targeted for crate::model::Program {
+    fn targeting(&self) -> crate::model::Targeting<'_> {
+        self.content.targeting()
+    }
+    fn hide(&mut self, visible: crate::core::Visible) {
+        self.content.targets = visible.targets;
+        self.content.nested_targets = visible.nested;
+    }
+}
+
+impl Targeted for crate::model::Event {
+    fn targeting(&self) -> crate::model::Targeting<'_> {
+        self.content.targeting()
+    }
+    fn hide(&mut self, visible: crate::core::Visible) {
+        self.content.targets = visible.targets;
+        self.content.nested_targets = visible.nested;
+    }
+}
+
 /// Rewrite the targets on objects the storage layer has already admitted.
 ///
 /// Cardinality-preserving by construction: the storage query applied the same [`Access`] before it
-/// paginated, so everything here is visible and only its target list is narrowed. Dropping records
+/// paginated, so everything here is visible and only its targeting is narrowed. Dropping records
 /// at this point would silently shorten a page.
-pub fn hide_targets<T, F, S>(access: &Access, items: &mut [T], get: F, set: S)
-where
-    F: Fn(&T) -> &[Target],
-    S: Fn(&mut T, Vec<Target>),
-{
+pub fn hide_targets<T: Targeted>(access: &Access, items: &mut [T]) {
     for item in items {
-        if let Some(visible) = access.visible_targets(get(item)) {
-            set(item, visible);
+        if let Some(visible) = access.visible(item.targeting()) {
+            item.hide(visible);
         }
     }
 }
@@ -508,22 +586,16 @@ where
 /// Apply target hiding to a single object, or report it as missing.
 ///
 /// A hidden object is reported as `404`, never `403`: a `403` would confirm that the object exists,
-/// which is exactly what targeting conceals.
-pub fn require_visible<T, F, S>(
+/// which is exactly what targeting conceals `[Def §Targeted Objects]`.
+pub fn require_visible<T: Targeted>(
     access: &Access,
     mut item: T,
     object_type: ObjectType,
     id: &ObjectId,
-    get: F,
-    set: S,
-) -> Result<T, ApiError>
-where
-    F: Fn(&T) -> &[Target],
-    S: Fn(&mut T, Vec<Target>),
-{
-    match access.visible_targets(get(&item)) {
+) -> Result<T, ApiError> {
+    match access.visible(item.targeting()) {
         Some(visible) => {
-            set(&mut item, visible);
+            item.hide(visible);
             Ok(item)
         }
         None => Err(ApiError::NotFound {
@@ -831,7 +903,7 @@ pub async fn admin_outbox_retry(
 
 /// `GET /auth/server` — where to exchange credentials for a token.
 ///
-/// Required even when the VTN issues no tokens itself: `[Def §Token endpoint discovery]` says a VTN
+/// Required even when the VTN issues no tokens itself: `[Def §Token Endpoint Discovery]` says a VTN
 /// that expects its VENs to have been provisioned out of band **still** implements at least this
 /// endpoint, and may implement `POST /auth/token` or not. So this is unconditional and the grant is
 /// the optional half.
@@ -906,6 +978,11 @@ async fn auth_token_inner(state: AppState, headers: HeaderMap, body: Bytes) -> R
 }
 
 /// RFC 6749 §5.2: an error body, not a `problem` body — the token endpoint is OAuth2's, not ours.
+///
+/// Always `400`. The `authError` text says `invalid_client` is a `401`, but `/auth/token` declares
+/// its `401` with the `problem` schema and its `400` with `authError` `[API /auth/token]`; RFC 6749
+/// §5.2 requires `401` only for a client that authenticated with the `Authorization` header, and
+/// this endpoint reads credentials from the body. `400` keeps the body the path promises.
 fn oauth_error(error: crate::model::OAuthError) -> Response {
     (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
@@ -1097,12 +1174,17 @@ mod tests {
     }
 
     #[test]
-    fn pagination_is_bounded_by_the_schema() {
+    fn a_large_limit_is_capped_not_refused() {
+        // `[Def §Pagination]` `[CL API-16]`.
         assert_eq!(
             Params::parse(Some("limit=10&skip=5")).page().unwrap(),
             Page { skip: 5, limit: 10 }
         );
-        assert!(Params::parse(Some("limit=51")).page().is_err());
+        assert_eq!(
+            Params::parse(Some("limit=51")).page().unwrap(),
+            Page { skip: 0, limit: 50 }
+        );
+        assert!(Params::parse(Some("limit=-1")).page().is_err());
         assert!(Params::parse(Some("skip=-1")).page().is_err());
         assert!(Params::parse(Some("limit=abc")).page().is_err());
         assert_eq!(Params::parse(None).page().unwrap(), Page::default());

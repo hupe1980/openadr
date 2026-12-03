@@ -14,7 +14,9 @@ use crate::model::{ObjectId, ObjectType, Resource, ResourceName, ResourceRequest
 use crate::schema::PayloadGroup;
 
 use super::super::{ApiError, AppState, auth::Scope, store::ResourceQuery};
-use super::{Ctx, JsonBody, check_attributes, created, fanout_owned, ok, params, parse_id};
+use super::{
+    Ctx, JsonBody, check_attributes, created, fanout_owned, ok, ok_page, params, parse_id,
+};
 
 /// `GET /resources`
 pub async fn list(
@@ -25,6 +27,7 @@ pub async fn list(
 ) -> Result<Response, ApiError> {
     ctx.require_read()?;
     let p = params(&raw);
+    let page = p.page()?;
 
     let resources = state
         .storage
@@ -32,10 +35,10 @@ pub async fn list(
             ven_id: p.first("venID").map(parse_id).transpose()?,
             resource_name: p.parse_one::<ResourceName>("resourceName")?,
             access: ctx.owned_access(p.targets()?),
-            page: p.page()?,
+            page: page.probe(),
         })
         .await?;
-    ok(&state, &headers, &resources)
+    ok_page(&state, &headers, &p, "resources", page, resources)
 }
 
 /// `POST /resources`
@@ -46,8 +49,12 @@ pub async fn create(
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteVens)?;
     let request: ResourceRequest = body.parse()?;
-    check_attributes(&state, request.attributes(), PayloadGroup::VenAttribute)?;
-    let now = state.clock.now();
+    check_attributes(
+        &state,
+        request.attributes.as_ref(),
+        PayloadGroup::VenAttribute,
+    )?;
+    let now = state.stamp();
     // Built before the snapshot, because the snapshot is keyed on the object's owner — and a
     // resource's owner is its VEN's.
     let resource = build(&state, &ctx, request, now, None).await?;
@@ -83,8 +90,12 @@ pub async fn update(
     require_owner(&state, &ctx, &existing, &id).await?;
 
     let request: ResourceRequest = body.parse()?;
-    check_attributes(&state, request.attributes(), PayloadGroup::VenAttribute)?;
-    let resource = build(&state, &ctx, request, state.clock.now(), Some(&existing)).await?;
+    check_attributes(
+        &state,
+        request.attributes.as_ref(),
+        PayloadGroup::VenAttribute,
+    )?;
+    let resource = build(&state, &ctx, request, state.stamp(), Some(&existing)).await?;
     let fanout = owned_fanout(&state, &resource).await;
     let resource = state
         .storage
@@ -108,6 +119,13 @@ pub async fn delete(
     ok(&state, &HeaderMap::new(), &resource)
 }
 
+/// Turn a request body into the object to store, enforcing who may say what `[CL API-02, DEF-04,
+/// DEF-05]`.
+///
+/// Business logic names the VEN (`venID`) and may name its owner (`clientID`), which must then be
+/// that VEN's owner — a field read and then ignored is the shape of D-045. A VEN names neither: its
+/// resource joins its own VEN, and saying so anyway is a `403`, as is a non-empty `targets`. A VEN
+/// with no `ven` object yet gets `400`, because the request is premature rather than forbidden.
 async fn build(
     state: &AppState,
     ctx: &Ctx,
@@ -116,66 +134,72 @@ async fn build(
     existing: Option<&Resource>,
 ) -> Result<Resource, ApiError> {
     let placeholder = ObjectId::new("pending").expect("literal is a valid id");
-    match request {
-        ResourceRequest::Bl(bl) => {
-            if !ctx.is_business_logic() {
-                return Err(ApiError::Forbidden(
-                    "only business logic may send a BL_RESOURCE_REQUEST".into(),
+    let (ven_id, client_id, targets) = if ctx.is_business_logic() {
+        let ven_id = match (request.ven_id, existing) {
+            (Some(id), _) => id,
+            (None, Some(e)) => e.ven_id.clone(),
+            (None, None) => {
+                return Err(ApiError::BadRequest(
+                    "business logic must name the `venID` this resource belongs to `[CL API-02]`"
+                        .into(),
                 ));
             }
-            // 3.1.0 required `clientID` here and 3.1.1 removed it as redundant with `venID`. It is
-            // still accepted, and it is still *checked*: a field that is read and then ignored is
-            // the shape of D-045, and one naming a different client than the parent VEN's owner is
-            // either a bug in the caller or a mistake about which VEN this resource joins.
-            if let Some(claimed) = &bl.client_id {
-                let owner = state.storage.get_ven(&bl.ven_id).await?.client_id;
-                if claimed != &owner {
-                    return Err(ApiError::BadRequest(format!(
-                        "clientID {claimed} does not own venID {}; the resource's owner is its \
-                         VEN's owner ({owner})",
-                        bl.ven_id
-                    )));
-                }
-            }
-            Ok(Resource {
-                id: existing.map(|r| r.id.clone()).unwrap_or(placeholder),
-                created_date_time: existing.map(|r| r.created_date_time).unwrap_or(now),
-                modification_date_time: now,
-                object_type: ObjectType::Resource,
-                resource_name: bl.resource_name,
-                ven_id: bl.ven_id,
-                targets: bl.targets,
-                attributes: bl.attributes,
-            })
+        };
+        let owner = state.storage.get_ven(&ven_id).await?.client_id;
+        if let Some(claimed) = &request.client_id
+            && claimed != &owner
+        {
+            return Err(ApiError::BadRequest(format!(
+                "clientID {claimed} does not own venID {ven_id}; a resource's owner is its VEN's \
+                 owner ({owner})"
+            )));
         }
-        ResourceRequest::Ven(v) => {
-            // A VEN-written resource belongs to the caller's own VEN. 3.1.0 required the body to
-            // repeat that id, so it is accepted — but only when it agrees, because a body naming
-            // somebody else's VEN is either a bug or an attempt, and neither deserves silence.
-            let ven_id = own_ven_id(state, ctx).await?.ok_or_else(|| {
-                ApiError::Forbidden(
-                    "this client has no VEN object; create one before adding resources".into(),
-                )
-            })?;
-            if let Some(claimed) = &v.ven_id
-                && claimed != &ven_id
-            {
+        (ven_id, owner, request.targets)
+    } else {
+        for (present, field, who) in [
+            (
+                request.client_id.is_some(),
+                "clientID",
+                "the VTN writes it from the token",
+            ),
+            (
+                request.ven_id.is_some(),
+                "venID",
+                "a VEN's resource joins its own VEN",
+            ),
+            (
+                !request.targets.is_empty(),
+                "targets",
+                "only business logic grants them",
+            ),
+        ] {
+            if present {
                 return Err(ApiError::Forbidden(format!(
-                    "venID {claimed} is not this client's VEN"
+                    "a VEN may not set `{field}` on a resource; {who} `[CL API-02]`"
                 )));
             }
-            Ok(Resource {
-                id: existing.map(|r| r.id.clone()).unwrap_or(placeholder),
-                created_date_time: existing.map(|r| r.created_date_time).unwrap_or(now),
-                modification_date_time: now,
-                object_type: ObjectType::Resource,
-                resource_name: v.resource_name,
-                ven_id,
-                targets: existing.map(|e| e.targets.clone()).unwrap_or_default(),
-                attributes: v.attributes,
-            })
         }
-    }
+        let client_id = ctx.client_id()?.clone();
+        let ven_id = own_ven_id(state, ctx).await?.ok_or_else(|| {
+            ApiError::BadRequest(
+                "this client has no `ven` object; create one before its resources `[CL DEF-05]`"
+                    .into(),
+            )
+        })?;
+        let targets = existing.map(|e| e.targets.clone()).unwrap_or_default();
+        (ven_id, client_id, targets)
+    };
+    Ok(Resource {
+        id: existing.map(|r| r.id.clone()).unwrap_or(placeholder),
+        created_date_time: existing.map(|r| r.created_date_time).unwrap_or(now),
+        modification_date_time: now,
+        object_type: ObjectType::Resource,
+        resource_name: request.resource_name,
+        ven_id,
+        client_id,
+        targets,
+        attributes: request.attributes,
+    })
 }
 
 /// The VEN object belonging to the caller, if any.

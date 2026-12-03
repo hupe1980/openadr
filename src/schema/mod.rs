@@ -18,7 +18,7 @@ use crate::std_shim::{String, ToString, Vec, format};
 use core::fmt;
 use rust_decimal::Decimal;
 
-use crate::model::{Value, ValuesMap};
+use crate::model::{PayloadType, Value, ValuesMap};
 
 mod table;
 
@@ -181,9 +181,16 @@ pub fn reading_types() -> &'static [&'static str] {
 
 /// How many sub-intervals a payload implies.
 ///
-/// Returns 1 for anything that is not a scalar payload carrying several values.
+/// Returns 1 for anything that is not a scalar payload carrying several values. Reads the payload's
+/// own `type`; a payload typed with a `payloadLabel` needs [`subinterval_count_as`].
 pub fn subinterval_count(values: &ValuesMap) -> usize {
-    match lookup(values.value_type.as_str()) {
+    subinterval_count_as(values, &values.value_type)
+}
+
+/// [`subinterval_count`] for a payload whose enumerated type is `payload_type` — the type its
+/// label resolves to through [`resolve_payload_type`](crate::model::resolve_payload_type).
+pub fn subinterval_count_as(values: &ValuesMap, payload_type: &PayloadType) -> usize {
+    match lookup(payload_type.as_str()) {
         // Event intervals only: subdivision is a property of an event's timing, and an attribute
         // carrying several values divides nothing.
         Some(spec)
@@ -332,12 +339,30 @@ impl core::str::FromStr for Policy {
     }
 }
 
-/// Check one payload against its specification.
+/// Check one payload against its specification, by its own `type`.
 pub fn validate(values: &ValuesMap, group: PayloadGroup) -> Validity {
-    let name = values.value_type.as_str();
-    let Some(spec) = lookup(name) else {
+    validate_as(values, &values.value_type, group)
+}
+
+/// Check one payload as `payload_type` — the enumerated type its `payloadLabel` resolves to.
+///
+/// A violation names the payload as it appears on the wire and, when that is a label, the type it
+/// stands for: `kwh (USAGE)`, so a refusal points at the payload the client actually sent.
+pub fn validate_as(
+    values: &ValuesMap,
+    payload_type: &PayloadType,
+    group: PayloadGroup,
+) -> Validity {
+    let Some(spec) = lookup(payload_type.as_str()) else {
         return Validity::Unknown;
     };
+    let wire = values.value_type.as_str();
+    let shown = if wire == payload_type.as_str() {
+        wire.to_string()
+    } else {
+        format!("{wire} ({payload_type})")
+    };
+    let name = shown.as_str();
 
     let mut violations = Vec::new();
 
@@ -356,7 +381,7 @@ pub fn validate(values: &ValuesMap, group: PayloadGroup) -> Validity {
     // asked of `subinterval_count` rather than answered again here, because the expander asks it
     // too and two readings of "is this a subdivision" would let one accept what the other split.
     let count = values.values.len();
-    let treat_as_subintervals = subinterval_count(values) > 1;
+    let treat_as_subintervals = subinterval_count_as(values, payload_type) > 1;
     if !treat_as_subintervals
         && (count < spec.min_items || spec.max_items.is_some_and(|max| count > max))
     {
@@ -444,9 +469,23 @@ pub fn validate(values: &ValuesMap, group: PayloadGroup) -> Validity {
 
 /// Check a list of payloads, collecting every violation.
 pub fn validate_all(payloads: &[ValuesMap], group: PayloadGroup) -> Vec<PayloadViolation> {
+    validate_all_as(payloads, group, |t| t)
+}
+
+/// [`validate_all`], with each payload's `type` passed through `resolve` first — normally
+/// [`resolve_payload_type`](crate::model::resolve_payload_type) over the descriptors in force.
+pub fn validate_all_as<'a>(
+    payloads: &'a [ValuesMap],
+    group: PayloadGroup,
+    resolve: impl Fn(&'a PayloadType) -> &'a PayloadType,
+) -> Vec<PayloadViolation> {
     payloads
         .iter()
-        .flat_map(|p| validate(p, group).violations().to_vec())
+        .flat_map(|p| {
+            validate_as(p, resolve(&p.value_type), group)
+                .violations()
+                .to_vec()
+        })
         .collect()
 }
 

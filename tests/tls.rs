@@ -79,7 +79,7 @@ async fn serve_with(tls: TlsConfig, storage: SharedStorage, config: VtnConfig) -
                 .with_business_logic(BL, "bl".parse().unwrap()),
         ))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..config
         })
         .build();
@@ -88,7 +88,7 @@ async fn serve_with(tls: TlsConfig, storage: SharedStorage, config: VtnConfig) -
         let _ = vtn.serve_tls_on(listener, server_config).await;
     });
 
-    format!("https://localhost:{}/openadr3/3.1.0", addr.port())
+    format!("https://localhost:{}/openadr3/1.1.0", addr.port())
 }
 
 fn client(ca: &str, identity: Option<(&str, &str)>) -> reqwest::Client {

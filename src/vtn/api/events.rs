@@ -12,8 +12,8 @@ use crate::schema::PayloadGroup;
 
 use super::super::{ApiError, AppState, auth::Scope, store::EventQuery};
 use super::{
-    Ctx, JsonBody, check_payloads, created, fanout, hide_targets, ok, params, parse_id,
-    require_visible,
+    Ctx, JsonBody, check_labelled_payloads, created, fanout, hide_targets, ok, ok_page, params,
+    parse_id, require_visible,
 };
 
 /// `GET /events`
@@ -25,6 +25,7 @@ pub async fn list(
 ) -> Result<Response, ApiError> {
     ctx.require_read()?;
     let p = params(&raw);
+    let page = p.page()?;
 
     // `?active=true` is resolved against each event's stored window, inside the query, so that it
     // narrows the set *before* pagination cuts a page from it.
@@ -40,18 +41,13 @@ pub async fn list(
             program_id: p.first("programID").map(parse_id).transpose()?,
             active_at,
             access: access.clone(),
-            page: p.page()?,
+            page: page.probe(),
         })
         .await?;
 
     // Storage already applied `access`; this only narrows the targets each object shows.
-    hide_targets(
-        &access,
-        &mut events,
-        |e| &e.content.targets,
-        |e, t| e.content.targets = t,
-    );
-    ok(&state, &headers, &events)
+    hide_targets(&access, &mut events);
+    ok_page(&state, &headers, &p, "events", page, events)
 }
 
 /// `POST /events`
@@ -66,7 +62,7 @@ pub async fn create(
     let fanout = fanout(&state, ObjectType::Event).await;
     let event = state
         .storage
-        .create_event(request, state.clock.now(), &fanout)
+        .create_event(request, state.stamp(), &fanout)
         .await?;
     created(&event)
 }
@@ -85,8 +81,6 @@ pub async fn get(
         state.storage.get_event(&id).await?,
         ObjectType::Event,
         &id,
-        |e| &e.content.targets,
-        |e, t| e.content.targets = t,
     )?;
     ok(&state, &headers, &event)
 }
@@ -105,7 +99,7 @@ pub async fn update(
     let fanout = fanout(&state, ObjectType::Event).await;
     let event = state
         .storage
-        .update_event(&id, request, state.clock.now(), &fanout)
+        .update_event(&id, request, state.stamp(), &fanout)
         .await?;
     ok(&state, &HeaderMap::new(), &event)
 }
@@ -133,10 +127,22 @@ pub async fn delete(
 fn validate_event(state: &AppState, request: &EventRequest) -> Result<(), ApiError> {
     if let Some(intervals) = &request.intervals {
         for interval in intervals {
-            check_payloads(state, &interval.payloads, PayloadGroup::Event)?;
+            check_labelled_payloads(
+                state,
+                &interval.payloads,
+                PayloadGroup::Event,
+                request.payload_descriptors.as_deref().unwrap_or_default(),
+            )?;
         }
     }
     check_durations_run_forwards(request)?;
+    // A VEN handed conditions it cannot evaluate would report on a schedule nobody asked for, or
+    // never; the business logic should hear that now `[CL API-13]`.
+    for (index, descriptor) in request.report_descriptors.iter().flatten().enumerate() {
+        descriptor
+            .conditions()
+            .map_err(|e| ApiError::BadRequest(format!("reportDescriptors[{index}]: {e}")))?;
+    }
     // The sequence rather than one pass: it resolves the implied interval structure as well, so an
     // `intervalPeriod` whose duration cannot be added to its start is caught here too.
     IntervalExpander::at(state.clock.now())

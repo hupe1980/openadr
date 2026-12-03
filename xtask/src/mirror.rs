@@ -1,12 +1,13 @@
-//! The local specification mirror, held at the commit `spec.lock` pins.
+//! The local checkout of the Alliance's enumeration schemas, held at the commit `spec.lock` pins.
 //!
-//! The pinned commit is fetched *by hash* and checked out detached. That works from an empty
-//! directory, from a stale checkout and from a history with no common ancestor — the case
-//! `git pull --ff-only` could not cross when the mirror was rewritten on 2026-09-30. A mirror with
-//! local changes is refused rather than discarded, and every reader goes through [`verify`], so a
-//! mirror at any other commit fails every check with the instruction that fixes it.
+//! Written for the 3.1.0 specification mirror, whose history was rewritten once, and kept for the
+//! schemas repository because nothing about that risk is specific to one repository. The pinned
+//! commit is fetched *by hash* and checked out detached. That works from an empty directory, from a
+//! stale checkout and from a history with no common ancestor — the case `git pull --ff-only` could
+//! not cross when the mirror was rewritten on 2026-09-30. A checkout with local changes is refused rather than discarded, and every reader goes through [`verify`], so a
+//! checkout at any other commit fails every check with the instruction that fixes it.
 
-use std::{collections::BTreeSet, fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
@@ -17,7 +18,7 @@ pub fn verify(dir: &Path, pin: &SpecPin) -> Result<()> {
     let head = git_output(dir, &["rev-parse", "HEAD"]).ok();
     if head.as_deref() != Some(pin.commit.as_str()) {
         bail!(
-            "the specification mirror at {} is {}, but {PIN_PATH} pins {}.\n\
+            "the enumeration schemas checkout at {} is {}, but {PIN_PATH} pins {}.\n\
              Run `cargo xtask spec-sync`.",
             dir.display(),
             head.map_or_else(|| "missing".to_string(), |h| format!("at {}", &h[..12])),
@@ -28,7 +29,7 @@ pub fn verify(dir: &Path, pin: &SpecPin) -> Result<()> {
 }
 
 /// Put `dir` at the pinned commit; with `update`, at the remote's head instead, returning the new
-/// pin when it moved. Refuses a mirror with local changes (spec-pin/SR-004).
+/// pin when it moved. Refuses a checkout with local changes (spec-pin/SR-004).
 pub fn sync(dir: &Path, pin: &SpecPin, update: bool) -> Result<Option<SpecPin>> {
     prepare(dir, &pin.url)?;
     if !update {
@@ -41,11 +42,7 @@ pub fn sync(dir: &Path, pin: &SpecPin, update: bool) -> Result<Option<SpecPin>> 
         git_output(dir, &["rev-parse", "FETCH_HEAD"])?,
     )?;
     if &next == pin {
-        println!(
-            "specification {} @ {}: already at head",
-            pin.url,
-            pin.short()
-        );
+        println!("schemas {} @ {}: already at head", pin.url, pin.short());
         checkout(dir, &pin.url, &pin.commit)?;
         return Ok(None);
     }
@@ -65,7 +62,7 @@ fn prepare(dir: &Path, remote: &str) -> Result<()> {
         let dirty = git_output(dir, &["status", "--porcelain"])?;
         if !dirty.is_empty() {
             bail!(
-                "the specification mirror at {} has local changes; nothing was touched:\n{dirty}",
+                "the enumeration schemas checkout at {} has local changes; nothing was touched:\n{dirty}",
                 dir.display()
             );
         }
@@ -88,29 +85,9 @@ fn checkout(dir: &Path, remote: &str, commit: &str) -> Result<()> {
     git(dir, &["checkout", "--quiet", "--detach", commit])
 }
 
-/// Print what moving the pin changes: the commits, the versions `VERSIONS.yaml` lists, the files.
+/// Print what moving the pin changes: the commits, then the files.
 fn describe_move(dir: &Path, from: &SpecPin, to: &SpecPin) {
-    println!(
-        "specification {}\n  {} → {}",
-        from.url,
-        from.short(),
-        to.short()
-    );
-    let versions = |commit: &str| -> BTreeSet<String> {
-        git_output(dir, &["show", &format!("{commit}:VERSIONS.yaml")])
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("- version:"))
-            .map(|v| v.trim().trim_matches('"').to_string())
-            .collect()
-    };
-    let (before, after) = (versions(&from.commit), versions(&to.commit));
-    for added in after.difference(&before) {
-        println!("  + version {added}");
-    }
-    for dropped in before.difference(&after) {
-        println!("  - version {dropped}");
-    }
+    println!("schemas {}\n  {} → {}", from.url, from.short(), to.short());
     match git_output(dir, &["diff", "--stat", &from.commit, &to.commit]) {
         Ok(stat) => println!("{stat}"),
         Err(_) => println!("  (the old commit is gone upstream, so no file diff is available)"),

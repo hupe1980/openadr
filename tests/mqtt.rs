@@ -34,7 +34,7 @@ use openadr::{
     vtn::{
         Vtn, VtnConfig,
         auth::StaticTokenAuth,
-        notify::{Delivery, MqttConfig, MqttNotifier, Notifier, Notifiers, Route},
+        notify::{Delivery, MqttConfig, MqttNotifier, Notifier, Notifiers, Route, UploadOutcome},
         store::MemoryStorage,
     },
 };
@@ -136,7 +136,6 @@ async fn a_targeted_event_reaches_only_the_entitled_vens_private_topic() {
             &router,
             "/vens",
             json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": client,
                 "venName": name,
                 "targets": [target],
@@ -197,7 +196,9 @@ async fn a_targeted_event_reaches_only_the_entitled_vens_private_topic() {
     assert_eq!(body["operation"], "CREATE");
     assert_eq!(body["objectType"], "EVENT");
     assert_eq!(body["object"]["id"], event_id);
-    assert_eq!(body["targets"], json!(["group1"]));
+    // 1.1.0 has no envelope `targets` `[CL API-08]`; the embedded object carries the trimmed list.
+    assert!(body.get("targets").is_none(), "{body}");
+    assert_eq!(body["object"]["targets"], json!(["group1"]));
 
     // QoS 1, so the outbox entry was removed only after the broker acknowledged it; unretained,
     // because a retained delete on a per-VEN topic outlives the grant that put it there.
@@ -229,7 +230,6 @@ async fn a_report_reaches_only_its_owners_private_topic() {
             &router,
             "/vens",
             json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": client,
                 "venName": name,
             }),
@@ -302,7 +302,7 @@ async fn a_report_reaches_only_its_owners_private_topic() {
         &router,
         VEN_A,
         "/resources",
-        json!({ "objectType": "VEN_RESOURCE_REQUEST", "resourceName": "meter-1" }),
+        json!({ "resourceName": "meter-1" }),
     )
     .await;
     vtn.dispatcher().drain().await;
@@ -334,7 +334,7 @@ async fn the_topic_a_ven_is_told_to_watch_is_the_topic_the_vtn_publishes_to() {
     let ven_a = post(
         &router,
         "/vens",
-        json!({ "objectType": "BL_VEN_REQUEST", "clientID": "client-a", "venName": "ven-a" }),
+        json!({ "clientID": "client-a", "venName": "ven-a" }),
     )
     .await["id"]
         .as_str()
@@ -343,7 +343,7 @@ async fn the_topic_a_ven_is_told_to_watch_is_the_topic_the_vtn_publishes_to() {
     post(
         &router,
         "/vens",
-        json!({ "objectType": "BL_VEN_REQUEST", "clientID": "client-b", "venName": "ven-b" }),
+        json!({ "clientID": "client-b", "venName": "ven-b" }),
     )
     .await;
 
@@ -353,12 +353,11 @@ async fn the_topic_a_ven_is_told_to_watch_is_the_topic_the_vtn_publishes_to() {
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
-                .uri(format!("/openadr3/3.1.0/vens/{ven_a}"))
+                .uri(format!("/openadr3/1.1.0/vens/{ven_a}"))
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "objectType": "BL_VEN_REQUEST",
                         "clientID": "client-a",
                         "venName": "ven-a-renamed",
                     }))
@@ -419,12 +418,12 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
     tokio::spawn(async move {
         let _ = axum::serve(listener, served).await;
     });
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
 
     let ven_id = post(
         &router,
         "/vens",
-        json!({ "objectType": "BL_VEN_REQUEST", "clientID": "bl", "venName": "ven-push" }),
+        json!({ "clientID": "bl", "venName": "ven-push" }),
     )
     .await["id"]
         .as_str()
@@ -482,12 +481,11 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
-                .uri(format!("/openadr3/3.1.0/vens/{ven_id}"))
+                .uri(format!("/openadr3/1.1.0/vens/{ven_id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "objectType": "BL_VEN_REQUEST",
                         "clientID": "bl",
                         "venName": "ven-push-renamed",
                     }))
@@ -508,7 +506,7 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
 
 /// The VEN reaches the broker as its own `clientID`, carrying its access token as the password.
 ///
-/// `[Notifiers §12.2]` names both halves, and the VTN's ACL callback derives everything from the
+/// `[Def §Notifier Constants]` names both halves, and the VTN's ACL callback derives everything from the
 /// *username*: `POST /internal/mqtt/acl` has a username and a topic and no token, so a VEN that
 /// connects under the wrong name is a VEN the broker will refuse — silently, in a reconnect loop.
 ///
@@ -534,7 +532,7 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
     // so the URL has to be the one this VTN is actually reachable at.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
 
     let auth = InternalAuth::builder(format!("{base}/auth/token"))
         .client("bl", "bl-secret", Scopes::new(Scope::BUSINESS_LOGIC))
@@ -547,11 +545,12 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
         .storage(MemoryStorage::shared())
         .authenticator(Arc::new(auth))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             mqtt_topic_prefix: PREFIX.into(),
             ..Default::default()
         })
         .mqtt(MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec![broker.url()],
             serialization: Serialization::Json,
             // The placeholder, which is the whole point.
@@ -579,13 +578,10 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
         .unwrap();
     let ven_object = bl
         .vens()
-        .create(&openadr::model::VenRequest::Bl(
-            openadr::model::BlVenRequest {
-                client_id: VEN_CLIENT.parse().unwrap(),
-                ven_name: "ven-7".parse().unwrap(),
-                targets: Vec::new(),
-                attributes: None,
-            },
+        .create(&openadr::model::VenRequest::for_client(
+            VEN_CLIENT.parse().unwrap(),
+            "ven-7".parse().unwrap(),
+            Vec::new(),
         ))
         .await
         .unwrap();
@@ -646,11 +642,11 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
         "the broker password is not the token this client authenticates to the VTN with"
     );
 
-    // `[Notifiers §12.2]`: the token travels as the MQTT password, under the username the token
+    // `[Def §Notifier Constants]`: the token travels as the MQTT password, under the username the token
     // proved. That is what the assertions above establish, and it is the authentication method
-    // `GET /notifiers` advertises `[Notifiers §12]`.
+    // `GET /notifiers` advertises `[Def §Notifier Constants]`.
     //
-    // `[Notifiers §11.2]`, `[Notifiers §22.9]` and `[Def §MQTT]`: "MQTT brokers and clients MUST
+    // `[Def §Security > MQTT]`: "MQTT brokers and clients MUST
     // support MQTT version 3.1.1 (or later)". Read off the CONNECT packet rather than off the
     // client library's documentation — a version requirement satisfied by a dependency's default
     // is one nobody notices changing.
@@ -660,6 +656,401 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
         *level >= 4,
         "the VEN connected with protocol level {level}; 4 is MQTT 3.1.1 and is the floor"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Upload `[Def §MQTT Upstream]`
+// ---------------------------------------------------------------------------
+
+const VEN_B: &str = "ven-b-secret";
+
+/// A VTN that takes uploads, with `client-a` in `group1`, `client-b` in `group2`, and an event for
+/// each group. Returns the two VEN ids and the two event ids.
+async fn upload_vtn(broker: &Broker) -> (Vtn, Router, [String; 2], [String; 2]) {
+    let vtn = Vtn::builder()
+        .storage(MemoryStorage::shared())
+        .authenticator(Arc::new(
+            StaticTokenAuth::new("http://vtn.test/auth/token")
+                .with_business_logic(BL, ClientId::new("bl").unwrap())
+                .with_ven(VEN_A, ClientId::new("client-a").unwrap())
+                .with_ven(VEN_B, ClientId::new("client-b").unwrap()),
+        ))
+        .clock(Arc::new(FixedClock::new(now())))
+        .config(VtnConfig {
+            base_path: "/openadr3/1.1.0".into(),
+            mqtt_topic_prefix: PREFIX.into(),
+            ..Default::default()
+        })
+        .mqtt(MqttNotifierBinding {
+            upstream_supported: false,
+            uris: vec![broker.url()],
+            serialization: Serialization::Json,
+            authentication: MqttAuthentication::Anonymous,
+        })
+        .mqtt_business_logic_clients([ClientId::new("bl").unwrap()])
+        .mqtt_publisher_client(ClientId::new("vtn").unwrap())
+        .mqtt_uploads(MqttConfig::new(broker.url()).with_credentials("vtn", "vtn-secret"))
+        .notifier(
+            Notifiers::new()
+                .with(MqttNotifier::connect(MqttConfig::new(broker.url())).unwrap())
+                .shared(),
+        )
+        .build();
+    let router = vtn.router();
+    let program = post(&router, "/programs", json!({ "programName": "tou" })).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut vens = Vec::new();
+    let mut events = Vec::new();
+    for (client, group) in [("client-a", "group1"), ("client-b", "group2")] {
+        let ven = post(
+            &router,
+            "/vens",
+            json!({ "clientID": client, "venName": client, "targets": [group] }),
+        )
+        .await;
+        vens.push(ven["id"].as_str().unwrap().to_string());
+        let event = post(
+            &router,
+            "/events",
+            json!({ "programID": program, "eventName": group, "targets": [group] }),
+        )
+        .await;
+        events.push(event["id"].as_str().unwrap().to_string());
+    }
+    let vens: [String; 2] = vens.try_into().unwrap();
+    let events: [String; 2] = events.try_into().unwrap();
+    (vtn, router, vens, events)
+}
+
+fn upload(event: &str, operation: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "objectType": "REPORT",
+        "operation": operation,
+        "object": {
+            "eventID": event, "clientName": "ven-a",
+            "resources": [{ "resourceName": "meter", "intervals": [
+                { "id": 0, "payloads": [{ "type": "USAGE", "values": [1.5] }] }] }]
+        }
+    }))
+    .unwrap()
+}
+
+async fn status_of(router: &Router, token: &str, path: &str) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/openadr3/1.1.0{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn acl(router: &Router, username: &str, action: &str, topic: &str) -> String {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/internal/mqtt/acl")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(
+                        &json!({ "username": username, "action": action, "topic": topic }),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    body["result"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_ven_is_told_its_own_upload_topic_and_business_logic_is_refused() {
+    let broker = Broker::start().await;
+    let (_vtn, router, [ven_a, _], _) = upload_vtn(&broker).await;
+    let (status, body) = status_of(&router, VEN_A, "/notifiers/mqtt/topics/upload/report").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mine = format!("{PREFIX}/upload/reports/{ven_a}");
+    assert_eq!(body["topics"]["CREATE"], mine.as_str());
+    assert!(body["topics"].get("ALL").is_none(), "{body}");
+    // "On a request to the above endpoint by a BL client, A VTN SHALL NOT provide upload topics
+    // and will instead respond with a FORBIDDEN status code."
+    let (status, body) = status_of(&router, BL, "/notifiers/mqtt/topics/upload/report").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (_, notifiers) = status_of(&router, VEN_A, "/notifiers").await;
+    assert_eq!(notifiers["MQTT"]["upstreamSupported"], true, "{notifiers}");
+}
+
+/// `[Def §VEN PUSH]`: "A VEN MUST only be permitted to publish to topics explicitly granted to it
+/// during the discovery process" — the ACL row by row.
+#[tokio::test]
+async fn the_broker_lets_a_ven_publish_only_on_its_own_upload_topic() {
+    let broker = Broker::start().await;
+    let (_vtn, router, [ven_a, ven_b], _) = upload_vtn(&broker).await;
+    let a_topic = format!("{PREFIX}/upload/reports/{ven_a}");
+    let filter = format!("{PREFIX}/upload/reports/+");
+    let cases = [
+        ("client-a", "publish", a_topic.clone(), "allow"),
+        // spec-v110-optional/SR-001: another VEN's topic, however it got the name.
+        ("client-b", "publish", a_topic.clone(), "deny"),
+        (
+            "client-a",
+            "publish",
+            format!("{PREFIX}/upload/reports/{ven_b}"),
+            "deny",
+        ),
+        ("client-a", "publish", filter.clone(), "deny"),
+        // spec-v110-optional/SR-003: uploads are read by the VTN's ingest and nobody else.
+        ("vtn", "subscribe", filter.clone(), "allow"),
+        ("client-a", "subscribe", a_topic.clone(), "deny"),
+        ("bl", "subscribe", filter.clone(), "deny"),
+        ("bl", "subscribe", format!("{PREFIX}/#"), "deny"),
+        ("bl", "subscribe", "+/upload/reports/+".to_string(), "deny"),
+        ("vtn", "subscribe", format!("{PREFIX}/#"), "deny"),
+        // Unchanged: business logic's collection topics, and the VTN's own notifications.
+        (
+            "bl",
+            "subscribe",
+            format!("{PREFIX}/events/create"),
+            "allow",
+        ),
+        ("vtn", "publish", format!("{PREFIX}/events/create"), "allow"),
+        (
+            "client-a",
+            "publish",
+            format!("{PREFIX}/events/create"),
+            "deny",
+        ),
+    ];
+    for (username, action, topic, expected) in cases {
+        assert_eq!(
+            acl(&router, username, action, &topic).await,
+            expected,
+            "{username} {action} {topic}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_upload_is_filed_as_the_topics_ven_through_the_rest_write_path() {
+    let broker = Broker::start().await;
+    let (vtn, router, [ven_a, _], [theirs_a, theirs_b]) = upload_vtn(&broker).await;
+    let ingest = vtn.uploads().expect("uploads are configured");
+    let topic = format!("{PREFIX}/upload/reports/{ven_a}");
+
+    let outcome = ingest.handle(&topic, &upload(&theirs_a, "POST")).await;
+    let UploadOutcome::Stored(id) = outcome else {
+        panic!("{outcome:?}")
+    };
+    let (status, report) = status_of(&router, VEN_A, &format!("/reports/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    // spec-v110-optional/SR-001: stored under the topic's VEN.
+    assert_eq!(
+        report["clientID"], "client-a",
+        "the owner comes from the topic"
+    );
+
+    // The same notifications as `POST /reports`: the owner's private topic.
+    vtn.dispatcher().drain().await;
+    let to_owner = format!("{PREFIX}/reports/vens/{ven_a}/create");
+    assert!(
+        broker.published().iter().any(|p| p.topic == to_owner),
+        "{:?}",
+        broker
+            .published()
+            .iter()
+            .map(|p| &p.topic)
+            .collect::<Vec<_>>()
+    );
+
+    // spec-v110-optional/SR-002: refused exactly where `POST /reports` refuses — an event venA was never sent.
+    assert_eq!(
+        ingest.handle(&topic, &upload(&theirs_b, "POST")).await,
+        UploadOutcome::Dropped("refused")
+    );
+    // FR-004: only POST is defined.
+    for operation in ["PUT", "DELETE"] {
+        assert_eq!(
+            ingest.handle(&topic, &upload(&theirs_a, operation)).await,
+            UploadOutcome::Dropped("operation")
+        );
+    }
+    assert_eq!(
+        ingest.handle(&topic, b"{not json").await,
+        UploadOutcome::Dropped("malformed")
+    );
+    // spec-v110-optional/SR-004: an oversized body is dropped before it is parsed.
+    let huge = vec![b' '; vtn.state().config.max_body_bytes + 1];
+    assert_eq!(
+        ingest.handle(&topic, &huge).await,
+        UploadOutcome::Dropped("too_large")
+    );
+    assert_eq!(
+        ingest
+            .handle(
+                &format!("{PREFIX}/upload/reports/nobody"),
+                &upload(&theirs_a, "POST")
+            )
+            .await,
+        UploadOutcome::Dropped("unknown_ven")
+    );
+
+    let (_, reports) = status_of(&router, BL, "/reports").await;
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    let metrics = vtn.state().metrics.render(&Default::default());
+    assert!(
+        metrics.contains("openadr_mqtt_uploads_total{outcome=\"stored\"} 1"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("openadr_mqtt_uploads_total{outcome=\"operation\"} 2"));
+}
+
+#[tokio::test]
+async fn an_upload_published_on_the_broker_reaches_the_store() {
+    use openadr::mqtt::{BrokerAddress, Connection, ConnectionConfig, QoS};
+
+    let broker = Broker::start().await;
+    let (vtn, router, [ven_a, _], [event_a, _]) = upload_vtn(&broker).await;
+    let ingest = vtn.uploads().unwrap().clone().spawn().unwrap();
+    // The ingest subscribes as part of connecting; wait for that SUBSCRIBE to land.
+    let filter = format!("{PREFIX}/upload/reports/+");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !broker.subscribed(&filter) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the ingest subscribes to every VEN's upload topic");
+
+    let (events, _incoming) = tokio::sync::mpsc::channel(8);
+    let ven = Connection::open(
+        BrokerAddress::parse(&broker.url()).unwrap(),
+        ConnectionConfig {
+            client_id: "client-a".into(),
+            ..Default::default()
+        },
+        Vec::new(),
+        events,
+    );
+    ven.publish(
+        &format!("{PREFIX}/upload/reports/{ven_a}"),
+        upload(&event_a, "POST"),
+        QoS::AtLeastOnce,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let filed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, reports) = status_of(&router, VEN_A, "/reports").await;
+            if let Some(report) = reports.as_array().and_then(|r| r.first()) {
+                return report.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the uploaded report is filed");
+    assert_eq!(filed["eventID"], event_a.as_str());
+    ingest.abort();
+}
+
+#[tokio::test]
+async fn a_ven_files_over_mqtt_when_the_vtn_takes_uploads_and_over_rest_when_not() {
+    use openadr::client::{Client, VirtualEndNode};
+    use openadr::model::{ClientName, ReportRequest};
+    use openadr::ven::{MqttUpload, VenConfig, VenRuntime};
+
+    let broker = Broker::start().await;
+    let (vtn, router, [_, _], [event_a, _]) = upload_vtn(&broker).await;
+    let ingest = vtn.uploads().unwrap().clone().spawn().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/openadr3/1.1.0", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+
+    let client = Client::<VirtualEndNode>::builder(&base)
+        .unwrap()
+        .bearer_token(VEN_A)
+        .build()
+        .unwrap();
+    let ven = VenRuntime::new(client, VenConfig::new("client-a".parse().unwrap()));
+    ven.register().await.unwrap();
+    let upload = MqttUpload::connect(&ven)
+        .await
+        .unwrap()
+        .expect("this VTN says upstreamSupported");
+    assert_eq!(
+        upload.topic(),
+        format!("{PREFIX}/upload/reports/{}", ven.ven_id().unwrap())
+    );
+    upload
+        .upload(&ReportRequest::new(
+            event_a.parse().unwrap(),
+            ClientName::new("client-a").unwrap(),
+            Vec::new(),
+        ))
+        .await
+        .expect("the broker acknowledges the upload");
+    let filed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, reports) = status_of(&router, VEN_A, "/reports").await;
+            if let Some(report) = reports.as_array().and_then(|r| r.first()) {
+                return report.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the upload is filed");
+    assert_eq!(filed["clientID"], "client-a");
+
+    // A VTN that takes no uploads leaves the VEN on REST.
+    let plain = Broker::start().await;
+    let (_plain_vtn, plain_router) = vtn_with(&plain);
+    post(
+        &plain_router,
+        "/vens",
+        json!({ "clientID": "client-a", "venName": "client-a" }),
+    )
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_base = format!("http://{}/openadr3/1.1.0", listener.local_addr().unwrap());
+    let plain_server = tokio::spawn(axum::serve(listener, plain_router).into_future());
+    let ven = VenRuntime::new(
+        Client::<VirtualEndNode>::builder(&plain_base)
+            .unwrap()
+            .bearer_token(VEN_A)
+            .build()
+            .unwrap(),
+        VenConfig::new("client-a".parse().unwrap()),
+    );
+    ven.register().await.unwrap();
+    assert!(MqttUpload::connect(&ven).await.unwrap().is_none());
+
+    ingest.abort();
+    server.abort();
+    plain_server.abort();
 }
 
 // ---------------------------------------------------------------------------
@@ -677,11 +1068,12 @@ fn vtn_with(broker: &Broker) -> (Vtn, Router) {
         ))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             mqtt_topic_prefix: PREFIX.into(),
             ..Default::default()
         })
         .mqtt(MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec![broker.url()],
             serialization: Serialization::Json,
             authentication: MqttAuthentication::Anonymous,
@@ -704,7 +1096,7 @@ async fn get(router: &Router, path: &str) -> Value {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/openadr3/3.1.0{path}"))
+                .uri(format!("/openadr3/1.1.0{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {BL}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -730,7 +1122,7 @@ async fn post_as(router: &Router, token: &str, path: &str, body: Value) -> Value
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/openadr3/3.1.0{path}"))
+                .uri(format!("/openadr3/1.1.0{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(serde_json::to_vec(&body).unwrap()))
@@ -761,10 +1153,12 @@ async fn post_as(router: &Router, token: &str, path: &str, body: Value) -> Value
 /// real EMQX from `deploy/compose.yaml` for the ones a toy cannot settle — an ACL that refuses.
 struct Broker {
     addr: std::net::SocketAddr,
+    /// Live subscriptions, so a test can wait on a SUBSCRIBE rather than on a clock.
+    subscribers: Subscribers,
     received: Arc<Mutex<Vec<Published>>>,
     /// The credentials every CONNECT carried, in arrival order.
     ///
-    /// `[Notifiers §12.2]` says the access token travels as the MQTT *password* and the identity as
+    /// `[Def §Notifier Constants]` says the access token travels as the MQTT *password* and the identity as
     /// the *username* — and the VTN's ACL callback derives what may be subscribed to from that
     /// username alone. So the username reaching the broker is not a detail: it is the whole input
     /// to the authorization decision, and nothing observed it until this recorded it.
@@ -830,7 +1224,17 @@ impl Broker {
             addr,
             received,
             connections,
+            subscribers,
         }
+    }
+
+    /// Whether some connection has subscribed with exactly this filter.
+    fn subscribed(&self, filter: &str) -> bool {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.filters.iter().any(|f| f == filter))
     }
 
     fn url(&self) -> String {

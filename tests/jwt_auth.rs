@@ -346,7 +346,7 @@ async fn an_unknown_key_id_refetches_once_and_then_stops() {
 
 #[tokio::test]
 async fn the_claim_the_client_identity_is_read_from_is_configurable() {
-    // `[Def §VEN created object privacy]` says only that the VTN discovers the `clientID` "by means
+    // `[Def §VEN Created Object Privacy]` says only that the VTN discovers the `clientID` "by means
     // not specified here". Keycloak puts it in `azp`, many servers in `client_id`, some only in
     // `sub` — so this is a knob, and a knob nothing exercised. Reading the wrong claim gives a
     // principal that owns nothing, which looks exactly like a VEN with no objects.
@@ -526,5 +526,37 @@ async fn scopes_are_read_from_either_shape() {
     assert!(
         principal.is_business_logic(),
         "read_all is what makes a caller business logic"
+    );
+}
+
+/// An authorization-service outage reaches the client as `503` with no challenge `[CL API-09]`: a
+/// `401` would send a VEN to fetch a new token — from the service that is down — and an operator
+/// hunting for a credential problem that does not exist.
+#[tokio::test]
+async fn an_outage_is_503_end_to_end_and_never_a_challenge() {
+    use tower::ServiceExt as _;
+    let server = Jwks::broken().await;
+    let vtn = openadr::vtn::Vtn::builder()
+        .storage(openadr::vtn::store::MemoryStorage::shared())
+        .authenticator(Arc::new(server.authenticator()))
+        .build();
+    let response = vtn
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/openadr3/1.1.0/programs")
+                .header("authorization", format!("Bearer {}", token(valid_claims())))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        response.headers().get("www-authenticate").is_none(),
+        "an outage is not a rejection of the credential"
     );
 }

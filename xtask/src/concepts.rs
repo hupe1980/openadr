@@ -73,8 +73,8 @@ pub fn run(root: &Path, write_index: bool) -> Result<()> {
     // A check that reads no files is a check that cannot fail (D-072).
     let mut sources = Vec::new();
     collect(&root.join("concepts"), "md", &mut sources)?;
-    // `concepts/reference/` is third-party material — the specification mirror — whose Markdown
-    // follows its authors' conventions, not these.
+    // `concepts/reference/` is third-party material — the schemas and the release package — whose
+    // Markdown follows its authors' conventions, not these.
     let reference = root.join("concepts/reference");
     sources.retain(|path| !path.starts_with(&reference));
     collect(&root.join("src"), "rs", &mut sources)?;

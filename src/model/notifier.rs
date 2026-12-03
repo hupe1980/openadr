@@ -1,6 +1,6 @@
 //! Notifier discovery: `GET /notifiers` and the MQTT topic endpoints.
 //!
-//! OpenADR 3.1 generalised push delivery. A client asks the VTN which *notifier bindings* it
+//! OpenADR 3 (since 3.1.0) generalised push delivery. A client asks the VTN which *notifier bindings* it
 //! supports, then asks for the topic names it may subscribe to. Everything below the REST layer —
 //! connecting to a broker, subscribing — happens in the binding's own protocol.
 
@@ -78,23 +78,37 @@ pub struct MqttNotifierBinding {
     pub serialization: Serialization,
     /// Authentication method.
     pub authentication: MqttAuthentication,
+    /// Whether clients may publish to the VTN's upload topics `[Def §MQTT Upstream]`.
+    #[serde(
+        rename = "upstreamSupported",
+        default,
+        skip_serializing_if = "core::ops::Not::not"
+    )]
+    pub upstream_supported: bool,
 }
 
 /// Response of `GET /notifiers`.
 ///
-/// `[Def §Information Model]` and `[Notifiers §notifiersResponse]` require `WEBHOOK` to be `true`;
+/// `[Def §Notifier Constants]` require `WEBHOOK` to be `true`;
 /// the key exists so a future revision can make webhooks optional without changing the discovery
 /// shape. This VTN reports whether a transport is actually installed, which is a documented
 /// departure — a `true` a subscriber cannot rely on costs it real notifications.
 ///
-/// `[Notifiers §12]` is the other requirement here: the binding tells a client the authentication
+/// `[Def §Notifier Constants]` is the other requirement here: the binding tells a client the authentication
 /// method and what it needs to connect, which is [`MqttAuthentication`] — including the certificate,
-/// key and CA that `[Notifiers §12.3]` requires of a VTN offering mTLS.
+/// key and CA that `[Def §Notifier Constants]` requires of a VTN offering mTLS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifiersResponse {
     /// Whether webhook subscriptions are available. Must be `true`.
     #[serde(rename = "WEBHOOK")]
     pub webhook: bool,
+    /// Whether the WebSocket binding is offered `[Def §Notifications]`.
+    #[serde(
+        rename = "WEBSOCKET",
+        default,
+        skip_serializing_if = "core::ops::Not::not"
+    )]
+    pub websocket: bool,
     /// MQTT binding details, when the VTN has a broker.
     #[serde(rename = "MQTT", default, skip_serializing_if = "Option::is_none")]
     pub mqtt: Option<MqttNotifierBinding>,
@@ -104,6 +118,7 @@ impl Default for NotifiersResponse {
     fn default() -> Self {
         Self {
             webhook: true,
+            websocket: false,
             mqtt: None,
         }
     }
@@ -146,6 +161,22 @@ impl TopicsResponse {
         }
     }
 
+    /// The answer of `GET /notifiers/mqtt/topics/upload/report`: one topic for every operation.
+    ///
+    /// The request body's `operation` already says which, so one requestor-specific topic is the
+    /// whole answer `[Def §MQTT Upstream]`. `ALL` is omitted: it names a wildcard, and a wildcard
+    /// cannot be published to.
+    pub fn upload(topic: &str) -> Self {
+        Self {
+            topics: NotifierTopics {
+                create: Some(topic.into()),
+                update: topic.into(),
+                delete: topic.into(),
+                all: None,
+            },
+        }
+    }
+
     /// The same, minus `create`, for a topic scoped to a single existing object.
     pub fn under_without_create(prefix: &str) -> Self {
         let mut r = Self::under(prefix);
@@ -154,15 +185,69 @@ impl TopicsResponse {
     }
 }
 
+/// What `mqttUploadRequest.operation` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum UploadOperation {
+    /// Create the object — the one operation a VTN can act on.
+    Post,
+    /// Update it. `object` is a `reportRequest`, which names no report, so nothing says which.
+    Put,
+    /// Delete it, with the same gap.
+    Delete,
+}
+
+/// A message a VEN publishes on its upload topic `[Def §MQTT Upstream]` `[CL API-12]`.
+///
+/// `object` is a [`ReportRequest`](crate::model::ReportRequest) because the schema's `oneOf` has
+/// exactly that one member; the VEN's identity comes from the topic, never from the body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MqttUploadRequest {
+    /// Always [`ObjectType::Report`](crate::model::ObjectType::Report) in this revision.
+    pub object_type: crate::model::ObjectType,
+    /// What to do with `object`.
+    pub operation: UploadOperation,
+    /// The report.
+    pub object: crate::model::ReportRequest,
+}
+
+impl MqttUploadRequest {
+    /// Create a report: the request every VTN that offers upload acts on.
+    pub fn post(report: crate::model::ReportRequest) -> Self {
+        Self {
+            object_type: crate::model::ObjectType::Report,
+            operation: UploadOperation::Post,
+            object: report,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_upload_request_reads_the_yaml_shape() {
+        let json = r#"{"objectType": "REPORT", "operation": "POST",
+            "object": {"eventID": "e1", "clientName": "ven-a", "resources": []}}"#;
+        let request: MqttUploadRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.operation, UploadOperation::Post);
+        let back = serde_json::to_value(&request).unwrap();
+        assert_eq!(back["objectType"], "REPORT");
+        assert_eq!(back["object"]["eventID"], "e1");
+        assert!(serde_json::from_str::<MqttUploadRequest>(&json.replace("POST", "PATCH")).is_err());
+        let topics = serde_json::to_value(TopicsResponse::upload("p/upload/reports/v1")).unwrap();
+        assert_eq!(topics["topics"]["CREATE"], "p/upload/reports/v1");
+        assert!(topics["topics"].get("ALL").is_none());
+    }
     use super::*;
 
     #[test]
     fn notifiers_response_uses_uppercase_binding_keys() {
         let r = NotifiersResponse {
             webhook: true,
+            websocket: false,
             mqtt: Some(MqttNotifierBinding {
+                upstream_supported: false,
                 uris: crate::std_shim::vec!["mqtts://broker.example.com".into()],
                 serialization: Serialization::Json,
                 authentication: MqttAuthentication::Anonymous,
@@ -173,11 +258,28 @@ mod tests {
         assert_eq!(v["MQTT"]["URIS"][0], "mqtts://broker.example.com");
         assert_eq!(v["MQTT"]["authentication"]["method"], "ANONYMOUS");
         assert_eq!(v["MQTT"]["serialization"], "JSON");
+        // Both 1.1.0 flags are optional and default `false`: absent, not `false`, when unoffered.
+        assert!(v.get("WEBSOCKET").is_none() && v["MQTT"].get("upstreamSupported").is_none());
+    }
+
+    #[test]
+    fn a_1_1_0_vtn_offering_websocket_and_upload_is_read() {
+        let v = serde_json::json!({
+            "WEBHOOK": true,
+            "WEBSOCKET": true,
+            "MQTT": {
+                "URIS": ["mqtts://b"], "serialization": "JSON",
+                "authentication": {"method": "ANONYMOUS"}, "upstreamSupported": true
+            }
+        });
+        let r: NotifiersResponse = serde_json::from_value(v).unwrap();
+        assert!(r.websocket);
+        assert!(r.mqtt.unwrap().upstream_supported);
     }
 
     #[test]
     fn an_mtls_binding_names_the_three_files_a_client_needs() {
-        // `[Notifiers §12.3]`: "A VTN MAY support MQTT broker authentication via mTLS. If so, the
+        // `[Def §Notifier Constants]`: "A VTN MAY support MQTT broker authentication via mTLS. If so, the
         // VTN's response to `GET /notifiers` MUST provide the required certificate authority (CA),
         // client certificate, and client certificate key."
         //
@@ -186,7 +288,9 @@ mod tests {
         // no client on the other end of a real deployment would (D-100).
         let r = NotifiersResponse {
             webhook: true,
+            websocket: false,
             mqtt: Some(MqttNotifierBinding {
+                upstream_supported: false,
                 uris: crate::std_shim::vec!["mqtts://broker.example.com".into()],
                 serialization: Serialization::Json,
                 authentication: MqttAuthentication::Certificate {

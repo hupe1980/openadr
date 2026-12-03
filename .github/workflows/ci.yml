@@ -188,7 +188,8 @@ jobs:
           ./target/debug/openadr vtn \
             --listen 127.0.0.1:3000 \
             --bl-token ci-bl --ven-token ci-ven \
-            --webhooks --webhook-key ci &
+            --webhooks --webhook-key ci \
+            --websocket --websocket-without-tls &
           for _ in $(seq 1 60); do
             curl -sf http://127.0.0.1:3000/health >/dev/null && break
             sleep 0.5
@@ -200,7 +201,7 @@ jobs:
       - name: Run the suite
         run: |
           ./target/debug/openadr conformance \
-            --url http://127.0.0.1:3000/openadr3/3.1.0 \
+            --url http://127.0.0.1:3000/openadr3/1.1.0 \
             --bl-token ci-bl --ven-token ci-ven --ven-client-id ven \
             --strict
 
@@ -208,7 +209,7 @@ jobs:
         if: always()
         run: |
           ./target/debug/openadr conformance \
-            --url http://127.0.0.1:3000/openadr3/3.1.0 \
+            --url http://127.0.0.1:3000/openadr3/1.1.0 \
             --bl-token ci-bl --ven-token ci-ven --ven-client-id ven \
             --json --report conformance.html --badge conformance-badge.json > conformance.json || true
       - uses: actions/upload-artifact@v4
@@ -262,14 +263,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # Three guards, covering the three things `openadr3.yaml` says.
+      # Three guards, covering the three things the OpenAPI document says. The document is vendored
+      # (spec/openadr3-v<version>.yaml, pinned by sha256 in spec.lock) because the release package
+      # sits behind a registration form; only the enumeration schemas are fetched, from the
+      # Alliance's public repository at the commit spec.lock pins.
       # `check-drift` fails if the Alliance changed the payload enumerations and the generated table
       # was not regenerated with `cargo xtask codegen`; `check-model` fails if the objects gained or
       # lost a field; `check-paths` drives the real router and fails if an endpoint the document
       # declares is not routed, or if the scopes it demands differ from the document's `security`
       # blocks — which is the half that would have caught D-049 mechanically. Between them nothing
       # in the document can change upstream without this job saying so.
-      - name: Fetch the specification
+      - name: Fetch the enumeration schemas
         run: cargo xtask spec-sync
       - name: Check the generated payload table
         run: cargo xtask check-drift
@@ -279,8 +283,11 @@ jobs:
         run: cargo xtask check-paths
 
       # The same question asked of the prose rather than of the YAML: every MUST and SHALL in the
-      # Definitions and in the notifier binding document sits in a section something in `src/`
-      # cites. A release that adds a requirement fails here until somebody decides where it is met.
+      # Definition sits in a section something in `src/` cites. The Definition may not be
+      # redistributed, so the runner traces from spec/definition-v<version>.sections — headings and
+      # counts, no prose — which `trace` itself verifies against the Definition on any machine that
+      # has the release package. A release that adds a requirement fails here until somebody decides
+      # where it is met.
       - name: Trace the normative statements
         run: cargo xtask trace
 

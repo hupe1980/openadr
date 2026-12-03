@@ -1,7 +1,7 @@
 //! `cargo xtask inputs [--update] [--markdown]` — which of the inputs nobody here owns have moved.
 //!
-//! The specification mirror, the Alliance's enumeration schemas, the surveyed implementations'
-//! releases, the profile validators and the Fluvius profile PDF are all read by people here and
+//! The Alliance's enumeration schemas (the pinned commit, and the head), the surveyed
+//! implementations' releases, the profile validators and the Fluvius profile PDF are all read by people here and
 //! changed by people elsewhere. Each is recorded in `inputs.lock` as it was last read; this
 //! reports the difference. It never fails a build: a release somewhere else is not a defect here,
 //! and deciding what a move means is somebody's job, not a check's.
@@ -152,7 +152,7 @@ pub fn run(root: &Path, pin: &crate::pin::SpecPin, update: bool, markdown: bool)
         .and_then(|o| o.split_whitespace().next().map(str::to_string));
     match &mirror_head {
         Some(head) if head == &pin.commit => rows.push((
-            "spec-mirror".to_string(),
+            "spec-schemas".to_string(),
             short(&pin.commit),
             short(head),
             String::new(),
@@ -160,14 +160,14 @@ pub fn run(root: &Path, pin: &crate::pin::SpecPin, update: bool, markdown: bool)
         Some(head) => {
             moved += 1;
             rows.push((
-                "spec-mirror".to_string(),
+                "spec-schemas".to_string(),
                 short(&pin.commit),
                 short(head),
                 "moved — `cargo xtask spec-sync --update`".to_string(),
             ));
         }
         None => rows.push((
-            "spec-mirror".to_string(),
+            "spec-schemas".to_string(),
             short(&pin.commit),
             "?".into(),
             "unreachable".to_string(),

@@ -1,15 +1,8 @@
 //! The six addressable objects, their request bodies, and the pieces they share.
 //!
-//! Every object follows the same shape as the specification's `allOf` composition: VTN-provisioned
-//! metadata (`id`, timestamps, `objectType`) plus the client-provided request body, which is a
-//! separate type so that a `POST` body cannot even name a field the client is not allowed to set.
-//!
-//! That split is how two requirements are met by construction rather than by a check.
-//! `[Def §Object Metadata]` — the VTN populates `id`, `createdDateTime`, `modificationDateTime` and
-//! `objectType` on creation — is the response type's business, and every response type carries all
-//! four. `[Def §POST and PUT]` — the VTN ignores those fields on the way in — needs no ignoring:
-//! the request types have no such members, so there is nothing for a client to send and nothing for
-//! a handler to remember to drop.
+//! Each object is VTN-provisioned metadata (`id`, timestamps, `objectType`) plus a separate
+//! client-provided request type, so a request body cannot carry VTN-owned fields
+//! `[Def §Object Metadata]` `[Def §POST and PUT]`.
 
 use crate::std_shim::{String, Vec};
 use core::{cmp::Ordering, fmt, str::FromStr};
@@ -74,15 +67,8 @@ impl ObjectType {
         ObjectType::Resource,
     ];
 
-    /// Every object type a write to this one may announce, its cascade included.
-    ///
-    /// Deleting a programme takes its events, their reports, and the subscriptions scoped to it —
-    /// and each of those removals is announced, because nothing in OpenADR can say afterwards that
-    /// an object went away. So a VTN working out who to tell about a write to *this* type has to
-    /// consider subscribers watching any of *these*.
-    ///
-    /// Always contains `self`, which a test asserts: a type missing from its own list would mean a
-    /// write announcing nothing, silently, on the one path where silence is the failure.
+    /// Every object type a write to this one may announce, cascaded deletes included (deleting a
+    /// programme also removes its events, reports and scoped subscriptions). Always contains `self`.
     pub const fn announces(self) -> &'static [ObjectType] {
         match self {
             ObjectType::Program => &[
@@ -180,9 +166,7 @@ impl IntervalPeriod {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Interval {
-    /// Client-assigned identifier, used to correlate report intervals with event intervals.
-    ///
-    /// Not a sequence number: the specification is explicit that it need not ascend.
+    /// Client-assigned identifier correlating report intervals with event intervals; need not ascend.
     pub id: i32,
     /// Overrides the containing object's `intervalPeriod`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,45 +206,130 @@ pub(crate) fn find_payload<'a>(payloads: &'a [ValuesMap], wanted: &str) -> Optio
 // Descriptors
 // ---------------------------------------------------------------------------
 
-/// The first descriptor of a payload type. Shared by the event, report and programme lookups.
-fn find_descriptor<'a, T: 'a>(
-    descriptors: impl IntoIterator<Item = &'a T>,
+/// A descriptor that says what a payload is: its enumerated type and, optionally, a label.
+///
+/// A payload's `type` is a label when one matches, and an enumerated type otherwise
+/// `[UG §payloadLabel]`.
+pub trait PayloadDescription {
+    /// The enumerated payload type, e.g. `USAGE`.
+    fn payload_type(&self) -> &PayloadType;
+    /// The label that disambiguates two descriptors of one type `[CL API-17]`.
+    fn payload_label(&self) -> Option<&str>;
+}
+
+macro_rules! payload_description {
+    ($($t:ty),*) => {$(
+        impl PayloadDescription for $t {
+            fn payload_type(&self) -> &PayloadType {
+                &self.payload_type
+            }
+            fn payload_label(&self) -> Option<&str> {
+                self.payload_label.as_deref()
+            }
+        }
+    )*};
+}
+payload_description!(
+    EventPayloadDescriptor,
+    ReportPayloadDescriptor,
+    ReportDescriptor
+);
+
+/// The descriptor a payload `type` refers to.
+///
+/// The first descriptor whose `payloadLabel` is `wanted`, else the first *unlabelled* one whose
+/// `payloadType` is `wanted`; a labelled descriptor is reachable only through its label.
+pub fn find_descriptor<'a, T: PayloadDescription + 'a, I>(
+    descriptors: I,
     wanted: &str,
-    payload_type: impl Fn(&T) -> &PayloadType,
-) -> Option<&'a T> {
+) -> Option<&'a T>
+where
+    I: IntoIterator<Item = &'a T>,
+    I::IntoIter: Clone,
+{
+    let all = descriptors.into_iter();
+    all.clone()
+        .find(|d| d.payload_label() == Some(wanted))
+        .or_else(|| {
+            all.into_iter()
+                .find(|d| d.payload_label().is_none() && d.payload_type().as_str() == wanted)
+        })
+}
+
+/// The enumerated type behind a payload's `type`: its descriptor's `payloadType` when the `type` is
+/// a label, else the `type` itself.
+///
+/// Rules keyed on a payload type should use this rather than `type`, so labelled payloads follow
+/// the rules of their underlying type.
+pub fn resolve_payload_type<'a, T: PayloadDescription + 'a, I>(
+    wire: &'a PayloadType,
+    descriptors: I,
+) -> &'a PayloadType
+where
+    I: IntoIterator<Item = &'a T>,
+    I::IntoIter: Clone,
+{
     descriptors
         .into_iter()
-        .find(|d| payload_type(d).as_str() == wanted)
+        .find(|d| d.payload_label() == Some(wire.as_str()))
+        .map_or(wire, |d| d.payload_type())
+}
+
+/// The units of the two axes of a curve payload, such as a frequency-watt curve `[CL API-20]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveUnits {
+    /// Unit of the x axis, 1 to 128 characters.
+    #[serde(deserialize_with = "required_label")]
+    pub x_units: String,
+    /// Unit of the y axis, 1 to 128 characters.
+    #[serde(deserialize_with = "required_label")]
+    pub y_units: String,
+}
+
+fn required_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    super::bounded_string::<D, 1, 128>(d)?
+        .ok_or_else(|| serde::de::Error::custom("a unit of 1 to 128 characters"))
 }
 
 /// Context needed to interpret event payload values.
+///
+/// Has no `objectType` discriminator; which list holds it says its kind `[CL API-01]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventPayloadDescriptor {
-    /// Discriminator; always `EVENT_PAYLOAD_DESCRIPTOR`.
-    #[serde(default = "event_payload_descriptor_tag")]
-    pub object_type: String,
     /// The payload type this descriptor describes.
     pub payload_type: PayloadType,
+    /// A human-readable label for the payload, 1 to 128 characters `[CL API-17]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
+    pub payload_label: Option<String>,
     /// Unit of measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<Unit>,
-    /// ISO 4217 currency, for price payloads.
+    /// The units of a curve's axes `[CL API-20]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_units: Option<CurveUnits>,
+    /// ISO 4217 currency, for price payloads; 1 to 128 characters.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
     pub currency: Option<String>,
-}
-
-fn event_payload_descriptor_tag() -> String {
-    "EVENT_PAYLOAD_DESCRIPTOR".into()
 }
 
 impl EventPayloadDescriptor {
     /// A descriptor for a payload type.
     pub fn new(payload_type: PayloadType) -> Self {
         Self {
-            object_type: event_payload_descriptor_tag(),
             payload_type,
+            payload_label: None,
             units: None,
+            curve_units: None,
             currency: None,
         }
     }
@@ -276,17 +345,27 @@ impl EventPayloadDescriptor {
         self.currency = Some(currency.into());
         self
     }
+
+    /// Set the human-readable label `[CL API-17]`.
+    pub fn with_payload_label(mut self, label: impl Into<String>) -> Self {
+        self.payload_label = Some(label.into());
+        self
+    }
 }
 
 /// Context needed to interpret report payload values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportPayloadDescriptor {
-    /// Discriminator; always `REPORT_PAYLOAD_DESCRIPTOR`.
-    #[serde(default = "report_payload_descriptor_tag")]
-    pub object_type: String,
     /// The payload type this descriptor describes.
     pub payload_type: PayloadType,
+    /// A human-readable label for the payload, 1 to 128 characters `[CL API-17]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
+    pub payload_label: Option<String>,
     /// How the value was obtained, e.g. [`ReadingType::DirectRead`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading_type: Option<ReadingType>,
@@ -300,50 +379,26 @@ pub struct ReportPayloadDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub accuracy: Option<rust_decimal::Decimal>,
-    /// Confidence in the values, 0..=100.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Confidence in the values, `0..=100`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::percent"
+    )]
     pub confidence: Option<u8>,
-}
-
-fn report_payload_descriptor_tag() -> String {
-    "REPORT_PAYLOAD_DESCRIPTOR".into()
 }
 
 impl ReportPayloadDescriptor {
     /// A descriptor for a payload type.
     pub fn new(payload_type: PayloadType) -> Self {
         Self {
-            object_type: report_payload_descriptor_tag(),
             payload_type,
+            payload_label: None,
             reading_type: None,
             units: None,
             accuracy: None,
             confidence: None,
         }
-    }
-}
-
-/// A payload descriptor of either flavour, discriminated by `objectType`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "objectType")]
-pub enum PayloadDescriptor {
-    /// Describes event payloads.
-    #[serde(rename = "EVENT_PAYLOAD_DESCRIPTOR")]
-    Event(EventPayloadDescriptor),
-    /// Describes report payloads.
-    #[serde(rename = "REPORT_PAYLOAD_DESCRIPTOR")]
-    Report(ReportPayloadDescriptor),
-}
-
-impl From<EventPayloadDescriptor> for PayloadDescriptor {
-    fn from(descriptor: EventPayloadDescriptor) -> Self {
-        Self::Event(descriptor)
-    }
-}
-
-impl From<ReportPayloadDescriptor> for PayloadDescriptor {
-    fn from(descriptor: ReportPayloadDescriptor) -> Self {
-        Self::Report(descriptor)
     }
 }
 
@@ -362,7 +417,7 @@ pub enum ReportIntervals {
 
 /// A request from the VTN for a VEN to produce reports.
 ///
-/// The `-1` sentinels are the specification's, kept verbatim so that a round trip is lossless;
+/// The spec's `-1` sentinels are kept verbatim for a lossless round trip;
 /// [`crate::core::ReportSchedule`] interprets them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -375,13 +430,31 @@ pub struct ReportDescriptor {
     /// Unit of measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<Unit>,
+    /// A human-readable label for the requested payload `[CL API-17]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
+    pub payload_label: Option<String>,
     /// Restrict the report to matching resources.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "super::null_as_default"
+        deserialize_with = "super::bounded_targets"
     )]
     pub targets: Vec<Target>,
+    /// Restrict the report to resources matching every target of one list `[CL API-14]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::nested_targets"
+    )]
+    pub nested_targets: Vec<Vec<Target>>,
+    /// Conditions under which to report, e.g. a change beyond a threshold `[CL API-13]`. Acting on
+    /// them is the VEN's job; see [`ReportDescriptor::conditions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Vec<ValuesMap>>,
     /// Aggregate all targeted resources into one series instead of reporting each.
     #[serde(default)]
     pub aggregate: bool,
@@ -422,7 +495,10 @@ impl ReportDescriptor {
             payload_type,
             reading_type: None,
             units: None,
+            payload_label: None,
             targets: Vec::new(),
+            nested_targets: Vec::new(),
+            conditions: None,
             aggregate: false,
             start_interval: -1,
             num_intervals: -1,
@@ -441,6 +517,128 @@ impl ReportDescriptor {
     /// Whether reporting repeats without end (`repeat == -1`).
     pub fn repeats_forever(&self) -> bool {
         self.repeat < 0
+    }
+
+    /// The triggers in `conditions`, parsed and checked `[CL API-13]`; `Ok(None)` when there are
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`ConditionError`] when conditions lack a `readingType`, or `DELTA_ABSOLUTE` /
+    /// `DELTA_RELATIVE` is not exactly one non-negative number or appears twice. Unknown condition
+    /// types are collected in [`Conditions::unknown`], not refused.
+    pub fn conditions(&self) -> Result<Option<Conditions>, ConditionError> {
+        let Some(maps) = self.conditions.as_deref().filter(|m| !m.is_empty()) else {
+            return Ok(None);
+        };
+        if self.reading_type.is_none() {
+            return Err(ConditionError::NoReadingType);
+        }
+        let mut out = Conditions::default();
+        for map in maps {
+            let (slot, kind) = match map.value_type.as_str() {
+                Conditions::ABSOLUTE => (&mut out.absolute, Conditions::ABSOLUTE),
+                Conditions::RELATIVE => (&mut out.relative, Conditions::RELATIVE),
+                _ => {
+                    out.unknown.push(map.value_type.clone());
+                    continue;
+                }
+            };
+            if slot.is_some() {
+                return Err(ConditionError::Duplicate { kind });
+            }
+            let threshold = match map.values.as_slice() {
+                [only] => only.as_decimal(),
+                _ => None,
+            }
+            .filter(|t| !t.is_sign_negative())
+            .ok_or(ConditionError::Malformed { kind })?;
+            *slot = Some(threshold);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// The report-by-exception triggers from [`ReportDescriptor::conditions`] `[CL API-13]`.
+///
+/// Thresholds compare the current reading with the last *reported* one; a report is due when
+/// either is exceeded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Conditions {
+    /// `DELTA_ABSOLUTE`: a change larger than this, in the reading's own units.
+    pub absolute: Option<rust_decimal::Decimal>,
+    /// `DELTA_RELATIVE`: a change larger than this fraction of the last reported value; `0.2` is
+    /// 20 %.
+    pub relative: Option<rust_decimal::Decimal>,
+    /// Condition types this crate does not evaluate, for a caller to log.
+    pub unknown: Vec<PayloadType>,
+}
+
+impl Conditions {
+    /// The absolute-change condition's type.
+    pub const ABSOLUTE: &'static str = "DELTA_ABSOLUTE";
+    /// The relative-change condition's type.
+    pub const RELATIVE: &'static str = "DELTA_RELATIVE";
+}
+
+/// Why a descriptor's `conditions` cannot be acted on `[CL API-13]`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConditionError {
+    /// Conditions without a `readingType`, which the 1.1.0 changelog requires.
+    #[error("a reportDescriptor with conditions needs a readingType [CL API-13]")]
+    NoReadingType,
+    /// A condition that is not exactly one non-negative number.
+    #[error("the {kind} condition takes exactly one non-negative number [CL API-13]")]
+    Malformed {
+        /// The condition type.
+        kind: &'static str,
+    },
+    /// A condition type given twice, so which threshold applies is a guess.
+    #[error("the {kind} condition appears more than once [CL API-13]")]
+    Duplicate {
+        /// The condition type.
+        kind: &'static str,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Targeting
+// ---------------------------------------------------------------------------
+
+/// A borrowed view of who may read a targeted object (`program`, `event`)
+/// `[Def §Targeted Objects]`: any one of `targets`, or every string of one `nestedTargets` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Targeting<'a> {
+    /// Each string is a candidate on its own.
+    pub targets: &'a [Target],
+    /// Each list is a candidate whose every string must be granted.
+    pub nested: &'a [Vec<Target>],
+}
+
+impl<'a> Targeting<'a> {
+    /// No targeting at all: what owned objects and reports carry.
+    pub const NONE: Targeting<'static> = Targeting {
+        targets: &[],
+        nested: &[],
+    };
+
+    /// Only `targets`, as on a `ven`, `resource` or subscription.
+    pub fn plain(targets: &'a [Target]) -> Self {
+        Self {
+            targets,
+            nested: &[],
+        }
+    }
+
+    /// Whether the object is untargeted, and so readable by anyone allowed to read its type.
+    /// `[]` and `null` count alike.
+    pub fn is_untargeted(&self) -> bool {
+        self.targets.is_empty() && self.nested.is_empty()
+    }
+
+    /// Every target string the object carries, in either property.
+    pub fn strings(&self) -> impl Iterator<Item = &'a Target> {
+        self.targets.iter().chain(self.nested.iter().flatten())
     }
 }
 
@@ -468,19 +666,30 @@ pub struct ProgramRequest {
     /// Links to descriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_descriptions: Option<Vec<ProgramDescription>>,
-    /// Descriptors giving payloads their context.
+    /// Default descriptors for the programme's events `[UG §7.6; CL API-01]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_descriptors: Option<Vec<PayloadDescriptor>>,
+    pub event_payload_descriptors: Option<Vec<EventPayloadDescriptor>>,
+    /// Default descriptors for the reports the programme's events request `[CL API-01]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_payload_descriptors: Option<Vec<ReportPayloadDescriptor>>,
     /// Programme attributes, e.g. `RETAILER_NAME` (3.1 replaced the flat fields with these).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<Vec<ValuesMap>>,
-    /// Targets that gate which VENs may read this programme.
+    /// Targets that gate which VENs may read this programme: any one granted suffices.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "super::null_as_default"
+        deserialize_with = "super::bounded_targets"
     )]
     pub targets: Vec<Target>,
+    /// Targets in conjunction: a VEN matches a list when it is granted every string of it
+    /// `[Def §Targeted Objects]` `[CL API-14]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::nested_targets"
+    )]
+    pub nested_targets: Vec<Vec<Target>>,
 }
 
 impl ProgramRequest {
@@ -490,9 +699,11 @@ impl ProgramRequest {
             program_name,
             interval_period: None,
             program_descriptions: None,
-            payload_descriptors: None,
+            event_payload_descriptors: None,
+            report_payload_descriptors: None,
             attributes: None,
             targets: Vec::new(),
+            nested_targets: Vec::new(),
         }
     }
 
@@ -501,11 +712,10 @@ impl ProgramRequest {
         &self,
         payload_type: impl AsRef<str>,
     ) -> Option<&EventPayloadDescriptor> {
-        let events = self.descriptors().filter_map(|d| match d {
-            PayloadDescriptor::Event(d) => Some(d),
-            PayloadDescriptor::Report(_) => None,
-        });
-        find_descriptor(events, payload_type.as_ref(), |d| &d.payload_type)
+        find_descriptor(
+            self.event_payload_descriptors.iter().flatten(),
+            payload_type.as_ref(),
+        )
     }
 
     /// The default report descriptor of a payload type, if the programme declares one.
@@ -513,15 +723,10 @@ impl ProgramRequest {
         &self,
         payload_type: impl AsRef<str>,
     ) -> Option<&ReportPayloadDescriptor> {
-        let reports = self.descriptors().filter_map(|d| match d {
-            PayloadDescriptor::Report(d) => Some(d),
-            PayloadDescriptor::Event(_) => None,
-        });
-        find_descriptor(reports, payload_type.as_ref(), |d| &d.payload_type)
-    }
-
-    fn descriptors(&self) -> impl Iterator<Item = &PayloadDescriptor> {
-        self.payload_descriptors.iter().flatten()
+        find_descriptor(
+            self.report_payload_descriptors.iter().flatten(),
+            payload_type.as_ref(),
+        )
     }
 
     /// Set the programme's temporal span.
@@ -530,9 +735,21 @@ impl ProgramRequest {
         self
     }
 
-    /// Set the default descriptors for the programme's events and reports `[UG §7.6]`.
-    pub fn with_payload_descriptors(mut self, descriptors: Vec<PayloadDescriptor>) -> Self {
-        self.payload_descriptors = Some(descriptors);
+    /// Set the default descriptors for the programme's events `[UG §7.6; CL API-01]`.
+    pub fn with_event_payload_descriptors(
+        mut self,
+        descriptors: Vec<EventPayloadDescriptor>,
+    ) -> Self {
+        self.event_payload_descriptors = Some(descriptors);
+        self
+    }
+
+    /// Set the default descriptors for the reports the programme's events request `[CL API-01]`.
+    pub fn with_report_payload_descriptors(
+        mut self,
+        descriptors: Vec<ReportPayloadDescriptor>,
+    ) -> Self {
+        self.report_payload_descriptors = Some(descriptors);
         self
     }
 
@@ -540,6 +757,20 @@ impl ProgramRequest {
     pub fn with_targets(mut self, targets: Vec<Target>) -> Self {
         self.targets = targets;
         self
+    }
+
+    /// Set the nested targets `[CL API-14]`.
+    pub fn with_nested_targets(mut self, nested: Vec<Vec<Target>>) -> Self {
+        self.nested_targets = nested;
+        self
+    }
+
+    /// Who may read this programme.
+    pub fn targeting(&self) -> Targeting<'_> {
+        Targeting {
+            targets: &self.targets,
+            nested: &self.nested_targets,
+        }
     }
 }
 
@@ -571,8 +802,7 @@ fn program_type() -> ObjectType {
 
 /// Relative priority of an event; a lower number is a higher priority.
 ///
-/// `None` means unprioritised, which sorts *after* every explicit priority so that an event with a
-/// stated priority always wins on a timeline.
+/// `None` means unprioritised and sorts after every explicit priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Priority(pub Option<u32>);
@@ -619,8 +849,12 @@ pub struct EventRequest {
     /// The programme this event belongs to.
     #[serde(rename = "programID")]
     pub program_id: ObjectId,
-    /// Free-form name for debugging and user interfaces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Free-form name for debugging and user interfaces, 1 to 128 characters.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
     pub event_name: Option<String>,
     /// Overall event duration; may extend or truncate the intervals (User Guide §7.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,13 +862,24 @@ pub struct EventRequest {
     /// Relative priority.
     #[serde(default, skip_serializing_if = "Priority::is_unspecified")]
     pub priority: Priority,
-    /// Targets that gate which VENs may read this event.
+    /// Targets that gate which VENs may read this event: any one granted suffices.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "super::null_as_default"
+        deserialize_with = "super::bounded_targets"
     )]
     pub targets: Vec<Target>,
+    /// Targets in conjunction: a VEN matches a list when it is granted every string of it
+    /// `[Def §Targeted Objects]` `[CL API-14]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::nested_targets"
+    )]
+    pub nested_targets: Vec<Vec<Target>>,
+    /// Event attributes, e.g. a location or a reason `[CL API-18]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Vec<ValuesMap>>,
     /// Reports requested from VENs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_descriptors: Option<Vec<ReportDescriptor>>,
@@ -664,6 +909,8 @@ impl EventRequest {
             duration: None,
             priority: Priority::UNSPECIFIED,
             targets: Vec::new(),
+            nested_targets: Vec::new(),
+            attributes: None,
             report_descriptors: None,
             payload_descriptors: None,
             interval_period: None,
@@ -719,9 +966,22 @@ impl EventRequest {
         self
     }
 
-    /// The descriptor of a payload type — its unit and currency — if the event declares one.
-    ///
-    /// The programme's descriptors are its defaults; [`Event::payload_descriptor_in`] applies them.
+    /// Set the nested targets `[CL API-14]`.
+    pub fn with_nested_targets(mut self, nested: Vec<Vec<Target>>) -> Self {
+        self.nested_targets = nested;
+        self
+    }
+
+    /// Who may read this event.
+    pub fn targeting(&self) -> Targeting<'_> {
+        Targeting {
+            targets: &self.targets,
+            nested: &self.nested_targets,
+        }
+    }
+
+    /// The event's own descriptor of a payload type, if any; [`Event::payload_descriptor_in`] also
+    /// falls back to the programme's defaults.
     pub fn payload_descriptor(
         &self,
         payload_type: impl AsRef<str>,
@@ -729,7 +989,6 @@ impl EventRequest {
         find_descriptor(
             self.payload_descriptors.iter().flatten(),
             payload_type.as_ref(),
-            |d| &d.payload_type,
         )
     }
 }
@@ -760,8 +1019,8 @@ impl Event {
     /// The descriptor of a payload type: the event's own, else its programme's default
     /// `[UG §7.6]`.
     ///
-    /// An event's descriptor wins whole, even without `units`; fields are not merged. A programme
-    /// whose `id` is not this event's `programID` contributes nothing.
+    /// The event's descriptor wins whole (fields are not merged). A programme other than this
+    /// event's contributes nothing.
     pub fn payload_descriptor_in<'a>(
         &'a self,
         program: &'a Program,
@@ -802,8 +1061,12 @@ pub struct ReportRequest {
     pub event_id: ObjectId,
     /// Name of the reporting client.
     pub client_name: ClientName,
-    /// Free-form name for debugging and user interfaces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Free-form name for debugging and user interfaces, 1 to 128 characters.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 128>"
+    )]
     pub report_name: Option<String>,
     /// Descriptors giving payloads their context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -836,7 +1099,6 @@ impl ReportRequest {
         find_descriptor(
             self.payload_descriptors.iter().flatten(),
             payload_type.as_ref(),
-            |d| &d.payload_type,
         )
     }
 }
@@ -862,6 +1124,27 @@ pub struct Report {
     pub content: ReportRequest,
 }
 
+impl Report {
+    /// The descriptor of a payload type: the report's own, else its programme's default
+    /// `[UG §Events]`.
+    ///
+    /// The programme contributes only if `event` is this report's and `program` is that event's.
+    /// The report's own descriptor wins whole.
+    pub fn payload_descriptor_in<'a>(
+        &'a self,
+        event: &Event,
+        program: &'a Program,
+        payload_type: impl AsRef<str>,
+    ) -> Option<&'a ReportPayloadDescriptor> {
+        let wanted = payload_type.as_ref();
+        self.content.payload_descriptor(wanted).or_else(|| {
+            (event.id == self.content.event_id && program.id == event.content.program_id)
+                .then(|| program.content.report_payload_descriptor(wanted))
+                .flatten()
+        })
+    }
+}
+
 fn report_type() -> ObjectType {
     ObjectType::Report
 }
@@ -874,9 +1157,7 @@ fn report_type() -> ObjectType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Operation {
-    /// The object was read.
-    ///
-    /// Only webhooks can carry this; the messaging-protocol bindings deliberately omit it.
+    /// The object was read. Webhooks only; the messaging-protocol bindings omit it.
     Read,
     /// The object was created.
     Create,
@@ -909,7 +1190,29 @@ impl fmt::Display for Operation {
     }
 }
 
-/// One `(objects, operations) -> callback` rule of a subscription.
+/// How a subscription's notifications are delivered `[CL API-11]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Mechanism {
+    /// An HTTPS `POST` to `callbackUrl`, which the entry must then carry.
+    #[default]
+    Webhook,
+    /// A frame on the client's `GET /notifiers/ws` connection; the entry carries no `callbackUrl`
+    /// or `bearerToken`.
+    #[serde(rename = "WEBSOCKET")]
+    WebSocket,
+}
+
+impl Mechanism {
+    fn is_webhook(&self) -> bool {
+        matches!(self, Mechanism::Webhook)
+    }
+}
+
+/// One `(objects, operations) -> delivery` rule of a subscription.
+///
+/// `callbackUrl` is optional in the schema because a `WEBSOCKET` entry must not carry one; the VTN
+/// checks that a `WEBHOOK` entry does `[CL API-11]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectOperation {
@@ -917,14 +1220,58 @@ pub struct ObjectOperation {
     pub objects: Vec<ObjectType>,
     /// Operations to watch.
     pub operations: Vec<Operation>,
-    /// Where to POST the notification. Required, and required to be HTTPS.
-    pub callback_url: String,
+    /// How to deliver; `WEBHOOK` when absent.
+    #[serde(default, skip_serializing_if = "Mechanism::is_webhook")]
+    pub mechanism: Mechanism,
+    /// Where to POST the notification: a `WEBHOOK` entry's, and required to be HTTPS.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 2, 8000>"
+    )]
+    pub callback_url: Option<String>,
     /// Token the VTN presents to the callback so the receiver can authenticate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::bounded_string::<_, 1, 4096>"
+    )]
     pub bearer_token: Option<String>,
 }
 
 impl ObjectOperation {
+    /// A webhook rule.
+    pub fn webhook(
+        objects: Vec<ObjectType>,
+        operations: Vec<Operation>,
+        callback_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            objects,
+            operations,
+            mechanism: Mechanism::Webhook,
+            callback_url: Some(callback_url.into()),
+            bearer_token: None,
+        }
+    }
+
+    /// A rule delivered on the subscribing client's `GET /notifiers/ws` connection `[CL API-11]`.
+    pub fn websocket(objects: Vec<ObjectType>, operations: Vec<Operation>) -> Self {
+        Self {
+            objects,
+            operations,
+            mechanism: Mechanism::WebSocket,
+            callback_url: None,
+            bearer_token: None,
+        }
+    }
+
+    /// Present this bearer token to the callback.
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
     /// Whether this rule matches an operation on an object type.
     pub fn matches(&self, object: ObjectType, operation: Operation) -> bool {
         self.objects.contains(&object) && self.operations.contains(&operation)
@@ -942,13 +1289,34 @@ pub struct SubscriptionRequest {
     pub program_id: Option<ObjectId>,
     /// The rules.
     pub object_operations: Vec<ObjectOperation>,
-    /// Restrict notifications to objects carrying these targets.
+    /// Notify only about objects carrying one of these targets `[Def §Targeted Objects]`.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "super::null_as_default"
+        deserialize_with = "super::bounded_targets"
     )]
     pub targets: Vec<Target>,
+    /// Stored and returned but not filtered on; the spec defines filtering for `targets` only
+    /// `[CL API-14]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "super::nested_targets"
+    )]
+    pub nested_targets: Vec<Vec<Target>>,
+}
+
+impl SubscriptionRequest {
+    /// A subscription to `object_operations`, for every programme and every target.
+    pub fn new(client_name: ClientName, object_operations: Vec<ObjectOperation>) -> Self {
+        Self {
+            client_name,
+            program_id: None,
+            object_operations,
+            targets: Vec::new(),
+            nested_targets: Vec::new(),
+        }
+    }
 }
 
 /// Server-provided subscription.
@@ -980,16 +1348,19 @@ fn subscription_type() -> ObjectType {
 // VEN and resource
 // ---------------------------------------------------------------------------
 
-/// A VEN as described by business logic, which may assign identity and targets.
+/// A `ven` request body — one schema for business logic and for the VEN itself `[CL API-02]`.
+///
+/// Only business logic may set `clientID` or non-empty `targets`; a VEN that does is refused with
+/// `403`, and a VEN's update keeps its granted targets. `null` and `[]` read alike.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BlVenRequest {
-    /// The client this VEN object belongs to.
-    #[serde(rename = "clientID")]
-    pub client_id: ClientId,
+pub struct VenRequest {
+    /// The client this VEN object belongs to. Business logic only; the VTN writes a VEN's own.
+    #[serde(rename = "clientID", default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<ClientId>,
     /// Name, unique within the VTN.
     pub ven_name: VenName,
-    /// Targets granted to this VEN. Only business logic may write these.
+    /// Targets granted to this VEN. Business logic only. No maximum `[CL API-14]`.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -1001,47 +1372,31 @@ pub struct BlVenRequest {
     pub attributes: Option<Vec<ValuesMap>>,
 }
 
-/// A VEN as described by itself: no identity, no targets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VenVenRequest {
-    /// Name, unique within the VTN.
-    pub ven_name: VenName,
-    /// Attributes describing the VEN.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<Vec<ValuesMap>>,
-}
-
-/// A VEN request body, discriminated by `objectType`.
-///
-/// The discriminator is what stops a VEN from granting itself targets: `VEN_VEN_REQUEST` has no
-/// `targets` member at all, so the privilege is unreachable rather than merely unauthorised.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "objectType")]
-pub enum VenRequest {
-    /// Written by business logic.
-    #[serde(rename = "BL_VEN_REQUEST")]
-    Bl(BlVenRequest),
-    /// Written by the VEN itself.
-    #[serde(rename = "VEN_VEN_REQUEST")]
-    Ven(VenVenRequest),
-}
-
 impl VenRequest {
-    /// The VEN name, whichever flavour this is.
-    pub fn ven_name(&self) -> &VenName {
-        match self {
-            VenRequest::Bl(r) => &r.ven_name,
-            VenRequest::Ven(r) => &r.ven_name,
+    /// A VEN's own request: a name and nothing it may not write.
+    pub fn new(ven_name: VenName) -> Self {
+        Self {
+            client_id: None,
+            ven_name,
+            targets: Vec::new(),
+            attributes: None,
         }
     }
 
-    /// The attributes, whichever flavour this is.
-    pub fn attributes(&self) -> Option<&Vec<ValuesMap>> {
-        match self {
-            VenRequest::Bl(r) => r.attributes.as_ref(),
-            VenRequest::Ven(r) => r.attributes.as_ref(),
+    /// Business logic's request for a client, granting it targets.
+    pub fn for_client(client_id: ClientId, ven_name: VenName, targets: Vec<Target>) -> Self {
+        Self {
+            client_id: Some(client_id),
+            ven_name,
+            targets,
+            attributes: None,
         }
+    }
+
+    /// Set the attributes.
+    pub fn with_attributes(mut self, attributes: Vec<ValuesMap>) -> Self {
+        self.attributes = Some(attributes);
+        self
     }
 }
 
@@ -1055,12 +1410,7 @@ pub struct Ven {
     pub created_date_time: Timestamp,
     /// Last modification time.
     pub modification_date_time: Timestamp,
-    /// Discriminator.
-    ///
-    /// The specification composes `ven` from `objectMetadata` + `BlVenRequest`, whose `objectType`
-    /// enumerations contradict each other (`VEN` vs `BL_VEN_REQUEST`). Every implementation in the
-    /// field emits `VEN`, which is also what the notification discriminator requires, so that is
-    /// what we emit.
+    /// Discriminator; always [`ObjectType::Ven`].
     #[serde(default = "ven_type")]
     pub object_type: ObjectType,
     /// The client this VEN belongs to.
@@ -1084,23 +1434,22 @@ fn ven_type() -> ObjectType {
     ObjectType::Ven
 }
 
-/// A resource as described by business logic.
+/// A `resource` request body — one schema for business logic and for the VEN `[CL API-02]`.
+///
+/// Business logic names `venID` (and optionally that VEN's `clientID`); a VEN names neither, the
+/// VTN writes both from its token, and trying is `403` `[CL API-02, DEF-04, DEF-05]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BlResourceRequest {
+pub struct ResourceRequest {
     /// Name, unique within its VEN.
     pub resource_name: ResourceName,
-    /// The VEN this resource belongs to.
-    #[serde(rename = "venID")]
-    pub ven_id: ObjectId,
-    /// The client that owns it.
-    ///
-    /// Required in 3.1.0 and removed in 3.1.1, because `venID` already determines it. Optional here
-    /// so that a 3.1.0 peer's body parses and a 3.1.0 peer still receives the field it expects; the
-    /// VTN derives ownership from `venID` either way.
+    /// The VEN this resource belongs to. Business logic only.
+    #[serde(rename = "venID", default, skip_serializing_if = "Option::is_none")]
+    pub ven_id: Option<ObjectId>,
+    /// The client that owns it. Business logic only, and only ever the VEN's own.
     #[serde(rename = "clientID", default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<ClientId>,
-    /// Targets granted to this resource. Only business logic may write these.
+    /// Targets granted to this resource. Business logic only. No maximum `[CL API-14]`.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -1112,52 +1461,33 @@ pub struct BlResourceRequest {
     pub attributes: Option<Vec<ValuesMap>>,
 }
 
-/// A resource as described by its VEN: no targets, and no VEN it does not already belong to.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VenResourceRequest {
-    /// Name, unique within its VEN.
-    pub resource_name: ResourceName,
-    /// The VEN this resource belongs to.
-    ///
-    /// Required in 3.1.0 and removed in 3.1.1: a VEN's own resources belong to the VEN the token
-    /// identifies, so the field could only ever restate it or contradict it. Optional here — a
-    /// 3.1.0 peer may send it, and one that names a *different* VEN is refused rather than quietly
-    /// redirected.
-    #[serde(rename = "venID", default, skip_serializing_if = "Option::is_none")]
-    pub ven_id: Option<ObjectId>,
-    /// Attributes describing the resource.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<Vec<ValuesMap>>,
-}
-
-/// A resource request body, discriminated by `objectType`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "objectType")]
-pub enum ResourceRequest {
-    /// Written by business logic.
-    #[serde(rename = "BL_RESOURCE_REQUEST")]
-    Bl(BlResourceRequest),
-    /// Written by the owning VEN.
-    #[serde(rename = "VEN_RESOURCE_REQUEST")]
-    Ven(VenResourceRequest),
-}
-
 impl ResourceRequest {
-    /// The resource name, whichever flavour this is.
-    pub fn resource_name(&self) -> &ResourceName {
-        match self {
-            ResourceRequest::Bl(r) => &r.resource_name,
-            ResourceRequest::Ven(r) => &r.resource_name,
+    /// A VEN's own request: a name and nothing it may not write.
+    pub fn new(resource_name: ResourceName) -> Self {
+        Self {
+            resource_name,
+            ven_id: None,
+            client_id: None,
+            targets: Vec::new(),
+            attributes: None,
         }
     }
 
-    /// The attributes, whichever flavour this is.
-    pub fn attributes(&self) -> Option<&Vec<ValuesMap>> {
-        match self {
-            ResourceRequest::Bl(r) => r.attributes.as_ref(),
-            ResourceRequest::Ven(r) => r.attributes.as_ref(),
+    /// Business logic's request for a VEN's resource, granting it targets.
+    pub fn for_ven(ven_id: ObjectId, resource_name: ResourceName, targets: Vec<Target>) -> Self {
+        Self {
+            resource_name,
+            ven_id: Some(ven_id),
+            client_id: None,
+            targets,
+            attributes: None,
         }
+    }
+
+    /// Set the attributes.
+    pub fn with_attributes(mut self, attributes: Vec<ValuesMap>) -> Self {
+        self.attributes = Some(attributes);
+        self
     }
 }
 
@@ -1179,6 +1509,9 @@ pub struct Resource {
     /// The VEN this resource belongs to.
     #[serde(rename = "venID")]
     pub ven_id: ObjectId,
+    /// The client that owns it, written by the VTN `[CL DEF-04]`.
+    #[serde(rename = "clientID")]
+    pub client_id: ClientId,
     /// Targets granted to this resource.
     #[serde(
         default,
@@ -1228,7 +1561,7 @@ mod tests {
 
         let program = ProgramRequest::new("p".parse().unwrap())
             .with_interval_period(IntervalPeriod::new(StartTime::Now, Duration::Forever))
-            .with_payload_descriptors(vec![kw().into()]);
+            .with_event_payload_descriptors(vec![kw()]);
         assert_eq!(
             program
                 .event_payload_descriptor("IMPORT_CAPACITY_LIMIT")
@@ -1241,8 +1574,6 @@ mod tests {
 
     #[test]
     fn every_object_type_announces_itself() {
-        // A type missing from its own list would be a write that queues nothing, on the one path
-        // where nothing is exactly what the failure looks like.
         for t in ObjectType::ALL {
             assert!(t.announces().contains(&t), "{t} does not announce itself");
         }
@@ -1250,8 +1581,7 @@ mod tests {
 
     #[test]
     fn a_cascade_is_announced_by_the_type_that_causes_it() {
-        // These mirror the foreign keys the storage layer declares. If a cascade is added there and
-        // not here, the subscribers watching the cascaded type are silently left out of the sweep.
+        // Mirrors the storage layer's cascading foreign keys.
         assert!(ObjectType::Program.announces().contains(&ObjectType::Event));
         assert!(
             ObjectType::Program
@@ -1278,26 +1608,39 @@ mod tests {
     }
 
     #[test]
-    fn ven_request_discriminator_gates_target_assignment() {
-        let ven_written =
-            r#"{"objectType":"VEN_VEN_REQUEST","venName":"ven-1","targets":["gold"]}"#;
-        let parsed: VenRequest = serde_json::from_str(ven_written).unwrap();
-        // `targets` simply does not exist on the VEN-written variant, so it is dropped.
-        match parsed {
-            VenRequest::Ven(v) => assert_eq!(v.ven_name.as_str(), "ven-1"),
-            VenRequest::Bl(_) => panic!("wrong variant"),
-        }
+    fn one_ven_request_shape_serves_both_roles() {
+        // One `venRequest`; the token decides who may set what `[CL API-02]`.
+        let ven_written: VenRequest = serde_json::from_str(r#"{"venName":"ven-1"}"#).unwrap();
+        assert_eq!(ven_written.ven_name.as_str(), "ven-1");
+        assert!(ven_written.client_id.is_none());
+        assert!(ven_written.targets.is_empty());
 
-        let bl_written = r#"{"objectType":"BL_VEN_REQUEST","clientID":"c1","venName":"ven-1","targets":["gold"]}"#;
-        match serde_json::from_str::<VenRequest>(bl_written).unwrap() {
-            VenRequest::Bl(v) => assert_eq!(v.targets.len(), 1),
-            VenRequest::Ven(_) => panic!("wrong variant"),
-        }
+        let bl_written: VenRequest =
+            serde_json::from_str(r#"{"clientID":"c1","venName":"ven-1","targets":["gold"]}"#)
+                .unwrap();
+        assert_eq!(bl_written.client_id.unwrap().as_str(), "c1");
+        assert_eq!(bl_written.targets.len(), 1);
     }
 
     #[test]
-    fn missing_discriminator_is_an_error() {
-        assert!(serde_json::from_str::<VenRequest>(r#"{"venName":"ven-1"}"#).is_err());
+    fn a_ven_request_needs_a_name() {
+        assert!(serde_json::from_str::<VenRequest>(r#"{"clientID":"c1"}"#).is_err());
+    }
+
+    #[test]
+    fn target_lists_are_bounded() {
+        let many: alloc::vec::Vec<alloc::string::String> =
+            (0..=128).map(|i| alloc::format!("t{i}")).collect();
+        let too_many = serde_json::json!({ "programID": "p1", "targets": many });
+        assert!(serde_json::from_value::<EventRequest>(too_many).is_err());
+
+        // An empty nested list would match every VEN, so it is refused rather than stored.
+        let empty_inner = r#"{"programID":"p1","nestedTargets":[[]]}"#;
+        assert!(serde_json::from_str::<EventRequest>(empty_inner).is_err());
+
+        let fine = r#"{"programID":"p1","nestedTargets":[["region-a","residential"]]}"#;
+        let e: EventRequest = serde_json::from_str(fine).unwrap();
+        assert_eq!(e.targeting().nested.len(), 1);
     }
 
     #[test]
@@ -1350,6 +1693,137 @@ mod converter_tests {
         serde_json::from_str(&format!(r#"{{"payloadType":"USAGE","accuracy":{json}}}"#))
     }
 
+    /// `[UG §payloadLabel]`'s own example: two `USAGE` descriptors told apart by label, and payloads
+    /// typed with the labels.
+    #[test]
+    fn a_label_finds_its_descriptor_and_a_bare_type_does_not_guess() {
+        let report: ReportRequest = serde_json::from_str(
+            r#"{"eventID": "0", "clientName": "myClient",
+                "payloadDescriptors": [
+                  {"payloadType": "USAGE", "readingType": "DIRECT_READ", "units": "KWH",
+                   "payloadLabel": "USAGE_DIRECT_READ_KWH"},
+                  {"payloadType": "USAGE", "readingType": "DIRECT_READ", "units": "VOLTS",
+                   "payloadLabel": "USAGE_DIRECT_READ_V"}],
+                "resources": [{"resourceName": "RESOURCE_1", "intervals": [{"id": 0, "payloads": [
+                  {"type": "USAGE_DIRECT_READ_KWH", "values": [0.17]},
+                  {"type": "USAGE_DIRECT_READ_V", "values": [230]}]}]}]}"#,
+        )
+        .unwrap();
+        let volts = report.payload_descriptor("USAGE_DIRECT_READ_V").unwrap();
+        assert_eq!(volts.units, Some(Unit::Volts));
+        assert_eq!(
+            report
+                .payload_descriptor("USAGE_DIRECT_READ_KWH")
+                .unwrap()
+                .units,
+            Some(Unit::Kwh)
+        );
+        assert!(
+            report.payload_descriptor("USAGE").is_none(),
+            "two labelled USAGE descriptors leave a bare USAGE payload nothing to choose between"
+        );
+        let descriptors = report.payload_descriptors.as_deref().unwrap();
+        let payload = &report.resources[0].intervals[0].payloads[1];
+        assert_eq!(
+            resolve_payload_type(&payload.value_type, descriptors).as_str(),
+            "USAGE"
+        );
+        let private: PayloadType = "X_PRIVATE".parse().unwrap();
+        assert_eq!(
+            resolve_payload_type(&private, descriptors),
+            &private,
+            "an unlabelled type is its own"
+        );
+    }
+
+    fn conditioned(conditions: serde_json::Value, reading: bool) -> ReportDescriptor {
+        let mut json =
+            serde_json::json!({ "payloadType": "USAGE", "frequency": 0, "conditions": conditions });
+        if reading {
+            json["readingType"] = "DIRECT_READ".into();
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn conditions_read_both_thresholds_and_keep_what_they_do_not_know() {
+        let d = conditioned(
+            serde_json::json!([
+                { "type": "DELTA_ABSOLUTE", "values": [2000] },
+                { "type": "DELTA_RELATIVE", "values": [0.2] },
+                { "type": "DELTA_SOMETHING_LATER", "values": [1] }
+            ]),
+            true,
+        );
+        let c = d.conditions().unwrap().unwrap();
+        assert_eq!(c.absolute, Some(rust_decimal::Decimal::from(2000)));
+        assert_eq!(c.relative, Some(rust_decimal::Decimal::new(2, 1)));
+        assert_eq!(c.unknown.len(), 1);
+        assert_eq!(
+            ReportDescriptor::new(PayloadType::new("USAGE").unwrap()).conditions(),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn conditions_that_cannot_be_acted_on_are_refused() {
+        // As in the User Guide's "Ad hoc Report" example, which lacks a readingType.
+        let rbe = serde_json::json!([{ "type": "DELTA_ABSOLUTE", "values": [2000] }]);
+        assert_eq!(
+            conditioned(rbe, false).conditions(),
+            Err(ConditionError::NoReadingType)
+        );
+        for (bad, want) in [
+            (
+                serde_json::json!([{ "type": "DELTA_RELATIVE", "values": [0.1, 0.2] }]),
+                ConditionError::Malformed {
+                    kind: "DELTA_RELATIVE",
+                },
+            ),
+            (
+                serde_json::json!([{ "type": "DELTA_ABSOLUTE", "values": [-1] }]),
+                ConditionError::Malformed {
+                    kind: "DELTA_ABSOLUTE",
+                },
+            ),
+            (
+                serde_json::json!([{ "type": "DELTA_ABSOLUTE", "values": ["5"] }]),
+                ConditionError::Malformed {
+                    kind: "DELTA_ABSOLUTE",
+                },
+            ),
+            (
+                serde_json::json!([
+                    { "type": "DELTA_ABSOLUTE", "values": [1] },
+                    { "type": "DELTA_ABSOLUTE", "values": [2] }
+                ]),
+                ConditionError::Duplicate {
+                    kind: "DELTA_ABSOLUTE",
+                },
+            ),
+        ] {
+            assert_eq!(conditioned(bad, true).conditions(), Err(want));
+        }
+    }
+
+    #[test]
+    fn a_label_wins_over_a_type_of_the_same_name() {
+        let descriptors: Vec<EventPayloadDescriptor> = serde_json::from_str(
+            r#"[{"payloadType": "PRICE", "units": "KWH"},
+                {"payloadType": "CURVE", "payloadLabel": "PRICE",
+                 "curveUnits": {"xUnits": "HZ", "yUnits": "W"}}]"#,
+        )
+        .unwrap();
+        let found = find_descriptor(&descriptors, "PRICE").unwrap();
+        assert_eq!(found.payload_type.as_str(), "CURVE");
+        // `[CL API-20]`: the curve's axis units arrive with the descriptor the label finds.
+        let units = found.curve_units.as_ref().unwrap();
+        assert_eq!(
+            (units.x_units.as_str(), units.y_units.as_str()),
+            ("HZ", "W")
+        );
+    }
+
     #[test]
     fn accuracy_is_an_exact_decimal_on_the_wire_and_in_memory() {
         let d = descriptor("0.1").unwrap();
@@ -1378,10 +1852,11 @@ mod converter_tests {
         let program: Program = serde_json::from_str(&format!(
             r#"{{"id": "{program_id}", "createdDateTime": "2026-03-13T12:00:00Z",
                 "modificationDateTime": "2026-03-13T12:00:00Z", "programName": "caps",
-                "payloadDescriptors": [
-                  {{"objectType": "REPORT_PAYLOAD_DESCRIPTOR", "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KWH"}},
-                  {{"objectType": "EVENT_PAYLOAD_DESCRIPTOR", "payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}},
-                  {{"objectType": "REPORT_PAYLOAD_DESCRIPTOR", "payloadType": "USAGE", "units": "KWH"}}]}}"#
+                "reportPayloadDescriptors": [
+                  {{"payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KWH"}},
+                  {{"payloadType": "USAGE", "units": "KWH"}}],
+                "eventPayloadDescriptors": [
+                  {{"payloadType": "IMPORT_CAPACITY_LIMIT", "units": "KW"}}]}}"#
         ))
         .unwrap();
         let event: Event = serde_json::from_str(&format!(
@@ -1416,6 +1891,37 @@ mod converter_tests {
             Some(Unit::Kwh)
         );
         assert!(program.content.event_payload_descriptor("PRICE").is_none());
+    }
+
+    #[test]
+    fn the_program_supplies_report_defaults_through_the_event() {
+        let (program, event) = program_and_event("p1", "");
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "id": "r1", "createdDateTime": "2026-01-01T00:00:00Z",
+            "modificationDateTime": "2026-01-01T00:00:00Z", "objectType": "REPORT",
+            "eventID": event.id, "clientName": "ven", "resources": []
+        }))
+        .unwrap();
+        let usage = report
+            .payload_descriptor_in(&event, &program, "USAGE")
+            .unwrap();
+        assert_eq!(usage.units, Some(Unit::Kwh));
+
+        let (other, _) = program_and_event("p2", "");
+        assert!(
+            report
+                .payload_descriptor_in(&event, &other, "USAGE")
+                .is_none(),
+            "a programme the event does not belong to contributes nothing"
+        );
+        let mut stranger = event.clone();
+        stranger.id = ObjectId::new("e2").unwrap();
+        assert!(
+            report
+                .payload_descriptor_in(&stranger, &program, "USAGE")
+                .is_none(),
+            "an event the report does not answer contributes nothing"
+        );
     }
 
     #[test]

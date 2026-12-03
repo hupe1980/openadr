@@ -124,7 +124,7 @@ async fn aws_lc_ven_reports_over_verified_https() {
     );
     let filed = runtime.submit_due_reports().await.unwrap();
     assert_eq!(filed.len(), 1);
-    let stored = bl.reports().get(&filed[0].id).await.unwrap();
+    let stored = bl.reports().get(filed[0].id().unwrap()).await.unwrap();
     assert_eq!(stored.content.event_id, event.id);
     let values = &stored.content.resources[0].intervals[0].payloads[0];
     assert_eq!(values.value_type.as_str(), "USAGE");

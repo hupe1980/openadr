@@ -8,7 +8,7 @@ weight = 110
 
 | Capability | Cargo feature |
 |---|---|
-| Wire model — six objects, request/response split, sentinels, adapters | always on |
+| Wire model — OpenADR 3 release 1.1.0: six objects, request/response split, sentinels, adapters | always on |
 | Payload schema — all six Alliance enumeration files, generated: 75 payload types, units, reading types | always on |
 | Domain core — interval expansion, timelines, object privacy, report schedules | always on |
 | VTN — every endpoint, scopes, object privacy, `problem` bodies, `ETag` | `vtn` |
@@ -18,104 +18,65 @@ weight = 110
 | Report retention — bounded, oldest-first, off by default | `vtn` |
 | Webhook delivery — echo challenge, SSRF guard, HMAC, no redirects | `webhook` |
 | Client — role as a type parameter, conditional reads, pagination, adapters | `client` |
-| MQTT — discovery, topic endpoints, per-VEN fan-out, QoS 1 publisher, broker ACL callbacks, VEN-side subscriber | `mqtt` |
+| MQTT — discovery, topic endpoints, per-VEN fan-out, QoS 1 publisher, broker ACL callbacks, VEN-side subscriber, report upload through the broker | `mqtt` |
+| WebSocket notifications — `GET /notifiers/ws`, `wss` only, token-bound lifetime, client stream and VEN wake-up | `websocket` |
 | Deployment — EMQX and Mosquitto configurations, Docker Compose and a broker integration test | — |
 | Local discovery — `_openadr3._tcp` advertised by the VTN, browsed by `openadr discover` | `mdns` |
-| VEN runtime — registration, conditional sync, timelines, reports, clock-skew guard, push hints | `ven` |
+| VEN runtime — registration, conditional sync, timelines, reports, reporting by exception, payload labels, clock-skew guard, push hints | `ven` |
 | Command line — `openadr vtn`, `dev`, `trigger`, `conformance`, `discover`, `explain`, `hash-secret`, and `get`/`post`/`put`/`delete`/`watch` | `vtn`, `client`, `conformance`, `mdns`, `internal-auth` |
 | Inspector — timeline, who sees what, deliveries; `/_inspect` | `vtn` |
 | Observability — `GET /metrics`, dead-letter and subscriber-health views, retry | `vtn` |
 | Transport security — TLS 1.2+ with ALPN, and a client CA that gates the connection | `tls` |
 | OpenAPI — `GET /openapi.json`, narrowed to what this deployment serves, named by the mDNS record | `vtn` |
-| Conformance kit — black-box, 52 clause-citing checks against any VTN, 51 proven able to fail; HTML report, badge, GitHub Action | `conformance` |
+| Conformance kit — black-box, 62 clause-citing checks against any VTN, 61 proven able to fail; HTML report, badge, GitHub Action | `conformance` |
 | External auth — end-to-end against a real Keycloak: realm, client-credentials grant, token, write | `external-auth` |
 
 CI exercises the HTTP API, VEN runtime, TLS providers, storage backends, MQTT broker and Keycloak.
-Run the load and external interoperability measurements with the instructions in
-[CONTRIBUTING.md](https://github.com/hupe1980/openadr/blob/main/CONTRIBUTING.md).
 
 ## Traceability
 
-`cargo xtask trace` extracts every `MUST`, `MUST NOT`, `SHALL` and `SHALL NOT` from the Definitions
-and the notifier binding document and matches each against the citations in the source. `SHOULD` and
-`MAY` are excluded — counting recommendations would make the number an opinion.
+`cargo xtask trace` matches every `MUST`, `MUST NOT`, `SHALL` and `SHALL NOT` in the 1.1.0
+Definition against the citations in tests and conformance checks. All 87 sit in a cited section,
+and CI holds the number from falling.
 
-Each citation is graded by where it is written: a `clause` in the conformance suite is a **check**,
-one inside a test is a **test**, and anything else is a **mention** — a claim by whoever wrote the
-comment.
+## Not included
 
-All 34 tracked normative statements appear in sections cited by a test or conformance check.
-CI enforces that coverage. A section with several statements can be covered by a single citation.
-
-## Deployment limits
-
-**Issue or renew certificates.** `--tls-cert`/`--tls-key` serve TLS 1.2+ directly and
-`--tls-client-ca` gates the connection, but there is no ACME, no rate limiting, and no mapping from a
-client certificate's subject to a `clientID` — the connection gate exists, the identity half is
-deliberately yours and needs an X.509 parser this crate does not ship.
-
-**Export traces.** `GET /metrics` serves request rate and latency by matched route, delivery
-outcomes by channel, and the outbox gauges. There is no OTLP export and no trace context propagated
-into webhook calls or MQTT user properties, which is what would make the request id useful *across*
-services rather than within one.
-
-**Receive webhooks on the VEN side.** The MQTT subscriber wakes the runtime's loop and never acts on
-a payload; there is no inbound HTTP endpoint, because a VEN that could accept one could have been
-reached without a broker in the first place. `Waker` is public, so wiring your own handler to it is
-three lines.
-
-**Speak MQTT 5.** The binding says brokers and clients **SHOULD** support it; this crate's MQTT
-client speaks 3.1.1, which is the version that is required.
+- **Certificate issuance, rate limiting, certificate-to-`clientID` mapping.** `--tls-client-ca`
+  gates the connection; identity stays with the token.
+- **OTLP export.** `GET /metrics` covers requests, deliveries and the outbox.
+- **A webhook receiver on the VEN.** Push arrives over MQTT or WebSocket; `Waker` is public for
+  anything else.
+- **MQTT 5.** The binding recommends it; the client speaks the required MQTT 3.1.1.
+- **Other OpenADR releases.** 1.1.0 only: no 3.1.0 mode and no 3.0 compatibility, so Dutch GAC 2.0
+  (3.0) deployments are not served.
 
 ## Known limitations
 
 **Interoperability is measured against one peer.** [The conformance suite](@/docs/conformance.md)
-runs weekly against one peer’s latest image, resolved by digest for the run. Each report records the image digest and measurement time.
+runs weekly against its latest image; each report records the digest.
 
-**Nothing is certified.** Certification uses a closed online test tool. Several behaviours it checks
-are unspecified in the public documents, so this implementation makes documented guesses — list
-ordering, whether a no-op `PUT` bumps `modificationDateTime`, the exact `problem.title` strings.
-Each is a single, isolated change if a test says otherwise. Nothing here should be called
-"certified" before a run.
+**Nothing is certified.** The Alliance's test tool is closed, and some behaviours it checks are
+unspecified — list ordering, whether a no-op `PUT` bumps `modificationDateTime`, `problem.title`
+strings. Each is an isolated change if a run disagrees.
 
-**Delivery is at least once.** A dispatcher can deliver and then die before recording that it did;
-the entry is redelivered when its lease expires. Every notification carries the object's identity and
-`modificationDateTime`, and `X-OpenADR-Attempt` names the try, so a receiver can be idempotent.
-Exactly-once would need a two-phase commit with the receiver, which the protocol does not offer.
+**Delivery is at least once.** A dispatcher that dies after delivering redelivers when its lease
+expires. Notifications carry the object's id, `modificationDateTime` and `X-OpenADR-Attempt`, so a
+receiver can be idempotent.
 
-**Fan-out is proportional to its recipients.** The network is off the request path, but computing
-who is entitled is not: a write takes a snapshot, narrowed by the object type being written, and
-inserts one row per recipient. Per-VEN topics mean a private copy per entitled VEN, so an
-*untargeted* event on a VTN with ten thousand VENs is ten thousand rows by construction — that is
-what keeps object privacy intact on a shared broker, and the cost of it is the number of them.
+**Fan-out is linear in recipients.** Each entitled VEN gets its own outbox row and, on MQTT, its own
+copy — that is what keeps object privacy on a shared broker. On PostgreSQL, `POST /events` takes
+about 43 ms p50 with a thousand subscriptions and 72 ms with a thousand VENs on the broker path.
+Measure with `cargo test --all-features --test load -- --ignored --nocapture`.
 
-Those publishes overlap: the client serialises only the microseconds between queueing a packet and
-writing it, not the broker round trip, so the bound is `DispatchConfig::concurrency` and the broker.
-Running several dispatcher processes multiplies it, which the outbox's leases make safe.
-
-On PostgreSQL, `POST /events` costs roughly 43 ms p50 with a thousand matching subscriptions and
-72 ms with a thousand entitled VENs on the broker path — linear in recipients, and inside what a
-pilot needs. Measure it yourself with
-`cargo test --all-features --test load -- --ignored --nocapture`; treat published figures as shapes
-rather than a capacity plan. Ten thousand VENs, and server-class hardware, are not measured.
-
-**No 3.0 compatibility.** 3.1 is not backwards compatible with 3.0, and carrying both would mean two
-shapes for `targets`, two locations for `/resources`, and flat programme fields alongside
-`attributes` — permanently, in the middle of the model. Dutch GAC 2.0 deployments run on 3.0 and are
-not served.
-
-**Pre-1.0 API and schema.** Breaking changes are possible on any release. The SQL schema is
-authoritative rather than historical and there are no migrations.
+**Pre-1.0.** Breaking changes are possible on any release; there are no schema migrations.
 
 ## Where the specification is ambiguous
 
-Roughly a dozen places, each of which this implementation resolves one way and documents. The ones
-most likely to matter to an integrator:
+Each is resolved one way and documented. The ones most likely to matter:
 
 - `reportDescriptor.startInterval` means two different things in two §7.5 examples.
-- The `ven` and `resource` response schemas specify two conflicting `objectType` values.
-- 3.1.0 and 3.1.1 disagree about which fields the resource request bodies carry.
 - The specification is silent on single-object reads by a client that was granted nothing.
-- `?targets=` is a privacy gate on programmes and events, and only a filter elsewhere.
+- `?targets=` only narrows; read literally, it would let a VEN probe for targets it was not granted.
+- A subscription's `nestedTargets` has no filtering rule, so it is stored and not filtered on.
 
 All of them, with the reasoning, are in [Reading the specification](@/docs/spec-notes.md).

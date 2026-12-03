@@ -16,7 +16,7 @@
 //!   authorization server. The cache also expires, so a key that was *withdrawn* stops working.
 //! * **`clientID` is a configurable claim.** Keycloak puts it in `azp`, others in `client_id`, some
 //!   only in `sub`, and the specification says only that the VTN discovers it "by means not
-//!   specified here" `[Def §VEN created object privacy]`.
+//!   specified here" `[Def §VEN Created Object Privacy]`.
 //!
 //! And a fourth that is less famous: **a key published for encryption is not a key for
 //! verification.** A JWKS may carry both, distinguished by `use` and `key_ops` (RFC 7517 §4.2,
@@ -308,7 +308,17 @@ impl JwtAuthenticator {
             .map(scopes_of)
             .unwrap_or_default();
 
-        Ok(Principal { client_id, scopes })
+        // `exp` was checked by validation; here it only says when a connection must end.
+        let expires_at = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .and_then(|exp| crate::model::Timestamp::from_second(exp).ok());
+
+        Ok(Principal {
+            client_id,
+            scopes,
+            expires_at,
+        })
     }
 }
 

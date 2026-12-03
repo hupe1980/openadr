@@ -14,7 +14,7 @@ use openadr::{
     model::{
         ClientId, ClientName, EventRequest, Interval, IntervalPeriod, ObjectId, ProgramName,
         ProgramRequest, ReportRequest, ReportResource, ResourceName, StartTime, Target, Timestamp,
-        Value, ValuesMap, VenName, VenRequest, VenVenRequest,
+        Value, ValuesMap, VenName, VenRequest,
     },
     vtn::{Vtn, VtnConfig, auth::StaticTokenAuth, store::MemoryStorage},
 };
@@ -38,7 +38,7 @@ async fn start_vtn() -> String {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -50,7 +50,7 @@ async fn start_vtn() -> String {
         let _ = axum::serve(listener, router).await;
     });
 
-    format!("http://{addr}/openadr3/3.1.0")
+    format!("http://{addr}/openadr3/1.1.0")
 }
 
 /// A client that presents a fixed bearer token.
@@ -80,7 +80,7 @@ fn price(value: i64) -> ValuesMap {
     )
 }
 
-/// `[Def §VEN enrollment]`: "A VEN **MUST** support end-user configuration of: VTN URL, `clientID`
+/// `[Def §VEN Enrollment]`: "A VEN **MUST** support end-user configuration of: VTN URL, `clientID`
 /// and `clientSecret` (required for OAuth 2 client credential flow)."
 ///
 /// Three values and nothing else — no pre-issued token, no header set by hand. The client obtains
@@ -99,7 +99,7 @@ async fn a_ven_configured_with_a_url_and_a_client_secret_enrols_itself() {
     let addr = listener.local_addr().unwrap();
     // The issuer has to name the URL it will actually be reached at, because that URL is the `iss`
     // and `aud` of every token it mints.
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
 
     let auth = InternalAuth::builder(format!("{base}/auth/token"))
         .client("ven-7", "hunter2", Scopes::new(Scope::VEN))
@@ -110,7 +110,7 @@ async fn a_ven_configured_with_a_url_and_a_client_secret_enrols_itself() {
         .authenticator(Arc::new(auth))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -188,11 +188,17 @@ async fn a_ven_configured_with_a_url_and_a_client_secret_enrols_itself() {
         .list()
         .await
         .expect_err("a wrong client secret must not authenticate");
-    let message = err.to_string();
-    assert!(
-        message.contains("invalid_client") || message.contains("401") || message.contains("400"),
-        "a refused grant should say so: {message}"
-    );
+    // Decoded, so an operator's tooling can tell "wrong secret" from "server down" by matching.
+    match &err {
+        openadr::client::ClientError::TokenRefused { status, error } => {
+            // `400` with an `authError` body is what `/auth/token` declares; the `authError` text
+            // says `401`. RFC 6749 §5.2 allows either for credentials sent in the form body.
+            assert!(matches!(status.as_u16(), 400 | 401), "{status}");
+            assert_eq!(error.error, openadr::model::OAuthErrorKind::InvalidClient);
+        }
+        other => panic!("a refused grant should be decoded as one: {other:?}"),
+    }
+    assert!(err.to_string().contains("invalid_client"), "{err}");
 }
 
 #[tokio::test]
@@ -290,10 +296,7 @@ async fn a_ven_registers_itself_and_files_a_report() {
     // The VEN registers itself. It cannot name its own client id or targets.
     let registered = ven
         .vens()
-        .create(&VenRequest::Ven(VenVenRequest {
-            ven_name: VenName::new("charger-site-7").unwrap(),
-            attributes: None,
-        }))
+        .create(&VenRequest::new(VenName::new("charger-site-7").unwrap()))
         .await
         .expect("register");
     assert_eq!(registered.client_id.as_str(), "client-a");
@@ -304,12 +307,11 @@ async fn a_ven_registers_itself_and_files_a_report() {
         .vens()
         .update(
             &registered.id,
-            &VenRequest::Bl(openadr::model::BlVenRequest {
-                client_id: ClientId::new("client-a").unwrap(),
-                ven_name: VenName::new("charger-site-7").unwrap(),
-                targets: vec![Target::new("zone-a").unwrap()],
-                attributes: None,
-            }),
+            &VenRequest::for_client(
+                ClientId::new("client-a").unwrap(),
+                VenName::new("charger-site-7").unwrap(),
+                vec![Target::new("zone-a").unwrap()],
+            ),
         )
         .await
         .expect("grant targets");
@@ -384,10 +386,7 @@ async fn a_ven_that_names_no_targets_sees_no_targeted_events() {
     let ven = ven_client(&base);
 
     ven.vens()
-        .create(&VenRequest::Ven(VenVenRequest {
-            ven_name: VenName::new("ven-1").unwrap(),
-            attributes: None,
-        }))
+        .create(&VenRequest::new(VenName::new("ven-1").unwrap()))
         .await
         .unwrap();
 

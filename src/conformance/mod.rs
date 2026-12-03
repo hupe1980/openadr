@@ -1,4 +1,4 @@
-//! A black-box conformance suite for **any** OpenADR 3.1 VTN.
+//! A black-box conformance suite for **any** OpenADR 3 (1.1.0) VTN.
 //!
 //! Every other test in this crate proves that this implementation agrees with itself. Two systems
 //! can each be perfectly self-consistent and refuse to talk to each other, so self-agreement is not
@@ -252,13 +252,13 @@ pub struct Target {
     pub business_logic: Option<Credential>,
     /// A VEN bearer token, or credentials to obtain one.
     ///
-    /// Without it every object-privacy check skips — and object privacy is the half of OpenADR 3.1
+    /// Without it every object-privacy check skips — and object privacy is the half of OpenADR 3
     /// most worth measuring, so a run without VEN credentials is a much weaker run.
     pub ven: Option<Credential>,
     /// The `clientID` the VEN credential authenticates as.
     ///
     /// The suite cannot discover it: a VTN maps a token to a `clientID` "by means not specified
-    /// here" `[Def §VEN created object privacy]`. Without it the checks that need business logic to
+    /// here" `[Def §VEN Created Object Privacy]`. Without it the checks that need business logic to
     /// grant this VEN a target skip.
     pub ven_client_id: Option<String>,
 }

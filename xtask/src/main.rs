@@ -2,13 +2,16 @@
 //!
 //! `cargo xtask <command>`:
 //!
-//! * `spec-sync`  — put the public OpenADR 3 specification mirror at the commit `spec.lock` pins, in
-//!   the reference directory ([`reference_dir`]: `$OPENADR_REFERENCE`, else the git-ignored
-//!   `concepts/reference/`); `--update` moves the pin to the mirror's head
-//! * `codegen`    — regenerate `src/schema/table.rs` from the enumeration schemas
-//! * `check-drift`— fail if the checked-in table no longer matches the specification
+//! * `spec-sync`  — put the Alliance's public enumeration schemas repository at the commit
+//!   `spec.lock` pins, in the reference directory ([`reference_dir`]: `$OPENADR_REFERENCE`, else the
+//!   git-ignored `concepts/reference/`); `--update` moves the pin to the repository's head
+//! * `codegen`    — regenerate `src/schema/table.rs` from the enumeration schemas, and
+//!   `src/vtn/openapi.json` from the vendored OpenAPI document
+//! * `check-drift`— fail if either generated file no longer matches its input
 //! * `check-model`— fail if the wire model no longer matches the OpenAPI document
 //! * `check-paths`— fail if the VTN's routes or their scopes no longer match it
+//! * `trace`      — fail if a MUST or SHALL of the Definition sits in a section nothing cites;
+//!   `--update` rewrites the checked-in section index from a local copy of the Definition
 //! * `check-concepts` — fail if a `D`/`R`/`B` citation or a `concepts/` link does not resolve
 //!
 //! The payload table is the one place where a change upstream would otherwise pass unnoticed: a new
@@ -25,7 +28,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_yaml_ng::Value;
 
-use crate::pin::{PIN_PATH, SpecPin};
+use crate::pin::{PIN_PATH, SpecLock, read_verified};
 
 mod concepts;
 mod inputs;
@@ -44,6 +47,11 @@ const STORAGE_PATH: &str = "src/vtn/store/mod.rs";
 /// The suite that exercises it.
 const SUITE_PATH: &str = "src/vtn/store/suite.rs";
 const LIB_PATH: &str = "src/lib.rs";
+/// The enumeration schemas checkout, inside [`reference_dir`].
+const SCHEMAS_DIR: &str = "openadr3-schemas";
+/// The folder of the schemas repository holding the Alliance's own enumerations, as opposed to
+/// those other parties publish beside them.
+const ALLIANCE_SCHEMAS: &str = "OpenADR_Alliance";
 
 fn main() -> Result<()> {
     let command = std::env::args().nth(1).unwrap_or_else(|| "help".into());
@@ -63,26 +71,46 @@ fn main() -> Result<()> {
         "check-paths" => check_paths(),
         "check-problems" => check_problems(),
         "check-suite" => check_suite(),
-        "trace" => trace::run(&spec_dir()?, &spec_version()?, &root()),
+        "trace" => {
+            let version = spec_version()?;
+            let lock = spec_lock()?;
+            trace::run(
+                &root(),
+                &trace::Inputs {
+                    version: &version,
+                    definition: definition_path(&version),
+                    definition_sha256: &lock.definition_sha256,
+                    index: root().join(trace::index_path(&version)),
+                },
+                std::env::args().nth(2).as_deref() == Some("--update"),
+            )
+        }
         "inputs" => {
             let flags: Vec<String> = std::env::args().skip(2).collect();
             let has = |f: &str| flags.iter().any(|a| a == f);
-            inputs::run(&root(), &spec_pin()?, has("--update"), has("--markdown")).map(drop)
+            inputs::run(
+                &root(),
+                &spec_lock()?.schemas,
+                has("--update"),
+                has("--markdown"),
+            )
+            .map(drop)
         }
         "check-concepts" => concepts::run(&root(), false),
         "concepts-index" => concepts::run(&root(), true),
         other => {
             let usage = format!(
                 "cargo xtask <command>\n\n\
-                 spec-sync       put the specification mirror at the commit spec.lock pins\n\
-                 spec-sync --update  move the pin to the mirror's head and print what changed\n\
-                 codegen         regenerate {TABLE_PATH} from the enumeration schemas\n\n\
-                 check-drift     fail if {TABLE_PATH} is out of date\n\
+                 spec-sync       put the enumeration schemas at the commit spec.lock pins\n\
+                 spec-sync --update  move the pin to the schemas' head and print what changed\n\
+                 codegen         regenerate {TABLE_PATH} and {OPENAPI_PATH}\n\n\
+                 check-drift     fail if {TABLE_PATH} or {OPENAPI_PATH} is out of date\n\
                  check-model     fail if the wire model no longer matches openadr3.yaml\n\
                  check-paths     fail if the VTN's routes or scopes no longer match openadr3.yaml\n\
                  check-problems  fail if a problem.type URI resolves to nothing\n\
                  check-suite     fail if a Storage method or a written behaviour goes unexercised\n\
                  trace           fail if a MUST or SHALL sits in a section nothing cites\n\
+                 trace --update  rewrite the Definition's section index from a local copy\n\
                  inputs          report which inputs nobody here owns have moved (--update, --markdown)\n\
                  check-concepts  fail if a D/R/B citation or a concepts link does not resolve\n\
                  concepts-index  regenerate concepts/DECISIONS_INDEX.md"
@@ -128,44 +156,72 @@ fn root() -> PathBuf {
 
 /// Where third-party reference material lives: `$OPENADR_REFERENCE` when set, else the git-ignored
 /// `concepts/reference/` of this checkout. `specs/` belongs to Spec Kit's feature specifications.
+///
+/// Two things are read from here: the enumeration schemas `spec-sync` fetches, and — only on a
+/// machine that has it — the release package the Alliance hands out behind a registration form,
+/// unpacked as `OpenADR-3-specification-v<version>/`.
 fn reference_dir() -> PathBuf {
     std::env::var_os("OPENADR_REFERENCE")
         .map(PathBuf::from)
         .unwrap_or_else(|| root().join("concepts/reference"))
 }
 
-/// The specification mirror `spec-sync` maintains, inside [`reference_dir`] — verified to be at the
-/// commit `spec.lock` names before anything reads it.
+/// The enumeration schemas checkout `spec-sync` maintains, inside [`reference_dir`] — verified to be
+/// at the commit `spec.lock` names before anything reads it.
 ///
-/// Every reader goes through here, so a mirror that moved, was rewritten upstream, or was never
+/// Every reader goes through here, so a checkout that moved, was rewritten upstream, or was never
 /// synced fails every check with the instruction that fixes it, rather than passing against a
 /// document nobody pinned (001-spec-pin/SR-002).
-fn spec_dir() -> Result<PathBuf> {
+fn schemas_dir() -> Result<PathBuf> {
     static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-    let pin = spec_pin()?;
-    let dir = reference_dir().join("openadr3-specification");
+    let pin = spec_lock()?.schemas;
+    let dir = reference_dir().join(SCHEMAS_DIR);
     mirror::verify(&dir, &pin)?;
-    ANNOUNCED.call_once(|| eprintln!("specification {} @ {}", pin.url, pin.short()));
+    ANNOUNCED.call_once(|| eprintln!("enumeration schemas {} @ {}", pin.url, pin.short()));
     Ok(dir)
 }
 
-fn spec_pin() -> Result<SpecPin> {
+/// The vendored OpenAPI document of a release.
+fn openapi_path(version: &str) -> PathBuf {
+    root().join(format!("spec/openadr3-v{version}.yaml"))
+}
+
+/// Where the release package's Definition is, on a machine that has the package. It is not
+/// redistributable, so it is never in the repository and never on a CI runner.
+fn definition_path(version: &str) -> PathBuf {
+    reference_dir()
+        .join(format!("OpenADR-3-specification-v{version}"))
+        .join(format!("Definition-v{version}.adoc"))
+}
+
+fn spec_lock() -> Result<SpecLock> {
     let path = root().join(PIN_PATH);
     let text = fs::read_to_string(&path).with_context(|| format!("could not read {PIN_PATH}"))?;
-    SpecPin::parse(&text)
+    SpecLock::parse(&text)
 }
 
 /// `cargo xtask spec-sync [--update]` — see [`mirror::sync`].
+///
+/// Only the schemas are fetched. The OpenAPI document is vendored and the Definition cannot be
+/// fetched at all, so there is nothing else for a sync to do.
 fn spec_sync(update: bool) -> Result<()> {
     let path = root().join(PIN_PATH);
-    let pin = spec_pin()?;
-    let dir = reference_dir().join("openadr3-specification");
-    match mirror::sync(&dir, &pin, update)? {
+    let lock = spec_lock()?;
+    let dir = reference_dir().join(SCHEMAS_DIR);
+    match mirror::sync(&dir, &lock.schemas, update)? {
         Some(next) => {
+            let next = SpecLock {
+                schemas: next,
+                ..lock
+            };
             fs::write(&path, next.render(&fs::read_to_string(&path)?))?;
             println!("wrote {PIN_PATH}: review the diff above before committing it");
         }
-        None => println!("specification {} @ {}", pin.url, pin.short()),
+        None => println!(
+            "enumeration schemas {} @ {}",
+            lock.schemas.url,
+            lock.schemas.short()
+        ),
     }
     Ok(())
 }
@@ -176,7 +232,7 @@ fn check_drift() -> Result<()> {
         .with_context(|| format!("{TABLE_PATH} is missing; run `cargo xtask codegen`"))?;
     if generated != existing {
         bail!(
-            "{TABLE_PATH} no longer matches the specification mirror.\n\
+            "{TABLE_PATH} no longer matches the enumeration schemas spec.lock pins.\n\
              The enumerations changed upstream. Run `cargo xtask codegen`, read the diff, and \
              adjust any code that relied on the old constraints."
         );
@@ -187,7 +243,7 @@ fn check_drift() -> Result<()> {
         .with_context(|| format!("{OPENAPI_PATH} is missing; run `cargo xtask codegen`"))?;
     if document != existing {
         bail!(
-            "{OPENAPI_PATH} no longer matches the specification mirror.\n\
+            "{OPENAPI_PATH} no longer matches the vendored OpenAPI document.\n\
              `GET /openapi.json` serves this document, so a client generated from it would \
              describe a different API than the one this VTN implements. Run `cargo xtask codegen`."
         );
@@ -202,11 +258,11 @@ fn check_drift() -> Result<()> {
 
 /// The OpenAPI document the VTN serves at `GET /openapi.json`, as compact JSON.
 ///
-/// A copy of `openadr3.yaml`, transcoded to JSON and checked in — because the specification is
-/// fetched rather than vendored, and a document the VTN serves has to exist in a build that never
-/// ran `spec-sync`. The Alliance publishes it under Apache 2.0 (see the mirror's `LICENSE` and
-/// `NOTICE`), so redistributing it is a matter of attribution rather than permission, and the
-/// attribution is written into `info` below.
+/// A copy of `spec/openadr3-v<version>.yaml`, transcoded to JSON and checked in — because `spec/`
+/// is not part of the published crate, and a document the VTN serves has to exist in every build.
+/// The Alliance publishes it under Apache 2.0 (its own `info.license`; see `spec/NOTICE`), so
+/// redistributing it is a matter of attribution rather than permission, and the attribution is
+/// written into `info` below.
 ///
 /// Two things are deliberately *not* done here:
 ///
@@ -232,7 +288,7 @@ fn generate_openapi() -> Result<String> {
         info.insert(
             "x-openadr-source".into(),
             serde_json::json!(format!(
-                "OpenADR {version} openadr3.yaml, © OpenADR Alliance, Apache-2.0. Transcoded to \
+                "OpenADR 3 {version} openadr3-v{version}.yaml, © OpenADR Alliance, Apache-2.0. Transcoded to \
                  JSON by `cargo xtask codegen`; servers, and the paths this deployment does not \
                  serve, are set by the VTN at request time."
             )),
@@ -445,18 +501,13 @@ fn check_suite() -> Result<()> {
     Ok(())
 }
 
-/// The OpenAPI document for the version the crate declares.
+/// The OpenAPI document for the version the crate declares: the vendored copy, verified against the
+/// digest in `spec.lock` before a byte of it is parsed.
 fn read_spec() -> Result<Value> {
     let version = spec_version()?;
-    let path = spec_dir()?.join(&version).join("openadr3.yaml");
-    if !path.exists() {
-        bail!(
-            "{} not found; run `cargo xtask spec-sync` first",
-            path.display()
-        );
-    }
-    serde_yaml_ng::from_str(&fs::read_to_string(&path)?)
-        .with_context(|| format!("could not parse {}", path.display()))
+    let path = openapi_path(&version);
+    let bytes = read_verified(&path, &spec_lock()?.openapi_sha256, "openapi-sha256")?;
+    serde_yaml_ng::from_slice(&bytes).with_context(|| format!("could not parse {}", path.display()))
 }
 
 /// One payload type, as read from a schema file.
@@ -488,11 +539,18 @@ const VALUE_SCHEMAS: &[(&str, &str)] = &[
     ("ven-resource-attributes.schema.yaml", "VenAttribute"),
 ];
 
-/// The two enumeration files that are a bare `enum` rather than a set of definitions.
+/// The two enumeration files that name the values of a descriptor field rather than a `valuesMap`.
 ///
-/// They constrain a *descriptor field* rather than a `valuesMap`, so they become string tables
-/// rather than [`PayloadSpec`]s: `units.schema.yaml` is `eventPayloadDescriptor.units` and
-/// `reading-types.schema.yaml` is `reportPayloadDescriptor.readingType`.
+/// They become string tables rather than [`PayloadSpec`]s: `units.schema.yaml` is
+/// `eventPayloadDescriptor.units` and `reading-types.schema.yaml` is
+/// `reportPayloadDescriptor.readingType`.
+///
+/// Since 1.1.0 neither file carries an `enum`: the values are the keys of `definitions`, each with a
+/// description, and the schema constrains nothing (`[CL API-21]` — "The reading types and units
+/// schemas no longer carry `type` and `enum`"). The table is still generated, because it is still
+/// the Alliance's list of the values it defines; what changed is that it is a list of *known*
+/// values rather than of *allowed* ones — which is how `src/schema` already used it: a value
+/// outside it is a private string, never an error.
 const STRING_ENUMS: &[(&str, &str, &str)] = &[
     (
         "units.schema.yaml",
@@ -507,14 +565,14 @@ const STRING_ENUMS: &[(&str, &str, &str)] = &[
 ];
 
 fn generate_table() -> Result<String> {
-    let version = spec_version()?;
-    let base = spec_dir()?.join(&version).join("enumerations");
+    let base = schemas_dir()?.join(ALLIANCE_SCHEMAS);
     if !base.exists() {
         bail!(
             "{} not found; run `cargo xtask spec-sync` first",
             base.display()
         );
     }
+    account_for_every_schema(&base)?;
 
     let mut specs: Vec<Spec> = Vec::new();
     for (file, group) in VALUE_SCHEMAS {
@@ -528,12 +586,12 @@ fn generate_table() -> Result<String> {
         out,
         "//! Payload specifications generated from the OpenADR enumeration schemas.\n\
          //!\n\
-         //! **Generated file — do not edit.** Regenerate with `cargo xtask codegen` after updating\n\
-         //! `openadr3-specification/<version>/enumerations/*.schema.yaml`, the mirror `cargo xtask\n\
-         //! spec-sync` fetches.\n\
+         //! **Generated file — do not edit.** Regenerate with `cargo xtask codegen` after moving\n\
+         //! the `schemas-commit` pin in `spec.lock`: the source is\n\
+         //! `openadr3-schemas/OpenADR_Alliance/*.schema.yaml`, which `cargo xtask spec-sync` fetches.\n\
          //!\n\
-         //! All six enumeration files are read: the four that describe a `valuesMap` become\n\
-         //! [`PAYLOAD_SPECS`], and the two that constrain a descriptor field become string tables.\n\
+         //! The four files that describe a `valuesMap` become [`PAYLOAD_SPECS`], and the two that\n\
+         //! name the values of a descriptor field become string tables of known values.\n\
          //! The descriptions are the Alliance's text: © OpenADR Alliance, Apache License 2.0.\n\
          \n\
          use super::{{PayloadGroup, PayloadSpec, ValueKinds}};\n\
@@ -706,21 +764,91 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Read a bare `enum:` file — the two that constrain a descriptor field rather than a `valuesMap`.
+/// Read the values a descriptor-field file names: the keys of its `definitions`, in file order.
+///
+/// A top-level `enum` — the 3.1.0 shape — is refused rather than read. If one comes back, the
+/// Alliance has made the list closed again, and that is a decision about validation for a person to
+/// make, not something to fold silently into a table documented as open.
 fn read_string_enum(path: &Path) -> Result<Vec<String>> {
     let doc = read_yaml(path)?;
+    if doc.get("enum").is_some() {
+        bail!(
+            "{} has a top-level `enum` again, so the list is closed rather than open \
+             ([CL API-21] removed it). Decide whether src/schema should refuse values outside it, \
+             then teach codegen the shape.",
+            path.display()
+        );
+    }
     let values = doc
-        .get("enum")
-        .and_then(Value::as_sequence)
-        .with_context(|| format!("{} has no top-level `enum`", path.display()))?;
+        .get("definitions")
+        .and_then(Value::as_mapping)
+        .with_context(|| format!("{} has no `definitions`", path.display()))?;
     let out: Vec<String> = values
-        .iter()
+        .keys()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     if out.is_empty() {
         bail!("{} enumerates nothing", path.display());
     }
     Ok(out)
+}
+
+/// Enumeration files the schemas repository publishes that codegen deliberately does not compile,
+/// with the reason.
+///
+/// Checked by [`account_for_every_schema`]: a file that is neither compiled nor listed here fails
+/// codegen, so an enumeration the Alliance adds is a decision somebody makes rather than a file
+/// nobody opens — which is how `program-attributes` and `ven-resource-attributes` once spent a
+/// while fetched and compiled by nothing.
+const NOT_COMPILED: &[(&str, &str)] = &[
+    (
+        "currency.schema.yaml",
+        "not an enumeration: `type: string` with the ISO 4217 pattern `^[A-Z]{3}$`, which the \
+         OpenAPI document's `currency` already states and check-model compares",
+    ),
+    (
+        "notifications.schema.yaml",
+        "the notifier constants (`WEBHOOK`, `MQTT`, `WEBSOCKET`, `JSON`, the MQTT authentication \
+         methods) are wire-model enums in src/model/notifier.rs, and the OpenAPI document states \
+         them as the schemas' `enum`s",
+    ),
+    (
+        "report-conditions.schema.yaml",
+        "new in 1.1.0: `DELTA_RELATIVE` and `DELTA_ABSOLUTE`, each a one-number `valuesMap` — the \
+         same shape as a report payload — for `reportDescriptor.conditions`. Compiling it needs a \
+         `PayloadGroup` of its own in src/schema, which belongs with the wire model's support for \
+         `conditions`, not here",
+    ),
+];
+
+/// Fail unless every `*.schema.yaml` in the Alliance's folder is either compiled or in
+/// [`NOT_COMPILED`], and everything named in either list exists.
+fn account_for_every_schema(base: &Path) -> Result<()> {
+    let present: BTreeSet<String> = fs::read_dir(base)
+        .with_context(|| format!("reading {}", base.display()))?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".schema.yaml"))
+        .collect();
+    let known: BTreeSet<String> = VALUE_SCHEMAS
+        .iter()
+        .map(|(f, _)| *f)
+        .chain(STRING_ENUMS.iter().map(|(f, _, _)| *f))
+        .chain(NOT_COMPILED.iter().map(|(f, _)| *f))
+        .map(str::to_string)
+        .collect();
+    let new: Vec<&String> = present.difference(&known).collect();
+    let gone: Vec<&String> = known.difference(&present).collect();
+    if !new.is_empty() || !gone.is_empty() {
+        bail!(
+            "the enumeration schemas in {} are not the files codegen accounts for.\n\
+             New, neither compiled nor listed in NOT_COMPILED: {new:?}\n\
+             Named in xtask/src/main.rs but absent: {gone:?}\n\
+             Read the new files and either compile them or say in NOT_COMPILED why not.",
+            base.display()
+        );
+    }
+    Ok(())
 }
 
 fn read_yaml(path: &Path) -> Result<Value> {

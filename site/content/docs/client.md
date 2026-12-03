@@ -1,6 +1,6 @@
 +++
 title = "The client"
-description = "A typed OpenADR 3.1 client whose role is a type parameter: token handling, conditional reads, pagination and profile adapters."
+description = "A typed OpenADR 3 client whose role is a type parameter: token handling, conditional reads, pagination and profile adapters."
 weight = 90
 +++
 
@@ -11,7 +11,7 @@ $ cargo add openadr --features client
 ```rust
 use openadr::client::{BusinessLogic, Client, Credentials};
 
-let bl = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/3.1.0")?
+let bl = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/1.1.0")?
     .credentials(Credentials::new("bl-1", &secret))
     .build()?;
 
@@ -24,7 +24,7 @@ A normal installation uses ring. To run a VEN with AWS-LC as its only rustls pro
 
 ```toml
 [dependencies]
-openadr = { version = "0.11", default-features = false, features = ["ven"] }
+openadr = { version = "0.12", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 
@@ -46,7 +46,7 @@ let runtime = VenRuntime::new(client, config);
 
 For a VTN with a private CA, call `.trust_root_pem(ca_pem)?` on the builder. This adds the CA to the platform trust roots and verifies the VTN hostname. A missing provider returns a construction error even for an HTTP base URL because the client initializes its transport eagerly.
 
-Run `cargo tree -e features,no-dev -i rustls` in the consuming application with its deployment features. For an AWS-LC-only VEN the output should include `aws_lc_rs` and omit `ring`. Cargo unifies features across dependencies. In particular, OpenADR’s optional `postgres` feature selects SQLx’s ring-based TLS backend.
+Run `cargo tree -e features,no-dev -i rustls` in the consuming application with its deployment features. For an AWS-LC-only VEN the output should include `aws_lc_rs` and omit `ring`. Cargo unifies features across dependencies; OpenADR's optional `postgres` feature selects SQLx's ring-based TLS backend.
 
 ## The role is a type parameter
 
@@ -55,8 +55,8 @@ let ven = Client::<VirtualEndNode>::builder(url)?.build()?;
 ven.events().create(&request);   // ← does not compile
 ```
 
-`Client<VirtualEndNode>` has no `events().create()` at all. The specification's scope model is
-enforced by the compiler rather than by a `403` in production.
+`Client<VirtualEndNode>` has no `events().create()`. The specification's scope model is enforced by
+the compiler rather than by a `403` at runtime.
 
 | | `BusinessLogic` | `VirtualEndNode` |
 |---|---|---|
@@ -65,9 +65,8 @@ enforced by the compiler rather than by a `403` in production.
 | `subscriptions()` | read | read, create, update, delete |
 | `vens()`, `resources()` | read, create, update, delete | read, create, update, delete |
 
-Business logic may delete reports but not create them. That is a [deliberate
-departure](@/docs/spec-notes.md): read literally, a report becomes unreachable once its VEN's
-credentials are revoked, and nobody can delete it through the API.
+Business logic deletes reports through the `delete_reports` scope `[CL API-05]`; only VENs create
+them.
 
 ## Credentials
 
@@ -83,25 +82,22 @@ credentials are revoked, and nobody can delete it through the API.
 .bearer_token(token)
 ```
 
-Tokens are cached and refreshed at 90 % of the stated lifetime. `Credentials` has a hand-written
-`Debug` that redacts the secret, so it cannot appear in a log line or a panic message.
+Tokens are cached and refreshed at 90 % of the stated lifetime. `Credentials` redacts the secret in
+its `Debug` output.
 
-`auth_server()` deliberately bypasses the token path — the endpoint is unauthenticated, because it is
-how a client learns where to get a token in the first place. Routing it through token acquisition
-would be a cycle.
+`auth_server()` bypasses token acquisition, because the endpoint is unauthenticated: it is how a
+client learns where to get a token.
 
-`access_token()` hands the current token out, and `client_id()` the identity it was minted for.
-OpenADR itself needs both somewhere other than an HTTP header: the MQTT binding presents the access
-token as the broker password and derives authorization from the username `[Notifiers §12.2]`. Taking
-them from here rather than running a second OAuth2 client beside this one means the *same* token, so
-revoking a credential closes both surfaces at once. `client_id()` is `None` for a pre-shared bearer
-token — the identity is inside the token and this client never looks — which is why anything that
-has to name it out of band asks rather than guesses.
+`access_token()` returns the current token, and `client_id()` the identity it was minted for. The
+MQTT binding uses both: the access token as the broker password, the username for authorization
+`[Def §Notifier Constants]`. Taking them from here means the *same* token, so revoking a credential
+closes both surfaces. `client_id()` is `None` for a pre-shared bearer token, whose identity this
+client never reads.
 
 ## Reading
 
 ```rust
-// One page (up to 50, the specification's cap).
+// One page (`limit` defaults to 50; a VTN may serve fewer).
 let events = bl.events().list().await?;
 let events = bl.events().list_with(&query).await?;
 
@@ -114,17 +110,16 @@ let event = bl.events().get(&id).await?;
 let maybe = bl.events().try_get(&id).await?;
 ```
 
-`list_all` fetches pages sequentially. `skip`/`limit` has no cursor, so a parallel fetch could miss
-or duplicate a record if the collection changes underneath it.
+`list_all` fetches pages sequentially, following the VTN's `Link: <…>; rel="next"` header
+`[CL API-15]`. A link is followed only to the VTN's own origin — the request carries the bearer
+token — and only if it moves on. The end of a collection is the absence of a `next` link.
 
-**Name the limit if you page by hand.** `openadr3.yaml` gives `limit` a *maximum* of 50 and **no
-default**, so a VTN sent none may answer with a page of any size. A short page means "that was all of
-them" only if you chose the page size. `list_all` sends `limit` on every request for that reason, and
-so does the VEN runtime's event sync.
+**A short page is not the end.** `limit` defaults to 50, and a VTN caps a larger one rather than
+refusing it `[CL API-16]`, so a page of any size may have a successor. Paging by hand with
+`list_with` means reading the `Link` header yourself; `list_all`, `get_all_json` and the VEN
+runtime's sync do it for you.
 
 ### Conditional reads
-
-The VTN's headline feature for pollers is only a feature if a client can use it:
 
 ```rust
 let mut etag: Option<String> = None;
@@ -141,10 +136,9 @@ loop {
 }
 ```
 
-`None` means the VTN answered `304`. OpenADR has no delta sync, so a polling VEN otherwise re-fetches
-the whole collection every cycle; this is the difference between a kilobyte and a megabyte.
-`get_if_changed` does the same for one object. A VTN with caching switched off never answers `304`,
-so the code path is the same either way.
+`None` means the VTN answered `304`, so a polling VEN does not re-fetch the whole collection every
+cycle. `get_if_changed` does the same for one object. A VTN with caching switched off never answers
+`304`, so the code path is the same either way.
 
 ## Filters
 
@@ -166,9 +160,10 @@ Query::new().watching(ObjectType::Event);         // GET /subscriptions
 Query::new().param("x-vendor-flag", "1");         // anything else
 ```
 
-`.targets(…)` is how a VEN asks for the targeted objects it has been granted. Naming a target
-returns **only** objects carrying it — untargeted objects are reached by naming none. See
-[Object privacy](@/docs/object-privacy.md).
+A VEN does not need `.targets(…)` to see what it has been granted; the VTN decides that from its
+grant `[Def §Targeted Objects]`. `.targets(…)` only narrows: naming a target returns **only**
+objects carrying it, and untargeted objects are reached by naming none. For a VEN it matches only
+targets the VEN can see. See [Object privacy](@/docs/object-privacy.md).
 
 ## Errors
 
@@ -179,26 +174,27 @@ match ven.events().get(&id).await {
         eprintln!("{status}: {}", problem.detail.as_deref().unwrap_or("no detail"));
         // problem.instance is the request id — quote it to the VTN's operator.
     }
-    Err(ClientError::Auth(why)) => …,     // the token exchange failed
+    Err(ClientError::TokenRefused { status, error }) => …, // the token endpoint said no, and why
+    Err(ClientError::Auth(why)) => …,     // the token exchange failed some other way
     Err(ClientError::Transport(e)) => …,  // it never reached the VTN
     Err(e) => …,
 }
 ```
 
-`ClientError::Api` carries the full `problem` body. A peer that returns something else gets a
-synthetic one, so the variant is always usable.
-
-`ClientError::Encode` means the request was never sent: the body holds a value JSON cannot carry
-exactly ([numeric precision](@/docs/spec-notes.md#numeric-precision)). Retrying won't help.
+- `ClientError::Api` carries the full `problem` body; a peer that returns something else gets a
+  synthetic one.
+- `ClientError::TokenRefused` carries the token endpoint's RFC 6749 `authError` body and its status.
+  `invalid_client` means a wrong id or secret — reconfigure rather than retry.
+- `ClientError::Auth` is a token exchange that failed without such a body.
+- `ClientError::Encode` means the request was never sent: the body holds a value JSON cannot carry
+  exactly ([numeric precision](@/docs/spec-notes.md#numeric-precision)). Retrying won't help.
 
 ## Profile adapters
 
 Deployed profiles bend the schema. Fluvius' NetFlex NL.2.4 sent `reportDescriptor.frequency` as an
 ISO duration where the schema says integer, and added a `required` boolean the schema does not
-define (NL.2.5 dropped both).
-
-Widening the model for one peer would weaken it for every other deployment, so the deviation is an
-adapter at the edge instead:
+define (NL.2.5 dropped both). Such deviations are handled by an adapter at the edge rather than by
+widening the model:
 
 ```rust
 let client = Client::<VirtualEndNode>::builder(url)?
@@ -208,15 +204,54 @@ let client = Client::<VirtualEndNode>::builder(url)?
 ```
 
 An adapter rewrites the JSON before parsing and after serialising. Non-schema values are parked under
-a preserved key and put back on the way out, so a round trip is exact and no semantics are invented —
-the canonical field falls back to its schema default rather than guessing.
+a preserved key and restored on the way out, so a round trip is exact; the canonical field falls back
+to its schema default.
 
 Adapters apply in the order added on the way out and in reverse on the way in. A client with none
 pays nothing.
 
+## Notifications over a WebSocket
+
+A VTN that says `"WEBSOCKET": true` on `GET /notifiers` pushes notifications down a socket the
+client opens `[Def §Notifications > WebSocket]`. What arrives is decided by this client's
+subscriptions with `mechanism: WEBSOCKET`, so create one first:
+
+```rust
+use futures_util::StreamExt;
+use openadr::model::{ObjectOperation, ObjectType, Operation, SubscriptionRequest};
+
+let request = SubscriptionRequest::new(
+    "ven-7".parse()?,
+    vec![ObjectOperation::websocket(
+        vec![ObjectType::Event],
+        vec![Operation::Create, Operation::Update, Operation::Delete],
+    )],
+);
+ven.subscriptions().create(&request).await?;
+
+let mut notifications = ven.notifications().await?;
+while let Some(notification) = notifications.next().await {
+    let notification = notification?;   // the webhook body, decoded through the adapters
+}
+if let Some(close) = notifications.close_frame() {
+    // 4009: another connection with this clientID replaced this one — do not reconnect.
+    // 1013 (fell behind) or 1000 (maximum age, token expiry): reconnect and re-read over REST.
+}
+```
+
+The socket is the REST client's own connection, upgraded: same TLS provider, trusted roots, user
+agent and token. The client checks `Sec-WebSocket-Accept`, so a proxy replaying another `101` is
+refused. It refuses an `http://` base, because the bearer token rides the upgrade, unless the builder
+said `allow_insecure_websocket()` (for a VTN on `localhost`). A refused upgrade is
+`ClientError::Api`; a broken socket is `ClientError::WebSocket`.
+
+There is no replay: re-read over REST after reconnecting, or let
+[`WebSocketPush`](@/docs/ven-runtime.md#push-as-a-hint) do it. Needs
+`features = ["client", "websocket"]`.
+
 ## A VEN loop
 
-The shape of every real VEN, written by hand:
+The shape of a VEN, written by hand:
 
 ```rust
 let mut etag = None;
@@ -261,15 +296,14 @@ $ cargo run --features vtn --example vtn
 $ cargo run --features ven --example ven
 ```
 
-Most of what a product needs beyond this loop — idempotent registration, resource reconciliation,
-report scheduling, `randomizeStart`, a clock-skew guard, and state that survives a restart — is
-already written. It is **[the VEN runtime](@/docs/ven-runtime.md)**, and it is what `examples/ven`
-actually uses. Write the loop above by hand only if you want something the runtime does not do.
+Idempotent registration, resource reconciliation, report scheduling, `randomizeStart`, a clock-skew
+guard and restart-safe state are provided by **[the VEN runtime](@/docs/ven-runtime.md)**, which
+`examples/ven` uses. Write the loop by hand only for something the runtime does not do.
 
 ## Talking to a VTN this crate does not model
 
-Two escape hatches under the typed collections, for a VTN extension or for a tool that wants the
-VTN's bytes rather than this crate's reading of them:
+Three escape hatches under the typed collections, for a VTN extension or a tool that wants the VTN's
+JSON rather than this crate's model:
 
 ```rust
 let raw: serde_json::Value = client.get_json("events", &Query::new().active(true)).await?;
@@ -277,8 +311,8 @@ let created: serde_json::Value = client.send_json("POST", "programs", Some(&body
 let polled = client.list_json_if_changed::<Value>("events", &query, etag).await?;
 ```
 
-All three decode through the same function the typed methods use, so an adapter chain applies to
-the raw path as well — including the conditional read, which is the easy one to leave out.
+All three decode through the same function as the typed methods, so the adapter chain applies,
+including on the conditional read.
 
-`client.server_time()` reads the VTN's `Date` header, which is the only clock reference the protocol
-offers and is what [the VEN runtime](@/docs/ven-runtime.md) checks its own against.
+`client.server_time()` reads the VTN's `Date` header — the protocol's only clock reference, and what
+[the VEN runtime](@/docs/ven-runtime.md) checks its own clock against.

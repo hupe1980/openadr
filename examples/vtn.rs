@@ -4,7 +4,7 @@
 //! ```console
 //! cargo run --features vtn --example vtn
 //! curl -H 'Authorization: Bearer bl-token' -H 'Content-Type: application/json' \
-//!      -d '{"programName":"day-ahead"}' localhost:3000/openadr3/3.1.0/programs
+//!      -d '{"programName":"day-ahead"}' localhost:3000/openadr3/1.1.0/programs
 //! ```
 //!
 //! The seeding below is what business logic does and a VEN cannot: it grants the VEN a target. A
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter("openadr=debug,info")
         .init();
 
-    let auth = StaticTokenAuth::new("http://localhost:3000/openadr3/3.1.0/auth/token")
+    let auth = StaticTokenAuth::new("http://localhost:3000/openadr3/1.1.0/auth/token")
         .with_business_logic("bl-token", "business-logic".parse()?)
         .with_ven("ven-token", "ven-1".parse()?);
 
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .authenticator(Arc::new(auth))
         .build();
 
-    println!("VTN on http://localhost:3000/openadr3/3.1.0");
+    println!("VTN on http://localhost:3000/openadr3/1.1.0");
     println!("  business logic: Bearer bl-token");
     println!("  VEN:            Bearer ven-token");
     println!("  seeded:         programme `day-ahead`, a price event running now, and a grant of");

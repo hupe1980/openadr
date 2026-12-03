@@ -6,10 +6,10 @@ use axum::{
     response::Response,
 };
 
-use crate::model::{ClientName, ObjectType, SubscriptionRequest};
+use crate::model::{ClientName, Mechanism, ObjectType, SubscriptionRequest};
 
 use super::super::{ApiError, AppState, auth::Scope, store::OwnerKind, store::SubscriptionQuery};
-use super::{Ctx, JsonBody, created, fanout_owned, ok, params, parse_id, require_owner};
+use super::{Ctx, JsonBody, created, fanout_owned, ok, ok_page, params, parse_id, require_owner};
 
 /// `GET /subscriptions`
 pub async fn list(
@@ -20,6 +20,7 @@ pub async fn list(
 ) -> Result<Response, ApiError> {
     ctx.require_read()?;
     let p = params(&raw);
+    let page = p.page()?;
 
     let subscriptions = state
         .storage
@@ -28,10 +29,10 @@ pub async fn list(
             client_name: p.parse_one::<ClientName>("clientName")?,
             objects: p.object_types()?,
             access: ctx.owned_access(Vec::new()),
-            page: p.page()?,
+            page: page.probe(),
         })
         .await?;
-    ok(&state, &headers, &subscriptions)
+    ok_page(&state, &headers, &p, "subscriptions", page, subscriptions)
 }
 
 /// `POST /subscriptions`
@@ -41,14 +42,12 @@ pub async fn create(
     body: JsonBody,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteSubscriptions)?;
-    require_deliverable(&state)?;
     let request: SubscriptionRequest = body.parse()?;
-    validate(&request, &state.config.callback_policy)?;
+    validate(&state, &request)?;
     challenge(&state, &request).await?;
     let owner = ctx.client_id()?.clone();
-    // What the creator *is*, recorded now because the fan-out cannot ask later: it runs from a
-    // dispatcher with no credential, and a business-logic subscriber mistaken for a VEN holds an
-    // empty grant and is therefore told about no targeted object at all.
+    // Record the creator's role now: the fan-out runs without a credential, and a business-logic
+    // subscriber mistaken for a VEN would be told about no targeted object.
     let owner_kind = if ctx.is_business_logic() {
         OwnerKind::BusinessLogic
     } else {
@@ -57,7 +56,7 @@ pub async fn create(
     let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&owner)).await;
     let subscription = state
         .storage
-        .create_subscription(request, owner, owner_kind, state.clock.now(), &fanout)
+        .create_subscription(request, owner, owner_kind, state.stamp(), &fanout)
         .await?;
     created(&subscription)
 }
@@ -97,14 +96,13 @@ pub async fn update(
         ObjectType::Subscription,
         &id,
     )?;
-    require_deliverable(&state)?;
     let request: SubscriptionRequest = body.parse()?;
-    validate(&request, &state.config.callback_policy)?;
+    validate(&state, &request)?;
     challenge(&state, &request).await?;
     let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&existing.client_id)).await;
     let subscription = state
         .storage
-        .update_subscription(&id, request, state.clock.now(), &fanout)
+        .update_subscription(&id, request, state.stamp(), &fanout)
         .await?;
     ok(&state, &HeaderMap::new(), &subscription)
 }
@@ -124,40 +122,19 @@ pub async fn delete(
         ObjectType::Subscription,
         &id,
     )?;
-    // After the read, because the snapshot is keyed on the object's owner — and still before the
-    // write, which is the only ordering the transactional outbox requires.
+    // After the read (the snapshot is keyed on the owner) and before the write, as the outbox
+    // requires.
     let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&existing.client_id)).await;
     let subscription = state.storage.delete_subscription(&id, &fanout).await?;
     ok(&state, &HeaderMap::new(), &subscription)
 }
 
-/// Refuse a subscription this VTN could never deliver.
-///
-/// A subscription is a standing request for notifications. Accepting one on a VTN with no webhook
-/// transport creates an object that will never produce a delivery, and OpenADR has no way to tell
-/// the subscriber that — it would simply wait. `501` says so at the only moment the subscriber is
-/// listening. `GET /notifiers` reports the same fact ahead of time.
-fn require_deliverable(state: &AppState) -> Result<(), ApiError> {
-    if state.notifier.handles(crate::vtn::notify::Channel::Webhook) {
-        Ok(())
-    } else {
-        Err(ApiError::NotImplemented(
-            "this VTN has no webhook transport configured, so a subscription could never be \
-             delivered; see GET /notifiers"
-                .into(),
-        ))
-    }
-}
-
-/// A subscription must be actionable, and its callback must be one the transport will use.
-///
-/// The URL rule is [`CallbackPolicy`](crate::vtn::notify::CallbackPolicy) — the same object the
-/// webhook transport consults before every delivery. Writing it out again here is how the two
-/// moments drift apart, so this checks the literal and the transport re-checks what it resolves to.
-fn validate(
-    request: &SubscriptionRequest,
-    policy: &crate::vtn::notify::CallbackPolicy,
-) -> Result<(), ApiError> {
+/// A subscription must be actionable, and every entry deliverable by a transport this VTN has.
+/// Refused now because OpenADR cannot tell a subscriber later that its subscription will never
+/// deliver. The URL rule is [`CallbackPolicy`](crate::vtn::notify::CallbackPolicy), the same object
+/// the webhook transport re-checks against the resolved address on every delivery.
+fn validate(state: &AppState, request: &SubscriptionRequest) -> Result<(), ApiError> {
+    use crate::vtn::notify::Channel;
     if request.object_operations.is_empty() {
         return Err(ApiError::BadRequest(
             "a subscription needs at least one objectOperations entry".into(),
@@ -174,37 +151,73 @@ fn validate(
                 "an objectOperations entry needs at least one operation".into(),
             ));
         }
-        policy
-            .check_literal(&op.callback_url)
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        // `callbackUrl` is optional in the schema so a `WEBSOCKET` entry can omit it; its rules
+        // are checked here `[CL API-11]`.
+        match op.mechanism {
+            Mechanism::WebSocket => {
+                if !state.serves_websocket() {
+                    return Err(ApiError::BadRequest(
+                        "this VTN offers no WebSocket notifier (`GET /notifiers` says \
+                         `WEBSOCKET: false`); use `WEBHOOK` or MQTT `[CL API-11]`"
+                            .into(),
+                    ));
+                }
+                // Refused rather than ignored: the client expects the callback called, and the
+                // token would be a secret stored for nothing.
+                if op.callback_url.is_some() || op.bearer_token.is_some() {
+                    return Err(ApiError::BadRequest(
+                        "a `WEBSOCKET` objectOperations entry carries no `callbackUrl` or \
+                         `bearerToken`: it is delivered on the subscriber's own \
+                         `GET /notifiers/ws` connection `[CL API-11]`"
+                            .into(),
+                    ));
+                }
+            }
+            Mechanism::Webhook => {
+                if !state.notifier.handles(Channel::Webhook) {
+                    return Err(ApiError::NotImplemented(
+                        "this VTN has no webhook transport configured, so a `WEBHOOK` entry \
+                         could never be delivered; see GET /notifiers"
+                            .into(),
+                    ));
+                }
+                let url = op.callback_url.as_deref().ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "a `WEBHOOK` objectOperations entry needs a `callbackUrl` `[CL API-11]`"
+                            .into(),
+                    )
+                })?;
+                state
+                    .config
+                    .callback_policy
+                    .check_literal(url)
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            }
+        }
     }
     Ok(())
 }
 
 /// Prove the subscriber controls every callback URL it named.
-///
-/// `[Def §Webhooks]` requires the echo challenge *before* the subscription exists, which is what
-/// makes it a defence: a subscription pointed at a third party is never created, rather than being
-/// created and then failing to deliver. It costs one round trip per distinct callback URL on a
-/// write that happens once per subscriber, and the transport decides what proving means — a VTN
-/// with no webhook transport has nothing to prove and accepts.
+/// `[Def §Security > Webhooks]` requires the echo challenge before the subscription exists, so one
+/// pointed at a third party is never created. The transport decides what proving means; a VTN with
+/// no webhook transport accepts.
 async fn challenge(state: &AppState, request: &SubscriptionRequest) -> Result<(), ApiError> {
     let mut seen: Vec<&str> = Vec::new();
-    for op in &request.object_operations {
-        if seen.contains(&op.callback_url.as_str()) {
+    for url in request
+        .object_operations
+        .iter()
+        .filter_map(|op| op.callback_url.as_deref())
+    {
+        if seen.contains(&url) {
             continue;
         }
-        seen.push(&op.callback_url);
-        state
-            .notifier
-            .verify_callback(&op.callback_url)
-            .await
-            .map_err(|e| {
-                ApiError::BadRequest(format!(
-                    "callbackUrl {} did not pass the echo challenge: {e}",
-                    op.callback_url
-                ))
-            })?;
+        seen.push(url);
+        state.notifier.verify_callback(url).await.map_err(|e| {
+            ApiError::BadRequest(format!(
+                "callbackUrl {url} did not pass the echo challenge: {e}"
+            ))
+        })?;
     }
     Ok(())
 }

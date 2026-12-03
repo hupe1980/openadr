@@ -95,7 +95,7 @@ impl Drop for Advertisement {
 
 /// Browse for local VTNs for `timeout`, returning what answered.
 ///
-/// The VEN's half `[Def §Discovery]`. It returns *every* VTN that answered rather than picking one:
+/// The VEN's half `[Def §Discovery and Configuration of Local VTNs]`. It returns *every* VTN that answered rather than picking one:
 /// which to enrol with is a decision about the site, and a library that chose would be choosing for
 /// an operator who can see the room and cannot see this code.
 ///

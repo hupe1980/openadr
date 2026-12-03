@@ -9,7 +9,7 @@
 //! ```no_run
 //! use openadr::client::{Client, BusinessLogic, Credentials};
 //! # async fn run() -> Result<(), openadr::client::ClientError> {
-//! let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/3.1.0")?
+//! let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/1.1.0")?
 //!     .credentials(Credentials::new("client-id", "client-secret"))
 //!     .build()?;
 //!
@@ -27,6 +27,12 @@ use std::{
 use reqwest::{Method, StatusCode, header};
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
+
+#[cfg(feature = "websocket")]
+mod ws;
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use ws::{CloseFrame, Notifications};
 
 use crate::model::{
     AuthServerInfo, ClientCredentialResponse, Event, EventRequest, NotifiersResponse, ObjectId,
@@ -66,9 +72,29 @@ pub enum ClientError {
     /// The VTN returned something unparseable.
     #[error("could not decode the response: {0}")]
     Decode(String),
-    /// Obtaining an access token failed.
+    /// The authorization server refused the grant, and said why `[API authError]`.
+    ///
+    /// `invalid_client` is a wrong ID or secret — reconfigure, do not retry. The others name a
+    /// request this crate built wrongly or a server that disagrees about the grant.
+    #[error("{status} {}{}", error.error.as_str(),
+            error.error_description.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
+    TokenRefused {
+        /// The HTTP status, `400` or `401`.
+        status: StatusCode,
+        /// The RFC 6749 error body.
+        error: Box<crate::model::OAuthError>,
+    },
+    /// Obtaining an access token failed some other way: a body that is not an `authError`, or a
+    /// token response that cannot be read.
     #[error("authentication failed: {0}")]
     Auth(String),
+    /// A WebSocket was refused before it opened, or failed after: a `ws://` URL without
+    /// [`ClientBuilder::allow_insecure_websocket`], a VTN that did not switch protocols properly,
+    /// or a broken connection.
+    #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    #[error("websocket: {0}")]
+    WebSocket(String),
 }
 
 impl ClientError {
@@ -78,7 +104,9 @@ impl ClientError {
     /// saying "not here", and a refused connection is the VTN saying nothing.
     pub fn status(&self) -> Option<u16> {
         match self {
-            ClientError::Api { status, .. } => Some(status.as_u16()),
+            ClientError::Api { status, .. } | ClientError::TokenRefused { status, .. } => {
+                Some(status.as_u16())
+            }
             _ => None,
         }
     }
@@ -162,6 +190,8 @@ pub struct ClientBuilder<R> {
     user_agent: String,
     trusted_roots: Vec<reqwest::Certificate>,
     adapters: AdapterChain,
+    #[cfg(feature = "websocket")]
+    allow_insecure_websocket: bool,
     role: PhantomData<R>,
 }
 
@@ -178,7 +208,7 @@ impl<R: Role> ClientBuilder<R> {
     /// Provide credentials. Without them the client sends unauthenticated requests, which is what a
     /// public tariff server expects.
     ///
-    /// `[Def §VEN enrollment]` names the three things a VEN must let an end user configure — the
+    /// `[Def §VEN Enrollment]` names the three things a VEN must let an end user configure — the
     /// VTN URL, the `clientID` and the `clientSecret` — and they are the three arguments of
     /// [`Client::builder`] and this method. Nothing here is compiled in or read from a fixed path,
     /// which is what makes reconfiguration the caller's to expose rather than this crate's to
@@ -236,11 +266,38 @@ impl<R: Role> ClientBuilder<R> {
         self
     }
 
+    /// Let [`Client::notifications`] open a `ws://` connection to an `http://` base.
+    ///
+    /// Off by default, because the bearer token rides the upgrade request in the clear. For tests
+    /// and `openadr dev` on loopback; a VTN refuses such an upgrade too unless its operator
+    /// configured it to.
+    #[cfg(feature = "websocket")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+    pub fn allow_insecure_websocket(mut self) -> Self {
+        self.allow_insecure_websocket = true;
+        self
+    }
+
     /// Finish.
     pub fn build(self) -> Result<Client<R>, ClientError> {
         // `reqwest` is built without a crypto provider of its own, so the process default has to
         // exist before a client does. See `crate::crypto`.
         crate::crypto::install_crypto_provider()?;
+        // The WebSocket twin is built now rather than on first use, so a bad trust bundle fails
+        // here once rather than at every reconnect. HTTP/1.1 only, because the upgrade is an
+        // HTTP/1.1 mechanism; and no overall timeout, which would cut a healthy socket off.
+        #[cfg(feature = "websocket")]
+        let websocket = ws::Settings {
+            http: reqwest::Client::builder()
+                .tls_backend_rustls()
+                .tls_certs_merge(self.trusted_roots.clone())
+                .connect_timeout(self.timeout)
+                .user_agent(self.user_agent.clone())
+                .http1_only()
+                .build()?,
+            allow_insecure: self.allow_insecure_websocket,
+            handshake_timeout: self.timeout,
+        };
         let http = reqwest::Client::builder()
             .tls_backend_rustls()
             .tls_certs_merge(self.trusted_roots)
@@ -255,6 +312,8 @@ impl<R: Role> ClientBuilder<R> {
                 bearer_token: self.bearer_token,
                 token: Mutex::new(None),
                 adapters: self.adapters,
+                #[cfg(feature = "websocket")]
+                websocket,
             }),
             role: PhantomData,
         })
@@ -268,6 +327,8 @@ struct Inner {
     bearer_token: Option<String>,
     token: Mutex<Option<CachedToken>>,
     adapters: AdapterChain,
+    #[cfg(feature = "websocket")]
+    websocket: ws::Settings,
 }
 
 /// A VTN client.
@@ -298,7 +359,7 @@ impl<R: Role> Client<R> {
     /// Start building a client against a VTN base URL.
     ///
     /// A trailing slash is added if missing: without one, joining a relative path would replace the
-    /// last segment rather than extend it, which silently drops `/openadr3/3.1.0` from the URL.
+    /// last segment rather than extend it, which silently drops `/openadr3/1.1.0` from the URL.
     pub fn builder(base_url: &str) -> Result<ClientBuilder<R>, ClientError> {
         let mut base = base_url.to_string();
         if !base.ends_with('/') {
@@ -312,6 +373,8 @@ impl<R: Role> Client<R> {
             user_agent: concat!("openadr-rs/", env!("CARGO_PKG_VERSION")).to_string(),
             trusted_roots: Vec::new(),
             adapters: AdapterChain::new(),
+            #[cfg(feature = "websocket")]
+            allow_insecure_websocket: false,
             role: PhantomData,
         })
     }
@@ -325,7 +388,7 @@ impl<R: Role> Client<R> {
     ///
     /// `None` for a pre-shared bearer token: the identity is inside the token and this client never
     /// looks. Anything that has to *name* the identity out of band — the MQTT username, which the
-    /// VTN's broker callback derives authorization from `[Notifiers §12.2]` — needs it configured
+    /// VTN's broker callback derives authorization from `[Def §Notifier Constants]` — needs it configured
     /// explicitly rather than guessed.
     pub fn client_id(&self) -> Option<&str> {
         self.inner.credentials.as_ref().map(Credentials::client_id)
@@ -388,6 +451,47 @@ impl<R: Role> Client<R> {
     ) -> Result<T, ClientError> {
         self.request(Method::GET, path, None::<&()>, &query.pairs)
             .await
+    }
+
+    /// Every object of a collection at an arbitrary path, following the VTN's `next` links to the
+    /// end `[Def §Pagination]`.
+    ///
+    /// The end of a collection is the absence of a `Link: rel="next"`, never a short page
+    /// `[CL API-15]`: a VTN may serve fewer than asked for. Pages are fetched sequentially, each
+    /// from the link the previous one named, resolved against the URL it came with (RFC 8288). A
+    /// link is followed only to the VTN's own origin — it carries the bearer token — and only if it
+    /// moves on, so a misbehaving peer can neither redirect the credential nor hold the walk in a
+    /// loop.
+    pub async fn get_all_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Query,
+    ) -> Result<Vec<T>, ClientError> {
+        let mut url = self.url_for(path, &query.with_page(0, crate::model::MAX_PAGE_LIMIT))?;
+        let mut out = Vec::new();
+        loop {
+            let token = self.access_token().await?;
+            let (_, headers, bytes) = self
+                .send_to(Method::GET, url.clone(), None::<&()>, token, None)
+                .await?;
+            let page: Vec<T> = self.decode(&bytes)?;
+            out.extend(page);
+            let Some(next) = next_link(&headers).and_then(|target| url.join(&target).ok()) else {
+                return Ok(out);
+            };
+            if next.origin() != self.inner.base.origin() {
+                return Err(ClientError::Decode(format!(
+                    "the VTN's next link points at another origin ({next}); not following it with \
+                     the credential"
+                )));
+            }
+            if next == url {
+                return Err(ClientError::Decode(format!(
+                    "the VTN's next link does not advance ({next})"
+                )));
+            }
+            url = next;
+        }
     }
 
     /// A `POST`, `PUT` or `DELETE` against an arbitrary path, with an optional JSON body.
@@ -498,7 +602,7 @@ impl<R: Role> Client<R> {
     /// A bearer token, minted or reused.
     ///
     /// Public because OpenADR itself sends this credential somewhere other than an HTTP header: the
-    /// MQTT binding presents the access token as the broker password `[Notifiers §12.2]`. A caller
+    /// MQTT binding presents the access token as the broker password `[Def §Notifier Constants]`. A caller
     /// doing that gets token caching and renewal for free instead of running a second OAuth2 client
     /// beside this one — and, more to the point, gets the *same* token, so revoking the credential
     /// closes both surfaces at once.
@@ -547,8 +651,17 @@ impl<R: Role> Client<R> {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(ClientError::Auth(format!("{status}: {body}")));
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(match serde_json::from_slice(&body) {
+                Ok(error) => ClientError::TokenRefused {
+                    status,
+                    error: Box::new(error),
+                },
+                Err(_) => ClientError::Auth(format!(
+                    "{status}: {}",
+                    String::from_utf8_lossy(&body[..body.len().min(512)])
+                )),
+            });
         }
 
         let token: ClientCredentialResponse = response
@@ -586,13 +699,7 @@ impl<R: Role> Client<R> {
     /// speaking to a peer that bends the schema the adapters on `list()` and not on
     /// `list_if_changed()`.
     fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, ClientError> {
-        if self.inner.adapters.is_empty() {
-            return serde_json::from_slice(bytes).map_err(|e| ClientError::Decode(e.to_string()));
-        }
-        let mut json: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| ClientError::Decode(e.to_string()))?;
-        self.inner.adapters.inbound(&mut json);
-        serde_json::from_value(json).map_err(|e| ClientError::Decode(e.to_string()))
+        decode_with(&self.inner.adapters, bytes)
     }
 
     /// Issue a conditional request, returning `None` when the VTN answers `304`.
@@ -613,8 +720,9 @@ impl<R: Role> Client<R> {
             .get(header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let more = next_link(&headers).is_some();
         let value = self.decode(&bytes)?;
-        Ok(Some(Tagged { value, etag }))
+        Ok(Some(Tagged { value, etag, more }))
     }
 
     /// Issue a request with an explicit (possibly absent) token.
@@ -644,6 +752,12 @@ impl<R: Role> Client<R> {
         token: Option<String>,
         if_none_match: Option<&str>,
     ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), ClientError> {
+        let url = self.url_for(path, query)?;
+        self.send_to(method, url, body, token, if_none_match).await
+    }
+
+    /// The endpoint URL for a path relative to the base, with a query.
+    fn url_for(&self, path: &str, query: &[(String, String)]) -> Result<Url, ClientError> {
         let mut url = self.inner.base.join(path)?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -651,7 +765,18 @@ impl<R: Role> Client<R> {
                 pairs.append_pair(k, v);
             }
         }
+        Ok(url)
+    }
 
+    /// Send to a resolved URL.
+    async fn send_to<B: Serialize>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&B>,
+        token: Option<String>,
+        if_none_match: Option<&str>,
+    ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), ClientError> {
         let mut request = self.inner.http.request(method, url);
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -686,22 +811,64 @@ impl<R: Role> Client<R> {
             return Ok((status, headers, bytes));
         }
         if !status.is_success() {
-            // Every error carries a problem body; fall back to a synthetic one if this peer does not.
-            let problem = serde_json::from_slice::<Problem>(&bytes).unwrap_or_else(|_| {
-                Problem::new(
-                    status.as_u16(),
-                    "unexpected",
-                    status.canonical_reason().unwrap_or("Error"),
-                )
-                .with_detail(String::from_utf8_lossy(&bytes).to_string())
-            });
-            return Err(ClientError::Api {
-                status,
-                problem: Box::new(problem),
-            });
+            return Err(api_error(status, &bytes));
         }
         Ok((status, headers, bytes))
     }
+}
+
+/// Decode a body, running a peer's inbound adapters first. See [`Client::decode`].
+fn decode_with<T: DeserializeOwned>(
+    adapters: &AdapterChain,
+    bytes: &[u8],
+) -> Result<T, ClientError> {
+    if adapters.is_empty() {
+        return serde_json::from_slice(bytes).map_err(|e| ClientError::Decode(e.to_string()));
+    }
+    let mut json: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| ClientError::Decode(e.to_string()))?;
+    adapters.inbound(&mut json);
+    serde_json::from_value(json).map_err(|e| ClientError::Decode(e.to_string()))
+}
+
+/// A refusal, from its status and body.
+fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
+    // Every error carries a problem body; fall back to a synthetic one if this peer does not.
+    let problem = serde_json::from_slice::<Problem>(bytes).unwrap_or_else(|_| {
+        Problem::new(
+            status.as_u16(),
+            "unexpected",
+            status.canonical_reason().unwrap_or("Error"),
+        )
+        .with_detail(String::from_utf8_lossy(bytes).to_string())
+    });
+    ClientError::Api {
+        status,
+        problem: Box::new(problem),
+    }
+}
+
+/// The target of the `rel="next"` link in a `Link` header (RFC 8288), unresolved.
+pub(crate) fn next_link(headers: &header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|link| {
+            let (target, params) = link.split_once(';')?;
+            let next = params.split(';').any(|param| {
+                let param = param.trim();
+                let Some(rel) = param.strip_prefix("rel=") else {
+                    return false;
+                };
+                rel.trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("next"))
+            });
+            let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+            next.then(|| target.to_string())
+        })
 }
 
 /// Parse an RFC 9110 `Date` header — `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -767,6 +934,11 @@ pub struct Tagged<T> {
     ///
     /// `None` from a VTN that does not implement caching, in which case every read returns a body.
     pub etag: Option<String>,
+    /// Whether the VTN linked a next page `[CL API-16]`.
+    ///
+    /// A collection read is one page; `true` says the value is not the whole collection, which a
+    /// reader cannot otherwise tell from a VTN that pages smaller than it asked for.
+    pub more: bool,
 }
 
 /// Filters shared by every list endpoint.
@@ -939,35 +1111,11 @@ impl<'c, R: Role, T: DeserializeOwned, Q: Serialize> Collection<'c, R, T, Q> {
             .await
     }
 
-    /// Every matching object, following pagination to the end.
+    /// Every matching object, following the VTN's `next` links to the end `[Def §Pagination]`.
     ///
-    /// The specification caps a page at 50, so a collection of any size needs this. Pages are
-    /// fetched sequentially because `skip`/`limit` has no cursor: a parallel fetch could miss or
-    /// duplicate a record if the collection changes underneath it.
+    /// See [`Client::get_all_json`], which this is with the collection's type.
     pub async fn list_all(&self, query: &Query) -> Result<Vec<T>, ClientError> {
-        const PAGE: usize = crate::model::MAX_PAGE_LIMIT;
-        let mut out = Vec::new();
-        let mut skip = 0usize;
-        loop {
-            let page: Vec<T> = self
-                .client
-                .request(
-                    Method::GET,
-                    self.path,
-                    None::<&()>,
-                    &query.with_page(skip, PAGE),
-                )
-                .await?;
-            let received = page.len();
-            out.extend(page);
-            // Sound only because `with_page` *named* the limit: the schema caps `limit` but states
-            // no default, so a short page is evidence of the end only when the reader chose the
-            // page size.
-            if received < PAGE {
-                return Ok(out);
-            }
-            skip += PAGE;
-        }
+        self.client.get_all_json(self.path, query).await
     }
 
     /// One page, or `None` if nothing has changed since `etag`.
@@ -1181,26 +1329,26 @@ mod tests {
     #[test]
     fn a_missing_trailing_slash_does_not_eat_the_base_path() {
         // `Url::join` replaces the last segment when the base has no trailing slash, which silently
-        // turns `/openadr3/3.1.0` into nothing. This is a real and easily-missed footgun.
-        let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/3.1.0")
+        // turns `/openadr3/1.1.0` into nothing. This is a real and easily-missed footgun.
+        let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/1.1.0")
             .unwrap()
             .build()
             .unwrap();
         assert_eq!(
             client.base_url().join("programs").unwrap().as_str(),
-            "https://vtn.example.com/openadr3/3.1.0/programs"
+            "https://vtn.example.com/openadr3/1.1.0/programs"
         );
     }
 
     #[test]
     fn a_trailing_slash_is_left_alone() {
-        let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/3.1.0/")
+        let client = Client::<BusinessLogic>::builder("https://vtn.example.com/openadr3/1.1.0/")
             .unwrap()
             .build()
             .unwrap();
         assert_eq!(
             client.base_url().join("events").unwrap().as_str(),
-            "https://vtn.example.com/openadr3/3.1.0/events"
+            "https://vtn.example.com/openadr3/1.1.0/events"
         );
     }
 

@@ -47,14 +47,14 @@ async fn start(configure: impl FnOnce(VtnConfig) -> VtnConfig) -> String {
     // authenticator built before the port is known can only advertise a guess.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
 
     let config = configure(VtnConfig {
-        base_path: "/openadr3/3.1.0".into(),
+        base_path: "/openadr3/1.1.0".into(),
         mqtt_topic_prefix: "openadr3".into(),
         ..Default::default()
     });
-    let vtn = Vtn::builder()
+    let builder = Vtn::builder()
         .storage(MemoryStorage::shared())
         .authenticator(Arc::new(
             InternalAuth::builder(format!("{base}/auth/token"))
@@ -68,13 +68,23 @@ async fn start(configure: impl FnOnce(VtnConfig) -> VtnConfig) -> String {
         .notifier(Notifiers::new().with(RecordingNotifier::shared()).shared())
         .config(config)
         .mqtt(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec!["mqtts://broker.test:8883".into()],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Oauth2BearerToken {
                 username: "{clientID}".into(),
             },
-        })
-        .build();
+        });
+    // 1.1.0's optional features on, so their checks run rather than skip. The upload ingest is
+    // spawned only by `serve`, so nothing here dials the made-up broker.
+    #[cfg(feature = "mqtt")]
+    let builder = builder.mqtt_uploads(openadr::vtn::notify::MqttConfig {
+        url: "mqtts://broker.test:8883".into(),
+        ..Default::default()
+    });
+    #[cfg(feature = "websocket")]
+    let builder = builder.websocket(openadr::vtn::WebSocketPolicy::without_tls());
+    let vtn = builder.build();
 
     let router = vtn.router();
     tokio::spawn(async move {
@@ -194,7 +204,7 @@ async fn the_suite_writes_only_to_objects_it_created() {
     }
 
     let upstream = start(|c| c).await;
-    let root = upstream.trim_end_matches("/openadr3/3.1.0").to_string();
+    let root = upstream.trim_end_matches("/openadr3/1.1.0").to_string();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -249,7 +259,7 @@ async fn the_suite_writes_only_to_objects_it_created() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
     Runner::new(full_target(&base)).unwrap().run().await;
 
     let seen = seen.lock().unwrap();
@@ -318,7 +328,7 @@ async fn a_run_with_no_credentials_at_all_still_checks_what_it_can() {
         "{attempted:?}"
     );
     // Everything a run with no credentials can reach, and nothing else: the three unauthenticated
-    // endpoints plus the challenge a refusal has to carry. Asserting the exact set is what stops a
+    // endpoints plus the two challenges a refusal has to carry. Asserting the exact set is what stops a
     // check that *should* need a credential from quietly running without one.
     let mut attempted = attempted;
     attempted.sort_unstable();
@@ -326,6 +336,7 @@ async fn a_run_with_no_credentials_at_all_still_checks_what_it_can() {
         attempted,
         [
             "auth-server-unauthenticated",
+            "invalid-token-is-named",
             "token-response-is-not-stored",
             "unauthenticated-write-refused",
             "unauthorized-names-the-scheme",
@@ -370,6 +381,12 @@ enum Break {
     /// write VEN objects" — and never by *owner*, so one VEN deletes another's. Reads stay correct,
     /// which is why every read-side privacy check passes against it.
     WritesRunAsBusinessLogic,
+    /// A VEN sees a targeted programme or event only when it names one of its targets — 3.1.0's
+    /// rule (D-045's gate), which 1.1.0 replaced with "the grant decides" (D-153).
+    ///
+    /// A variant because the proxy has to know who is asking: it reads the caller's scope from the
+    /// fixture VTN's own token.
+    VenMustNameTargets,
 }
 
 /// One way a VTN can be wrong, and the checks that must catch it.
@@ -403,11 +420,43 @@ const FAULTS: &[Fault] = &[
         caught_by: &["etag-and-conditional-read"],
     },
     Fault {
-        name: "no programName lookup",
-        how: Break::Config(|c| VtnConfig {
-            program_name_lookup: false,
-            ..c
+        name: "timestamps are written with milliseconds",
+        how: Break::Body(|_, _, _, _, body| {
+            fn stretch(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::Object(map) => {
+                        for (key, v) in map.iter_mut() {
+                            if key == "createdDateTime" || key == "modificationDateTime" {
+                                if let Some(text) = v.as_str().and_then(|t| t.strip_suffix('Z')) {
+                                    *v = serde_json::json!(format!("{text}.000Z"));
+                                }
+                            } else {
+                                stretch(v);
+                            }
+                        }
+                    }
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(stretch),
+                    _ => {}
+                }
+            }
+            stretch(body);
         }),
+        caught_by: &["create-stamps-metadata", "datetime-form-is-enforced"],
+    },
+    Fault {
+        name: "a VEN sees a targeted object only when it names its target (3.1.0)",
+        how: Break::VenMustNameTargets,
+        // The two hiding checks read their targeted event as a VEN that names nothing, which is
+        // what 1.1.0 allows and this fault refuses — so they catch it too, for the right reason.
+        caught_by: &[
+            "granted-targets-are-visible",
+            "nested-targets-match-whole-lists",
+            "target-hiding-on-reads",
+        ],
+    },
+    Fault {
+        name: "?programName= is accepted and ignored",
+        how: Break::Request(|_, target, _| strip_param(target, "programName")),
         caught_by: &["program-name-lookup"],
     },
     // -- a parameter that is accepted and ignored ----------------------------
@@ -422,13 +471,12 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "?targets= is accepted and ignored",
         how: Break::Request(|_, target, _| strip_param(target, "targets")),
-        // Not `ungranted-targets-are-invisible`: with the parameter gone the VEN names no targets
-        // at all, so the targeted event is hidden and the check passes — correctly, for a reason
-        // that is not the one it is about. A fault a check legitimately does not see is a fact
-        // about the check worth writing down rather than an omission to paper over.
+        // In 1.1.0 the grant alone decides visibility, so dropping the filter is seen only where a
+        // filter should have *narrowed*: business logic's two spellings, and a VEN's probe.
+        // And the link walk, which isolates its own objects with `?targets=`.
         caught_by: &[
-            "granted-targets-are-visible",
-            "target-hiding-on-reads",
+            "next-link-walks-the-collection",
+            "target-filter-cannot-probe",
             "targets-accept-both-forms",
         ],
     },
@@ -440,7 +488,11 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "?skip= is accepted and ignored",
         how: Break::Request(|_, target, _| strip_param(target, "skip")),
-        caught_by: &["pagination-is-complete-and-ordered"],
+        // The link walk too: its `next` targets advance by `skip`.
+        caught_by: &[
+            "next-link-walks-the-collection",
+            "pagination-is-complete-and-ordered",
+        ],
     },
     Fault {
         name: "?active= is accepted and ignored",
@@ -448,11 +500,18 @@ const FAULTS: &[Fault] = &[
         caught_by: &["active-excludes-transpired-events"],
     },
     Fault {
-        name: "?limit= beyond the maximum is clamped rather than refused",
+        name: "a limit above the page size is refused",
         how: Break::Request(|_, target, _| {
-            *target = target.replace("limit=500", "limit=50");
+            *target = target.replace("limit=500", "limit=-1");
         }),
-        caught_by: &["limit-is-capped-at-fifty"],
+        caught_by: &["large-limit-is-capped-not-refused"],
+    },
+    Fault {
+        name: "no Link header is sent",
+        how: Break::Header(|_, _, headers| {
+            headers.remove(axum::http::header::LINK);
+        }),
+        caught_by: &["next-link-walks-the-collection"],
     },
     Fault {
         name: "the Content-Type of a request body is not read",
@@ -468,13 +527,25 @@ const FAULTS: &[Fault] = &[
     },
     // -- headers a VTN never set ---------------------------------------------
     Fault {
+        name: "a rejected token is challenged without naming invalid_token",
+        how: Break::Header(|_, status, headers| {
+            if status == StatusCode::UNAUTHORIZED {
+                headers.insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Bearer realm=\"openadr\""),
+                );
+            }
+        }),
+        caught_by: &["invalid-token-is-named"],
+    },
+    Fault {
         name: "a 401 carries no WWW-Authenticate",
         how: Break::Header(|_, status, headers| {
             if status == StatusCode::UNAUTHORIZED {
                 headers.remove("www-authenticate");
             }
         }),
-        caught_by: &["unauthorized-names-the-scheme"],
+        caught_by: &["invalid-token-is-named", "unauthorized-names-the-scheme"],
     },
     Fault {
         name: "a token response may be stored",
@@ -592,9 +663,52 @@ const FAULTS: &[Fault] = &[
             }
             status
         }),
-        // Only this one: `malformed-body-is-400-problem` posts to `/programs`, so a break confined
-        // to `/events` leaves it alone.
-        caught_by: &["event-needs-a-programme"],
+        // These two: `malformed-body-is-400-problem` posts to `/programs`, so a break confined
+        // to `/events` leaves it alone; the conditions check is the other `/events` refusal.
+        caught_by: &[
+            "event-needs-a-programme",
+            "report-conditions-need-a-reading-type",
+        ],
+    },
+    Fault {
+        name: "a VTN that takes uploads does not serve the upload topic",
+        how: Break::Status(|method, path, status| {
+            if method == axum::http::Method::GET && path.ends_with("/topics/upload/report") {
+                return StatusCode::NOT_FOUND;
+            }
+            status
+        }),
+        caught_by: &["upload-topics-are-ven-only"],
+    },
+    Fault {
+        name: "GET /notifiers hides the WebSocket notifier the VTN serves",
+        how: Break::Body(|_, path, _, _, body| {
+            if path.ends_with("/notifiers")
+                && let Some(map) = body.as_object_mut()
+            {
+                map.insert("WEBSOCKET".into(), serde_json::json!(false));
+            }
+        }),
+        caught_by: &["websocket-mechanism-follows-notifiers"],
+    },
+    Fault {
+        name: "payloadLabel is dropped from event descriptors",
+        how: Break::Body(|_, path, _, _, body| {
+            if path.contains("/events") {
+                fn strip(value: &mut serde_json::Value) {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            map.remove("payloadLabel");
+                            map.values_mut().for_each(strip);
+                        }
+                        serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                        _ => {}
+                    }
+                }
+                strip(body);
+            }
+        }),
+        caught_by: &["payload-labels-resolve"],
     },
     Fault {
         name: "a VEN's topic request for another VEN is granted",
@@ -714,7 +828,8 @@ const FAULTS: &[Fault] = &[
             }
             status
         }),
-        caught_by: &["malformed-body-is-400-problem"],
+        // Every 400 on a programme write, so the timestamp refusal goes with it.
+        caught_by: &["datetime-form-is-enforced", "malformed-body-is-400-problem"],
     },
     Fault {
         name: "a report naming no event is accepted",
@@ -740,7 +855,11 @@ const FAULTS: &[Fault] = &[
             }
             status
         }),
-        caught_by: &["mqtt-collection-topics-are-business-logic-only"],
+        // And the upload topic: business logic asks for it in that check, and is told.
+        caught_by: &[
+            "mqtt-collection-topics-are-business-logic-only",
+            "upload-topics-are-ven-only",
+        ],
     },
     // -- a VTN that believes what a client tells it ---------------------------
     Fault {
@@ -775,24 +894,23 @@ const FAULTS: &[Fault] = &[
         caught_by: &["report-is-stamped-not-claimed"],
     },
     Fault {
-        name: "a VEN's own claim to a target is honoured",
-        how: Break::Body(|method, path, status, sent, body| {
-            // Both collections at once, because it is one mistake: believing a `targets` member on
-            // a body the writer is not entitled to set. This crate makes it unrepresentable —
-            // `VEN_VEN_REQUEST` has no such member — so the only way to see the check fail is to
-            // put the field back on the way out.
-            if method == axum::http::Method::POST
-                && status == StatusCode::CREATED
+        name: "a VEN's claim to targets or an identity is accepted",
+        how: Break::Status(|method, path, status| {
+            // 1.1.0 answers these with 403 `[CL API-02]`; a VTN that lets them through — whether
+            // it then honours or drops the field — is the break.
+            if *method == axum::http::Method::POST
+                && status == StatusCode::FORBIDDEN
                 && (path.ends_with("/vens") || path.ends_with("/resources"))
-                && let Some(claimed) = sent.get("targets")
-                && let Some(object) = body.as_object_mut()
             {
-                object.insert("targets".into(), claimed.clone());
+                StatusCode::CREATED
+            } else {
+                status
             }
         }),
         caught_by: &[
             "ven-cannot-grant-a-resource-targets",
             "ven-cannot-grant-itself-targets",
+            "ven-cannot-name-its-identity",
         ],
     },
     // -- data that does not survive the round trip ---------------------------
@@ -886,28 +1004,35 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "every credential is read as business logic",
         how: Break::EveryCredentialIsBusinessLogic,
-        // Seventeen checks: the thirteen D-121 actually cost, and the four write-side ones, because a
-        // VEN read as business logic may write anything business logic may. Not
-        // `ven-cannot-grant-itself-targets` or `ven-cannot-grant-a-resource-targets`: a VEN cannot
-        // grant itself a target because `VEN_VEN_REQUEST` has no `targets` member, so the
-        // privilege is unreachable rather than merely unauthorised and no amount of role confusion
-        // reaches it (principle 2). And not `ven-reads-only-its-own-resources`, which establishes
-        // ownership by asking which VENs the caller owns — a question this fault also answers
-        // wrongly, so the check compares one wrong answer with another and agrees with itself.
+        // The thirteen D-121 actually cost, the write-side ones, and — since 1.1.0 refuses a VEN's
+        // `targets` and identity by *role* rather than making them unrepresentable `[CL API-02]` —
+        // the three self-grant checks and the two that read through a VEN's grant. Not
+        // `ven-reads-only-its-own-resources`, which establishes ownership by asking which VENs the
+        // caller owns — a question this fault also answers wrongly, so the check compares one wrong
+        // answer with another and agrees with itself.
         caught_by: &[
             "foreign-write-is-404-not-403",
             "hidden-object-is-404-not-403",
+            // A made-up token becomes business logic's, so it is never rejected.
+            "invalid-token-is-named",
             "mqtt-collection-topics-are-business-logic-only",
             "mqtt-foreign-ven-topics-refused",
+            "nested-targets-match-whole-lists",
             "report-filters-by-event",
             "report-is-stamped-not-claimed",
             "report-needs-an-event",
             "report-round-trips",
+            "target-filter-cannot-probe",
             "target-hiding-on-reads",
             "ungranted-targets-are-invisible",
+            // A VEN read as business logic is refused its upload topic.
+            "upload-topics-are-ven-only",
             "ven-cannot-change-a-foreign-resource",
             "ven-cannot-change-a-foreign-subscription",
             "ven-cannot-change-a-foreign-ven",
+            "ven-cannot-grant-a-resource-targets",
+            "ven-cannot-grant-itself-targets",
+            "ven-cannot-name-its-identity",
             "ven-cannot-write-programmes",
             "ven-reads-only-its-own-reports",
             "ven-reads-only-its-own-subscriptions",
@@ -996,7 +1121,7 @@ async fn failures_from(fault: &'static Fault) -> Vec<String> {
 async fn behind_a_fault(upstream: &str, fault: &'static Fault) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let root = upstream.trim_end_matches("/openadr3/3.1.0").to_string();
+    let root = upstream.trim_end_matches("/openadr3/1.1.0").to_string();
 
     // One fault needs something no `fn` pointer can carry: a token the proxy substitutes for
     // whatever the caller presented.
@@ -1019,7 +1144,34 @@ async fn behind_a_fault(upstream: &str, fault: &'static Fault) -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}/openadr3/3.1.0")
+    format!("http://{addr}/openadr3/1.1.0")
+}
+
+/// Whether the request carries a business-logic token, read from the fixture VTN's own JWT.
+fn is_business_logic(headers: &axum::http::HeaderMap) -> bool {
+    use base64::Engine as _;
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|claims| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(claims)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|claims| {
+            claims["scope"]
+                .as_str()
+                .map(|s| s.split(' ').any(|s| s == "read_all"))
+        })
+        .unwrap_or(false)
 }
 
 /// A real business-logic access token from the VTN's own grant.
@@ -1108,6 +1260,18 @@ async fn relay(
         apply(&parts.method, path, status, &sent, &mut json);
         body = serde_json::to_vec(&json).unwrap_or(body);
     }
+    if matches!(fault.how, Break::VenMustNameTargets)
+        && parts.method == axum::http::Method::GET
+        && (path.ends_with("/events") || path.ends_with("/programs"))
+        && !target.contains("targets=")
+        && !is_business_logic(&parts.headers)
+        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(items) = json.as_array_mut()
+    {
+        let carries = |v: &serde_json::Value| v.as_array().is_some_and(|a| !a.is_empty());
+        items.retain(|o| !carries(&o["targets"]) && !carries(&o["nestedTargets"]));
+        body = serde_json::to_vec(&json).unwrap_or(body);
+    }
 
     // Whatever the length and encoding were, the body is being re-sent as one plain chunk.
     headers.remove(axum::http::header::CONTENT_LENGTH);
@@ -1123,7 +1287,7 @@ async fn relay(
 /// to be wrong, and a proxy cannot invent data it was never sent. Those are named in
 /// `UNFALSIFIABLE_FROM_OUTSIDE` with the reason, so the gap is a list somebody decided rather than
 /// a number nobody noticed.
-const MIN_FALSIFIABLE: usize = 51;
+const MIN_FALSIFIABLE: usize = 61;
 
 /// Checks no proxy in front of the VTN can make fail, and why.
 ///
@@ -1265,7 +1429,7 @@ async fn a_vtn_with_no_broker_skips_the_mqtt_checks_rather_than_failing_them() {
     // non-conformance would make the suite unusable against most of the field, and would be wrong.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}/openadr3/3.1.0");
+    let base = format!("http://{addr}/openadr3/1.1.0");
     let vtn = Vtn::builder()
         .storage(MemoryStorage::shared())
         .authenticator(Arc::new(
@@ -1278,7 +1442,7 @@ async fn a_vtn_with_no_broker_skips_the_mqtt_checks_rather_than_failing_them() {
         ))
         .notifier(Notifiers::new().with(RecordingNotifier::shared()).shared())
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();

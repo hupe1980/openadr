@@ -11,20 +11,30 @@ use std::sync::{Arc, Mutex};
 mod callback;
 #[cfg(feature = "mqtt")]
 mod mqtt;
+#[cfg(feature = "mqtt")]
+mod upload;
 #[cfg(feature = "webhook")]
 mod webhook;
+#[cfg(feature = "websocket")]
+mod ws;
 
 pub use callback::{CallbackPolicy, CallbackRejected, is_private};
 #[cfg(feature = "mqtt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
 pub use mqtt::{MqttConfig, MqttError, MqttNotifier};
+#[cfg(feature = "mqtt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mqtt")))]
+pub use upload::{UploadIngest, UploadOutcome};
 #[cfg(feature = "webhook")]
 #[cfg_attr(docsrs, doc(cfg(feature = "webhook")))]
 pub use webhook::{WebhookConfig, WebhookError, WebhookNotifier};
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use ws::{CloseReason, Registration, WebSocketHub};
 
 use crate::core::{Access, Role};
 use crate::model::{
-    ClientId, ObjectId, ObjectType, Operation, Subscription, Target,
+    ClientId, Mechanism, ObjectId, ObjectType, Operation, Subscription,
     notification::{AnyObject, Notification},
 };
 
@@ -39,6 +49,8 @@ pub enum Channel {
     Webhook,
     /// A topic on a message broker.
     Mqtt,
+    /// A client's open WebSocket to the VTN `[Def §Notifications > WebSocket]`.
+    WebSocket,
 }
 
 impl core::fmt::Display for Channel {
@@ -46,6 +58,7 @@ impl core::fmt::Display for Channel {
         f.write_str(match self {
             Channel::Webhook => "webhook",
             Channel::Mqtt => "mqtt",
+            Channel::WebSocket => "websocket",
         })
     }
 }
@@ -68,6 +81,14 @@ pub enum Route {
         /// The topic name, as the `/notifiers/.../topics/...` endpoints report it.
         topic: String,
     },
+    /// Send over the WebSocket this client has open, if it has one `[Def §Notifications > WebSocket]`.
+    ///
+    /// Keyed by the subscription owner's `clientID`, which is also the only key the socket was
+    /// registered under — the token that opened it proved that identity (SR-007).
+    Socket {
+        /// Whose socket.
+        client_id: ClientId,
+    },
 }
 
 impl Route {
@@ -76,6 +97,7 @@ impl Route {
         match self {
             Route::Webhook { .. } => Channel::Webhook,
             Route::Topic { .. } => Channel::Mqtt,
+            Route::Socket { .. } => Channel::WebSocket,
         }
     }
 
@@ -83,7 +105,7 @@ impl Route {
     pub fn callback_url(&self) -> Option<&str> {
         match self {
             Route::Webhook { callback_url, .. } => Some(callback_url),
-            Route::Topic { .. } => None,
+            _ => None,
         }
     }
 
@@ -91,7 +113,7 @@ impl Route {
     pub fn bearer_token(&self) -> Option<&str> {
         match self {
             Route::Webhook { bearer_token, .. } => bearer_token.as_deref(),
-            Route::Topic { .. } => None,
+            _ => None,
         }
     }
 
@@ -99,7 +121,15 @@ impl Route {
     pub fn topic(&self) -> Option<&str> {
         match self {
             Route::Topic { topic } => Some(topic),
-            Route::Webhook { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// The client whose socket this goes to, for a WebSocket route.
+    pub fn socket_client(&self) -> Option<&ClientId> {
+        match self {
+            Route::Socket { client_id } => Some(client_id),
+            _ => None,
         }
     }
 }
@@ -191,7 +221,7 @@ pub trait Notifier: Send + Sync + 'static {
 
     /// Prove that whoever named a callback URL controls it, before the VTN will ever post to it.
     ///
-    /// `[Def §Webhooks]` requires this when a subscription is created: without it, a client could
+    /// `[Def §Security > Webhooks]` requires this when a subscription is created: without it, a client could
     /// point a subscription at a third party and have the VTN deliver to it — an amplifier with the
     /// VTN's own network position behind it.
     ///
@@ -468,11 +498,11 @@ impl Fanout {
 
 /// Which subscriptions want a change, and what each of them is allowed to see.
 ///
-/// `[Def §Subscriptions]`: the VTN makes a request to the callback URL when the subscription's
+/// `[Def §Notifications > Webhooks]`: the VTN makes a request to the callback URL when the subscription's
 /// conditions are met. This decides *which* callbacks those are; the request itself is the
 /// dispatcher's, one transaction later (D-038).
 ///
-/// Stage 3 is the notification half of `[Def §program and event objects - targeting]`. The clause
+/// Stage 3 is the notification half of `[Def §Targeted Objects]`. The clause
 /// evaluates the rule against the `clientID` behind the subscription, which is why a subscription
 /// carries its owner and its owner's *kind* (D-095) — the dispatcher has no credential to ask
 /// later.
@@ -506,38 +536,61 @@ pub fn deliveries_for(
 
         // (3) object privacy. `ven`, `resource`, `report` and `subscription` are gated by
         // ownership; `program` and `event` by targeting.
-        let visible = if is_owned_type(object_type) {
+        let delivered = if is_owned_type(object_type) {
             if !access.owns(owner) {
                 continue;
             }
             // No target hiding on owned objects `[Def §Object Privacy]`: they are readable only by
             // the one VEN that owns them, so there is nothing to conceal from it.
-            object.targets().to_vec()
+            object.clone()
         } else {
-            match access.visible_targets(object.targets()) {
-                Some(visible) => visible,
+            match for_recipient(object, &access) {
+                Some(trimmed) => trimmed,
                 None => continue,
             }
         };
-
-        // (1) object and operation.
+        // (1) object and operation. A `WEBHOOK` entry is posted to its URL; a `WEBSOCKET` entry
+        // carries none and goes to the subscribing client's own connection `[CL API-11]`.
         for op in &subscription.content.object_operations {
             if !op.matches(object_type, operation) {
                 continue;
             }
+            let route = match op.mechanism {
+                Mechanism::WebSocket => Route::Socket {
+                    client_id: subscription.client_id.clone(),
+                },
+                Mechanism::Webhook => {
+                    let Some(callback_url) = &op.callback_url else {
+                        continue;
+                    };
+                    Route::Webhook {
+                        callback_url: callback_url.clone(),
+                        bearer_token: op.bearer_token.clone(),
+                    }
+                }
+            };
             out.push(Delivery {
                 subscription_id: Some(subscription.id.clone()),
-                route: Route::Webhook {
-                    callback_url: op.callback_url.clone(),
-                    bearer_token: op.bearer_token.clone(),
-                },
-                notification: Notification::new(operation, object.clone())
-                    .with_targets(visible.clone()),
+                route,
+                notification: Notification::new(operation, delivered.clone()),
             });
         }
     }
 
     out
+}
+
+/// The copy of a targeted object (`program`, `event`) that a recipient may see, or `None` if it may
+/// see none of it.
+///
+/// The one place a delivered object is trimmed, so that every push path embeds what a read would
+/// return: "representations of targeted objects embodied in notifications must also be subject to
+/// target hiding" `[Def §Targeted Objects]`. Trimming only the notification's own `targets` while
+/// embedding the stored object is how a VEN came to see every other target group (D-150).
+fn for_recipient(object: &AnyObject, access: &Access) -> Option<AnyObject> {
+    access
+        .visible(object.targeting())
+        .map(|v| object.clone().with_targeting(v.targets, v.nested))
 }
 
 /// Whether visibility of this object type is decided by ownership rather than targeting.
@@ -603,6 +656,57 @@ impl Topics {
         self.join(&format!("{}/vens/{ven_id}", object_type.collection()))
     }
 
+    /// The topic one VEN publishes its uploads on `[Def §MQTT Upstream]`.
+    ///
+    /// Keyed by `venID`, not `clientID`: a `clientID` may contain `/`, `+` or `#`, which in a topic
+    /// split a level or form a wildcard, while an `ObjectId` is `[A-Za-z0-9_-]`. The `upload/` root
+    /// keeps it clear of both shapes [`Topics::ven_scoped`] produces, so no subscribe rule for
+    /// notification topics can ever admit an upload topic.
+    pub fn upload_report(&self, ven_id: &ObjectId) -> String {
+        self.join(&format!("upload/reports/{ven_id}"))
+    }
+
+    /// The filter covering every VEN's upload topic: the VTN's ingest subscription.
+    pub fn upload_reports_filter(&self) -> String {
+        self.join("upload/reports/+")
+    }
+
+    /// Whether a topic, or a subscription filter, could reach an upload topic.
+    ///
+    /// Asked of filters, not just names: `{prefix}/#` and `+/upload/reports/+` cover every VEN's
+    /// uploads without containing the word, and a rule that looked for the literal path would hand
+    /// a wildcard subscriber the whole fleet's meter data.
+    pub fn is_upload(&self, filter: &str) -> bool {
+        let upload = self.upload_report(&ObjectId::new("v").expect("a valid id"));
+        let mut template = upload.split('/');
+        // The last level is the `venID`, which may be anything: any literal there matches some VEN.
+        let last = template.clone().count() - 1;
+        let mut filter_levels = filter.split('/');
+        let mut index = 0;
+        loop {
+            match (filter_levels.next(), template.next()) {
+                (Some("#"), _) => return true,
+                (Some(f), Some(t)) => {
+                    if f != "+" && index != last && f != t {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+            index += 1;
+        }
+    }
+
+    /// The `venID` an upload topic belongs to, if `topic` is exactly one of
+    /// [`Topics::upload_report`]'s.
+    pub fn upload_report_ven(&self, topic: &str) -> Option<ObjectId> {
+        let id = topic
+            .strip_prefix(&self.prefix)?
+            .strip_prefix("upload/reports/")?;
+        ObjectId::new(id).ok()
+    }
+
     /// The full topic for one operation.
     pub fn operation(&self, root: &str, operation: Operation) -> String {
         format!("{root}/{}", operation.topic_segment())
@@ -618,19 +722,18 @@ pub fn mqtt_deliveries(
     grants: &[(ObjectId, ClientId, crate::core::Grant)],
 ) -> Vec<Delivery> {
     let object_type = object.object_type();
-    let object_targets: Vec<Target> = object.targets().to_vec();
 
-    let publish = |topic: String, targets: Vec<Target>| Delivery {
+    let publish = |topic: String, delivered: AnyObject| Delivery {
         subscription_id: None,
         route: Route::Topic { topic },
-        notification: Notification::new(operation, object.clone()).with_targets(targets),
+        notification: Notification::new(operation, delivered),
     };
 
     // The collection-wide topic, which only business logic may subscribe to (`read_bl` on the
     // endpoint that names it, and a broker ACL that enforces the same).
     let mut out = vec![publish(
         topics.operation(&topics.collection(object_type), operation),
-        object_targets.clone(),
+        object.clone(),
     )];
 
     // The per-programme topic for events.
@@ -639,7 +742,7 @@ pub fn mqtt_deliveries(
     {
         out.push(publish(
             topics.operation(&topics.program_events(program_id), operation),
-            object_targets.clone(),
+            object.clone(),
         ));
     }
 
@@ -651,7 +754,7 @@ pub fn mqtt_deliveries(
             // targeting rule here would admit every VEN — which is how one VEN's private topic
             // would come to carry every other VEN's meter data.
             if owner.is_some() && owner == Some(client_id) {
-                out.push(publish(topic, object_targets.clone()));
+                out.push(publish(topic, object.clone()));
             }
             continue;
         }
@@ -662,9 +765,10 @@ pub fn mqtt_deliveries(
             },
             Vec::new(),
         );
-        // Carrying only that VEN's own targets, never the object's full set.
-        if let Some(visible) = access.visible_targets(&object_targets) {
-            out.push(publish(topic, visible));
+        // Carrying only that VEN's own targets, never the object's full set — in the object
+        // itself, not just beside it.
+        if let Some(trimmed) = for_recipient(object, &access) {
+            out.push(publish(topic, trimmed));
         }
     }
 
@@ -675,6 +779,7 @@ pub fn mqtt_deliveries(
 mod tests {
     use super::*;
     use crate::core::Grant;
+    use crate::model::Target;
     use crate::model::{
         ClientName, Event, EventRequest, ObjectOperation, Program, ProgramName, ProgramRequest,
         SubscriptionRequest, Timestamp,
@@ -707,13 +812,16 @@ mod tests {
             content: SubscriptionRequest {
                 client_name: ClientName::new(client).unwrap(),
                 program_id: None,
-                object_operations: vec![ObjectOperation {
-                    objects: objects.to_vec(),
-                    operations: vec![Operation::Create, Operation::Update],
-                    callback_url: format!("https://{client}.example.com/hook"),
-                    bearer_token: Some("tok".into()),
-                }],
+                object_operations: vec![
+                    ObjectOperation::webhook(
+                        objects.to_vec(),
+                        vec![Operation::Create, Operation::Update],
+                        format!("https://{client}.example.com/hook"),
+                    )
+                    .with_bearer_token("tok"),
+                ],
                 targets: targets.iter().map(|t| Target::new(*t).unwrap()).collect(),
+                nested_targets: Vec::new(),
             },
         }
     }
@@ -845,7 +953,46 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_entry_goes_to_its_subscribers_connection_with_the_same_privacy() {
+        // `[CL API-11]`: no URL, so the route is the subscribing client's socket — and the same
+        // stage-3 trimming applies, because the frame is just another notification body.
+        let mut sub = subscription("ven-a", &[], &[ObjectType::Event]);
+        sub.content.object_operations = vec![ObjectOperation::websocket(
+            vec![ObjectType::Event],
+            vec![Operation::Create],
+        )];
+        let mut other = subscription("ven-b", &[], &[ObjectType::Event]);
+        other.content.object_operations = sub.content.object_operations.clone();
+        let subs = vec![
+            (sub, ven_role("ven-a", &["group1"])),
+            (other, ven_role("ven-b", &["group3"])),
+        ];
+        let out = deliveries_for(
+            &event(&["group1", "group2"]),
+            Operation::Create,
+            None,
+            &subs,
+        );
+        assert_eq!(out.len(), 1, "ven-b is granted nothing this event targets");
+        assert_eq!(
+            out[0].route.socket_client(),
+            Some(&ClientId::new("ven-a").unwrap())
+        );
+        assert_eq!(out[0].route.channel(), Channel::WebSocket);
+        assert!(!body(&out[0]).contains("group2"));
+        // An operation the entry does not name is not delivered at all.
+        assert!(deliveries_for(&event(&["group1"]), Operation::Delete, None, &subs).is_empty());
+    }
+
+    /// The wire body, which is what a VEN actually reads.
+    fn body(delivery: &Delivery) -> String {
+        serde_json::to_string(&delivery.notification).unwrap()
+    }
+
+    #[test]
     fn notifications_carry_only_the_subscribers_own_targets() {
+        // D-150: the envelope used to be trimmed while the embedded object carried every target
+        // group. Assert on the serialised body, where the leak was.
         let subs = vec![(
             subscription("ven-a", &[], &[ObjectType::Event]),
             ven_role("ven-a", &["group1"]),
@@ -856,11 +1003,92 @@ mod tests {
             None,
             &subs,
         );
-        assert_eq!(
-            out[0].notification.targets,
-            vec![Target::new("group1").unwrap()],
-            "group2 must not be revealed"
+        assert_eq!(out.len(), 1);
+        let json = body(&out[0]);
+        assert!(json.contains("group1"), "{json}");
+        assert!(
+            !json.contains("group2"),
+            "group2 must not be revealed: {json}"
         );
+        assert_eq!(
+            out[0].notification.object.targeting().targets,
+            [Target::new("group1").unwrap()]
+        );
+    }
+
+    #[test]
+    fn business_logic_subscribers_see_every_target() {
+        let subs = vec![(
+            subscription("bl", &[], &[ObjectType::Event]),
+            Role::BusinessLogic,
+        )];
+        let out = deliveries_for(
+            &event(&["group1", "group2"]),
+            Operation::Update,
+            None,
+            &subs,
+        );
+        let json = body(&out[0]);
+        assert!(json.contains("group1") && json.contains("group2"), "{json}");
+    }
+
+    #[test]
+    fn an_owned_object_reaches_its_owner_with_its_targets_intact() {
+        // `[Def §Object Privacy]`: no target hiding on ven objects; ownership is the gate (D-055).
+        let ven = AnyObject::Ven(crate::model::Ven {
+            id: "ven-a".parse().unwrap(),
+            created_date_time: now(),
+            modification_date_time: now(),
+            object_type: ObjectType::Ven,
+            client_id: ClientId::new("ven-a").unwrap(),
+            ven_name: crate::model::VenName::new("a").unwrap(),
+            attributes: None,
+            targets: vec![
+                Target::new("group1").unwrap(),
+                Target::new("group2").unwrap(),
+            ],
+        });
+        let subs = vec![(
+            subscription("ven-a", &[], &[ObjectType::Ven]),
+            ven_role("ven-a", &["group1"]),
+        )];
+        let owner = ClientId::new("ven-a").unwrap();
+        let out = deliveries_for(&ven, Operation::Update, Some(&owner), &subs);
+        assert_eq!(out.len(), 1);
+        assert!(body(&out[0]).contains("group2"));
+    }
+
+    #[test]
+    fn a_private_mqtt_copy_carries_only_that_vens_targets() {
+        let topics = Topics::new("openadr3/1.1.0");
+        let grants = vec![(
+            ObjectId::new("ven-a").unwrap(),
+            ClientId::new("client-a").unwrap(),
+            Grant::from_targets([Target::new("group1").unwrap()]),
+        )];
+        let out = mqtt_deliveries(
+            &event(&["group1", "group2"]),
+            Operation::Create,
+            None,
+            &topics,
+            &grants,
+        );
+        let private = out
+            .iter()
+            .find(|d| d.route.topic() == Some("openadr3/1.1.0/events/vens/ven-a/create"))
+            .expect("ven-a is entitled to a copy");
+        let json = body(private);
+        assert!(json.contains("group1"), "{json}");
+        assert!(
+            !json.contains("group2"),
+            "the private copy leaked group2: {json}"
+        );
+        // The collection-wide topic is business logic's alone (D-058) and keeps the full list.
+        let shared = out
+            .iter()
+            .find(|d| d.route.topic() == Some("openadr3/1.1.0/events/create"))
+            .unwrap();
+        assert!(body(shared).contains("group2"));
     }
 
     #[test]
@@ -950,6 +1178,7 @@ mod tests {
             object_type: ObjectType::Resource,
             resource_name: "meter".parse().unwrap(),
             ven_id: ven_id.parse().unwrap(),
+            client_id: crate::model::ClientId::new("c1").unwrap(),
             targets: Vec::new(),
             attributes: None,
         })
@@ -1035,7 +1264,7 @@ mod tests {
 
     #[test]
     fn mqtt_fan_out_gives_each_ven_a_private_topic() {
-        let topics = Topics::new("openadr3/3.1.0");
+        let topics = Topics::new("openadr3/1.1.0");
         let grants = vec![
             (
                 ObjectId::new("ven-a").unwrap(),
@@ -1057,11 +1286,11 @@ mod tests {
         );
         let published: Vec<&str> = out.iter().filter_map(|d| d.route.topic()).collect();
 
-        assert!(published.contains(&"openadr3/3.1.0/events/create"));
-        assert!(published.contains(&"openadr3/3.1.0/events/programs/prg-1/create"));
-        assert!(published.contains(&"openadr3/3.1.0/events/vens/ven-a/create"));
+        assert!(published.contains(&"openadr3/1.1.0/events/create"));
+        assert!(published.contains(&"openadr3/1.1.0/events/programs/prg-1/create"));
+        assert!(published.contains(&"openadr3/1.1.0/events/vens/ven-a/create"));
         assert!(
-            !published.contains(&"openadr3/3.1.0/events/vens/ven-b/create"),
+            !published.contains(&"openadr3/1.1.0/events/vens/ven-b/create"),
             "ven-b is not in group1 and must not receive a copy"
         );
     }

@@ -98,12 +98,13 @@ impl Harness {
             .clock(Arc::new(FixedClock::new(now())))
             .notifier(Notifiers::new().with(notifier.clone()).shared())
             .config(VtnConfig {
-                base_path: "/openadr3/3.1.0".into(),
+                base_path: "/openadr3/1.1.0".into(),
                 mqtt_topic_prefix: "openadr3".into(),
                 ..Default::default()
             });
         if mqtt {
             builder = builder.mqtt(openadr::model::MqttNotifierBinding {
+                upstream_supported: false,
                 uris: vec!["mqtts://broker.test:8883".into()],
                 serialization: openadr::model::Serialization::Json,
                 authentication: openadr::model::MqttAuthentication::Anonymous,
@@ -133,7 +134,7 @@ impl Harness {
     ) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(method)
-            .uri(format!("/openadr3/3.1.0{path}"))
+            .uri(format!("/openadr3/1.1.0{path}"))
             .header(header::AUTHORIZATION, format!("Bearer {token}"));
         let req = match body {
             Some(b) => req
@@ -192,7 +193,6 @@ impl Harness {
                     Method::POST,
                     "/vens",
                     Some(json!({
-                        "objectType": "BL_VEN_REQUEST",
                         "clientID": format!("client-{}-{n}", uid()),
                         "venName": format!("ven-{}-{n}", uid()),
                         "targets": ["fleet"],
@@ -481,7 +481,6 @@ async fn report_ingest_rate() {
                         Method::POST,
                         "/vens",
                         Some(json!({
-                            "objectType": "BL_VEN_REQUEST",
                             "clientID": "client-0",
                             "venName": format!("owner-{}", uid()),
                         })),

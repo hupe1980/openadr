@@ -13,7 +13,7 @@
     The suffix carries the keywords, because several page titles legitimately do not: "Running a
     VTN" and "The VEN runtime" are the right headings for a reader who is already here, and say
     nothing to a search engine about which protocol they are about. -#}
-{%- set suffix = "OpenADR 3.1 in Rust" -%}
+{%- set suffix = "OpenADR 3 in Rust" -%}
 {%- if page is defined -%}
   {%- set page_title = page.title -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
@@ -105,7 +105,7 @@
   <div class="wrap">
     <p>
       <strong>openadr</strong> — an independent implementation of
-      <a href="{{ config.extra.spec }}" rel="noopener">OpenADR 3.1</a>, a specification published by
+      <a href="{{ config.extra.spec }}" rel="noopener">OpenADR 3</a>, a specification published by
       the OpenADR Alliance. Not affiliated with or endorsed by the Alliance.
     </p>
     <p class="muted">

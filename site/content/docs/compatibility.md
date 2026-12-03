@@ -6,14 +6,17 @@ weight = 111
 
 ## Choosing an upgrade
 
-During 0.x development, an upgrade can require changes to your code, commands or database. Read the
-release changelog before updating. The crate version and OpenADR wire version are independent.
+In 0.x, an upgrade can require changes to your code, commands or database; read the release
+changelog first. The crate version and OpenADR wire version are independent.
 `openadr version` prints both, and Rust applications can read `openadr::SPEC_VERSION`.
 
 From 1.0 onward, adopting a new OpenADR specification release requires a new major crate version.
 A fix that brings behavior into line with the supported specification can ship in a patch. The
-current wire model implements OpenADR 3.1.0 and accepts the clarified 3.1.1 resource bodies.
+current wire model implements OpenADR 3 release 1.1.0, and only that release: a 3.1.0 peer is not
+supported.
 [Wire interpretation](@/docs/spec-notes.md)
+
+Each item of the 1.1.0 Changelog, with this crate's disposition and evidence, is listed in the [specification coverage](@/docs/spec-coverage.md).
 
 ## What 1.0 covers
 
@@ -33,11 +36,10 @@ client-credential option takes precedence over earlier options and environment d
 
 ## How changes are reviewed
 
-Pull requests and release tags run the same check. It compares the all-features Rust library,
-Cargo feature names, their public implications, default membership and the compiler floor with a
-checked-in inventory. A diff names the changed interface. Contributors review intentional changes
-alongside the changelog. Separate CI jobs compile feature combinations and embedded targets and
-exercise the command line. Behavioral changes still need tests.
+Pull requests and release tags compare the all-features Rust library, Cargo feature names, their
+public implications, default membership and the compiler floor with a checked-in inventory; a diff
+names the changed interface. Separate CI jobs compile feature combinations and embedded targets and
+exercise the command line.
 [Reviewed API inventory](https://raw.githubusercontent.com/hupe1980/openadr/main/.github/compatibility/public-api.txt)
 
 Durable deployments should also check the storage schema version before upgrading.

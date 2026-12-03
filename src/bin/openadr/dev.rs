@@ -118,6 +118,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "--client".into(),
         format!("{VEN_CLIENT}:{ven_secret}:ven"),
     ]);
+    // WebSocket over plain HTTP is safe on loopback, where the token never leaves the host, and
+    // only there. A container on a public address gets it only if the caller asks.
+    #[cfg(feature = "websocket")]
+    if super::serve::is_loopback(&listen) && !vtn_args.iter().any(|a| a == "--websocket") {
+        vtn_args.extend(["--websocket".into(), "--websocket-without-tls".into()]);
+    }
 
     let banner = Banner {
         url: local.clone(),
@@ -381,8 +387,7 @@ async fn ensure_program(
             Some(&json!({
                 "programName": name,
                 "programLongName": format!("{long_name} (seeded by openadr dev)"),
-                "payloadDescriptors": [{
-                    "objectType": "EVENT_PAYLOAD_DESCRIPTOR",
+                "eventPayloadDescriptors": [{
                     "payloadType": payload_type,
                     "units": units,
                 }],
@@ -444,7 +449,7 @@ mod tests {
         let path = dir.join(".openadr-dev.env");
         std::os::unix::fs::symlink(&victim, &path).unwrap();
 
-        write_env_file(&path, "http://127.0.0.1:3000/openadr3/3.1.0", "aa", "bb").unwrap();
+        write_env_file(&path, "http://127.0.0.1:3000/openadr3/1.1.0", "aa", "bb").unwrap();
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         let meta = std::fs::symlink_metadata(&path).unwrap();
@@ -509,11 +514,11 @@ mod tests {
     fn a_wildcard_bind_is_reached_on_loopback() {
         assert_eq!(
             local_url("0.0.0.0:3000"),
-            "http://127.0.0.1:3000/openadr3/3.1.0"
+            "http://127.0.0.1:3000/openadr3/1.1.0"
         );
         assert_eq!(
             local_url("127.0.0.1:4000"),
-            "http://127.0.0.1:4000/openadr3/3.1.0"
+            "http://127.0.0.1:4000/openadr3/1.1.0"
         );
     }
 }

@@ -33,7 +33,7 @@ pub trait WireAdapter: core::fmt::Debug + Send + Sync {
     fn outbound(&self, _body: &mut Json) {}
 }
 
-/// The identity adapter: strict, canonical OpenADR 3.1.
+/// The identity adapter: strict, canonical OpenADR 3 (1.1.0).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Canonical;
 

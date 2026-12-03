@@ -277,6 +277,7 @@ pub(super) async fn serve(
                 .map(|chain| PeerCertificates(Arc::new(chain.to_vec())));
 
             let service = hyper::service::service_fn(move |mut request: hyper::Request<_>| {
+                request.extensions_mut().insert(super::ServedOverTls);
                 if let Some(certificates) = certificates.clone() {
                     request.extensions_mut().insert(certificates);
                 }

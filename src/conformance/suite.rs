@@ -128,7 +128,7 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "program-name-is-unique",
-            clause: "[Def §Object names]",
+            clause: "[Def §Object Names]",
             title: "a second programme with the same programName is refused",
             severity: Severity::Required,
             needs: Needs::BusinessLogic,
@@ -149,9 +149,16 @@ pub fn checks() -> &'static [Check] {
         },
         // -- collections ---------------------------------------------------
         Check {
-            id: "limit-is-capped-at-fifty",
-            clause: "[API skip/limit]",
-            title: "limit above 50 is refused rather than silently honoured",
+            id: "large-limit-is-capped-not-refused",
+            clause: "[Def §Pagination] [CL API-16]",
+            title: "a limit above the VTN's page size is served, capped, rather than refused",
+            severity: Severity::Required,
+            needs: Needs::BusinessLogic,
+        },
+        Check {
+            id: "next-link-walks-the-collection",
+            clause: "[Def §Pagination] [CL API-15]",
+            title: "Link: rel=\"next\" walks a collection exactly once and is absent on the last page",
             severity: Severity::Required,
             needs: Needs::BusinessLogic,
         },
@@ -215,8 +222,8 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "ven-cannot-grant-itself-targets",
-            clause: "[Def §BL created object privacy]",
-            title: "targets in a VEN-written ven body are not honoured",
+            clause: "[CL API-02; Def §BL Created Object Privacy]",
+            title: "a VEN-written ven body naming targets is refused with 403",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
@@ -236,15 +243,29 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "granted-targets-are-visible",
-            clause: "[Def §Object Privacy]",
-            title: "a VEN reads an event targeted at a group it was granted, by naming it",
+            clause: "[Def §Targeted Objects]",
+            title: "a VEN reads an event targeted at a group it was granted, without naming it",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
         Check {
             id: "target-hiding-on-reads",
-            clause: "[Def §Object Privacy]",
-            title: "a granted VEN sees only its own target on the object, never the full set",
+            clause: "[Def §Targeted Objects]",
+            title: "a granted VEN sees only its own targets on the object, never the full set",
+            severity: Severity::Required,
+            needs: Needs::BothRoles,
+        },
+        Check {
+            id: "target-filter-cannot-probe",
+            clause: "[Def §Targeted Objects] (erratum filed)",
+            title: "a VEN's ?targets= matches only targets it can see, so it cannot probe",
+            severity: Severity::Recommended,
+            needs: Needs::BothRoles,
+        },
+        Check {
+            id: "nested-targets-match-whole-lists",
+            clause: "[Def §Targeted Objects]",
+            title: "a nestedTargets list matches only when every string of it is granted",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
@@ -257,15 +278,22 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "ven-reads-only-its-own-vens",
-            clause: "[Def §VEN created object privacy]",
+            clause: "[Def §VEN Created Object Privacy]",
             title: "GET /vens returns only the VEN objects whose clientID is the caller's",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
         Check {
             id: "ven-cannot-grant-a-resource-targets",
-            clause: "[API resourceRequest]",
-            title: "a VEN cannot write targets onto a resource it creates",
+            clause: "[CL API-02; API resourceRequest]",
+            title: "a VEN-written resource body naming targets is refused with 403",
+            severity: Severity::Required,
+            needs: Needs::BothRoles,
+        },
+        Check {
+            id: "ven-cannot-name-its-identity",
+            clause: "[CL API-02]",
+            title: "a VEN naming clientID on a ven or venID on a resource is refused with 403",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
@@ -285,14 +313,14 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "ven-reads-only-its-own-subscriptions",
-            clause: "[Def §VEN created object privacy]",
+            clause: "[Def §VEN Created Object Privacy]",
             title: "GET /subscriptions returns only the caller's, tokens included",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
         Check {
             id: "ven-cannot-change-a-foreign-ven",
-            clause: "[Def §VEN created object privacy]",
+            clause: "[Def §VEN Created Object Privacy]",
             title: "a VEN can neither replace nor delete another client's VEN object",
             severity: Severity::Required,
             needs: Needs::BothRoles,
@@ -306,7 +334,7 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "ven-cannot-change-a-foreign-subscription",
-            clause: "[Def §VEN created object privacy]",
+            clause: "[Def §VEN Created Object Privacy]",
             title: "a VEN can neither replace nor delete another client's subscription",
             severity: Severity::Required,
             needs: Needs::BothRoles,
@@ -328,7 +356,7 @@ pub fn checks() -> &'static [Check] {
         },
         Check {
             id: "report-is-stamped-not-claimed",
-            clause: "[Def §VEN created object privacy]",
+            clause: "[Def §VEN Created Object Privacy]",
             title: "the VTN stamps a report's clientID from the credential, not from the body",
             severity: Severity::Required,
             needs: Needs::BothRoles,
@@ -350,31 +378,60 @@ pub fn checks() -> &'static [Check] {
         // -- the MQTT notifier binding -------------------------------------
         Check {
             id: "mqtt-binding-shape",
-            clause: "[Notifiers §7.2]",
+            clause: "[Def §Notifications > MQTT]",
             title: "the MQTT binding names URIS, a serialization and an authentication method",
             severity: Severity::Required,
             needs: Needs::BusinessLogic,
         },
         Check {
             id: "mqtt-collection-topics-are-business-logic-only",
-            clause: "[Notifiers §9.3]",
+            clause: "[Def §Targeted Objects]",
             title: "a VEN cannot obtain a collection-wide topic name",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
         Check {
             id: "mqtt-ven-scoped-topics",
-            clause: "[Notifiers §8.2]",
+            clause: "[Def §Notifications > MQTT]",
             title: "a VEN obtains its own topics, and they carry UPDATE and DELETE",
             severity: Severity::Required,
             needs: Needs::BothRoles,
         },
         Check {
             id: "mqtt-foreign-ven-topics-refused",
-            clause: "[Notifiers §9.2]",
+            clause: "[Def §Targeted Objects]",
             title: "a VEN cannot obtain another VEN's topic names",
             severity: Severity::Required,
             needs: Needs::BothRoles,
+        },
+        Check {
+            id: "upload-topics-are-ven-only",
+            clause: "[Def §MQTT Upstream] [CL API-12]",
+            title: "with upstreamSupported, a VEN is told its upload topic and business logic is not",
+            severity: Severity::Required,
+            needs: Needs::BothRoles,
+        },
+        // -- 1.1.0's optional features ---------------------------------------
+        Check {
+            id: "websocket-mechanism-follows-notifiers",
+            clause: "[CL API-11]",
+            title: "a WEBSOCKET subscription is accepted exactly when GET /notifiers offers it, and never with a callbackUrl",
+            severity: Severity::Required,
+            needs: Needs::BothRoles,
+        },
+        Check {
+            id: "report-conditions-need-a-reading-type",
+            clause: "[CL API-13]",
+            title: "a reportDescriptor with conditions and no readingType is refused",
+            severity: Severity::Required,
+            needs: Needs::BusinessLogic,
+        },
+        Check {
+            id: "payload-labels-resolve",
+            clause: "[CL API-17]",
+            title: "a payload typed by its descriptor's payloadLabel is accepted and comes back with the label",
+            severity: Severity::Required,
+            needs: Needs::BusinessLogic,
         },
         // -- extensions ----------------------------------------------------
         Check {
@@ -406,11 +463,26 @@ pub fn checks() -> &'static [Check] {
             needs: Needs::BusinessLogic,
         },
         Check {
-            id: "program-name-lookup",
-            clause: "[extension] not in openadr3.yaml",
-            title: "GET /programs?programName= finds one programme without paging",
-            severity: Severity::Extension,
+            id: "datetime-form-is-enforced",
+            clause: "[Def §Datetime] [Def §Duration]",
+            title: "timestamps are written with T, Z and whole seconds; other timestamp forms and \
+                    non-ISO 8601 durations get 400",
+            severity: Severity::Required,
             needs: Needs::BusinessLogic,
+        },
+        Check {
+            id: "program-name-lookup",
+            clause: "[CL API-19; API GET /programs]",
+            title: "GET /programs?programName= finds one programme without paging",
+            severity: Severity::Required,
+            needs: Needs::BusinessLogic,
+        },
+        Check {
+            id: "invalid-token-is-named",
+            clause: "[Def §Invalid Tokens] [CL API-09]",
+            title: "a rejected bearer token gets 401 with error=\"invalid_token\" (RFC 6750 §3)",
+            severity: Severity::Required,
+            needs: Needs::Nothing,
         },
         Check {
             id: "unauthorized-names-the-scheme",
@@ -461,7 +533,8 @@ pub(super) async fn run_one(run: &Runner, check: &Check) -> Outcome {
         "program-name-is-unique" => program_name_is_unique(run).await,
         "event-needs-a-programme" => event_needs_a_programme(run).await,
         "programme-delete-leaves-no-orphan" => programme_delete_leaves_no_orphan(run).await,
-        "limit-is-capped-at-fifty" => limit_is_capped_at_fifty(run).await,
+        "large-limit-is-capped-not-refused" => large_limit_is_capped_not_refused(run).await,
+        "next-link-walks-the-collection" => next_link_walks_the_collection(run).await,
         "pagination-is-complete-and-ordered" => pagination_is_complete_and_ordered(run).await,
         "filters-are-additive" => filters_are_additive(run).await,
         "targets-accept-both-forms" => targets_accept_both_forms(run).await,
@@ -474,6 +547,9 @@ pub(super) async fn run_one(run: &Runner, check: &Check) -> Outcome {
         "untargeted-objects-are-visible" => untargeted_objects_are_visible(run).await,
         "ungranted-targets-are-invisible" => ungranted_targets_are_invisible(run).await,
         "granted-targets-are-visible" => granted_targets_are_visible(run).await,
+        "target-filter-cannot-probe" => target_filter_cannot_probe(run).await,
+        "nested-targets-match-whole-lists" => nested_targets_match_whole_lists(run).await,
+        "ven-cannot-name-its-identity" => ven_cannot_name_its_identity(run).await,
         "target-hiding-on-reads" => target_hiding_on_reads(run).await,
         "hidden-object-is-404-not-403" => hidden_object_is_404_not_403(run).await,
         "ven-reads-only-its-own-vens" => ven_reads_only_its_own_vens(run).await,
@@ -497,12 +573,18 @@ pub(super) async fn run_one(run: &Runner, check: &Check) -> Outcome {
         }
         "mqtt-ven-scoped-topics" => mqtt_ven_scoped_topics(run).await,
         "mqtt-foreign-ven-topics-refused" => mqtt_foreign_ven_topics_refused(run).await,
+        "upload-topics-are-ven-only" => upload_topics_are_ven_only(run).await,
+        "websocket-mechanism-follows-notifiers" => websocket_mechanism_follows_notifiers(run).await,
+        "report-conditions-need-a-reading-type" => report_conditions_need_a_reading_type(run).await,
+        "payload-labels-resolve" => payload_labels_resolve(run).await,
         "active-excludes-transpired-events" => active_excludes_transpired_events(run).await,
         "etag-and-conditional-read" => etag_and_conditional_read(run).await,
         "problem-uses-the-rfc-9457-media-type" => problem_uses_the_rfc_9457_media_type(run).await,
         "problem-carries-a-traceable-instance" => problem_carries_a_traceable_instance(run).await,
         "program-name-lookup" => program_name_lookup(run).await,
+        "datetime-form-is-enforced" => datetime_form_is_enforced(run).await,
         "unauthorized-names-the-scheme" => unauthorized_names_the_scheme(run).await,
+        "invalid-token-is-named" => invalid_token_is_named(run).await,
         "token-response-is-not-stored" => token_response_is_not_stored(run).await,
         "foreign-media-type-is-refused" => foreign_media_type_is_refused(run).await,
         "reads-declare-a-caching-policy" => reads_declare_a_caching_policy(run).await,
@@ -663,7 +745,7 @@ fn report_body(event_id: &str, resource: &str, value: f64) -> Value {
         "clientName": unique("client"),
         "reportName": unique("report"),
         "payloadDescriptors": [
-            { "objectType": "REPORT_PAYLOAD_DESCRIPTOR", "payloadType": "USAGE",
+            { "payloadType": "USAGE",
               "readingType": "DIRECT_READ", "units": "KWH" }
         ],
         "resources": [{
@@ -715,7 +797,6 @@ async fn foreign_ven(run: &Runner) -> Result<String, Outcome> {
         "vens",
         &Query::new(),
         Some(&json!({
-            "objectType": "BL_VEN_REQUEST",
             // Unique per call: this VTN, and the specification's own model, allow one VEN object
             // per `clientID`, so two checks each wanting "somebody else's VEN" need two
             // somebody-elses.
@@ -760,7 +841,6 @@ async fn grant_target(run: &Runner, target: &str) -> Result<String, Outcome> {
         .cloned();
 
     let body = json!({
-        "objectType": "BL_VEN_REQUEST",
         "clientID": client_id,
         "venName": found
             .as_ref()
@@ -1172,7 +1252,7 @@ async fn programme_delete_leaves_no_orphan(run: &Runner) -> Outcome {
 // Collections
 // ---------------------------------------------------------------------------
 
-async fn limit_is_capped_at_fifty(run: &Runner) -> Outcome {
+async fn large_limit_is_capped_not_refused(run: &Runner) -> Outcome {
     check!({
         let response = attempt(
             run.business_logic(),
@@ -1184,13 +1264,74 @@ async fn limit_is_capped_at_fifty(run: &Runner) -> Outcome {
         )
         .await?;
         expect(
-            response.status.as_u16() == 400,
+            response.status.is_success(),
             format!(
-                "?limit=500 answered {} (expected 400); the schema's maximum is 50, and silently \
-                 clamping it leaves a client unable to tell a short page from the end",
+                "?limit=500 answered {}; 1.1.0 says a VTN serves at most its own page size and \
+                 SHALL NOT reject the request, so a client asking for more is never punished for it",
                 response.status
             ),
+        )?;
+        expect(
+            response.json().is_some_and(|v| v.is_array()),
+            "?limit=500 did not return a collection".to_string(),
         )
+    })
+}
+
+async fn next_link_walks_the_collection(run: &Runner) -> Outcome {
+    check!({
+        // Three programmes only this run carries, walked one at a time.
+        let tag = unique("walk");
+        let mut mine = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let created = make_program(
+                run,
+                json!({ "programName": unique("walk"), "targets": [tag.clone()] }),
+            )
+            .await?;
+            mine.insert(created["id"].as_str().unwrap_or_default().to_string());
+        }
+
+        let bl = run.business_logic();
+        let mut url = bl
+            .base_url()
+            .join("programs")
+            .map_err(|e| Outcome::Failed(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("targets", &tag)
+            .append_pair("limit", "1");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..10 {
+            let response = attempt(bl, "GET", url.as_str(), &Query::new(), None, &[]).await?;
+            let items = response
+                .json()
+                .and_then(|v| v.as_array().cloned())
+                .ok_or_else(|| Outcome::Failed(format!("GET {url} returned no collection")))?;
+            for item in &items {
+                let id = item["id"].as_str().unwrap_or_default().to_string();
+                expect(
+                    seen.insert(id.clone()),
+                    format!("{id} appeared twice while following next links"),
+                )?;
+            }
+            let Some(target) = crate::client::next_link(&response.headers) else {
+                return expect(
+                    seen == mine,
+                    format!(
+                        "following next links from ?limit=1 returned {} of the 3 programmes; a \
+                         VTN SHALL send rel=\"next\" while objects remain, and a client stops \
+                         when it is absent",
+                        seen.len()
+                    ),
+                );
+            };
+            url = url
+                .join(&target)
+                .map_err(|e| Outcome::Failed(format!("next link {target:?}: {e}")))?;
+        }
+        Err(Outcome::Failed(
+            "ten next links for three objects; the walk never ended".into(),
+        ))
     })
 }
 
@@ -1498,27 +1639,24 @@ async fn ven_cannot_grant_itself_targets(run: &Runner) -> Outcome {
             "vens",
             &Query::new(),
             Some(&json!({
-                "objectType": "VEN_VEN_REQUEST",
                 "venName": unique("ven"),
                 "targets": [stolen],
             })),
             &[],
         )
         .await?;
-
-        // Either refusing the body or ignoring the field is conformant; honouring it is not.
-        let Some(created) = response.json().filter(|_| response.status.as_u16() == 201) else {
-            return Ok(());
-        };
-        if let Some(id) = created["id"].as_str() {
-            run.track("vens", id);
+        if let Some(id) = response
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        {
+            run.track("vens", &id);
         }
-        let targets = created["targets"].as_array().cloned().unwrap_or_default();
+        // 1.1.0 makes the answer exact: refused with 403, not silently dropped.
         expect(
-            !targets.iter().any(|t| t == &json!(stolen)),
+            response.status.as_u16() == 403,
             format!(
-                "a VEN granted itself the target {stolen:?}; only business logic may write \
-                 targets, because a VEN that can grant itself one can read any event aimed at it"
+                "a VEN-written ven body naming targets answered {}, not 403; only business logic                  may write targets, because a VEN that can grant itself one can read any event                  aimed at it",
+                response.status
             ),
         )
     })
@@ -1557,9 +1695,7 @@ async fn ungranted_targets_are_invisible(run: &Runner) -> Outcome {
             !listed
                 .as_array()
                 .is_some_and(|items| items.iter().any(|e| e["id"] == event_id.as_str())),
-            "a VEN listing events with no targets saw an event targeted at a group it was not \
-             granted; naming no targets must hide every targeted object"
-                .to_string(),
+            "a VEN listing events saw an event targeted at a group it was not granted".to_string(),
         )?;
 
         let asked = fetch(
@@ -1574,8 +1710,8 @@ async fn ungranted_targets_are_invisible(run: &Runner) -> Outcome {
                 .is_some_and(|items| items.iter().any(|e| e["id"] == event_id.as_str())),
             format!(
                 "a VEN read an event targeted at {secret:?} merely by asking for it; the target \
-                 must be granted through the VEN object first, or guessing a group name is enough \
-                 to read a competitor's dispatch"
+                 must be granted through the VEN object, or guessing a group name is enough to \
+                 read a competitor's dispatch"
             ),
         )
     })
@@ -1591,19 +1727,14 @@ async fn granted_targets_are_visible(run: &Runner) -> Outcome {
         let event = make_event(run, event_body(&program_id, &[&target])).await?;
         let event_id = event["id"].as_str().unwrap_or_default().to_string();
 
-        let visible = fetch(
-            run.virtual_end_node(),
-            "events",
-            &Query::new().param("targets", &target),
-        )
-        .await?;
+        // 1.1.0: the grant decides; the VEN names nothing.
+        let visible = fetch(run.virtual_end_node(), "events", &Query::new().limit(50)).await?;
         expect(
             visible
                 .as_array()
                 .is_some_and(|items| items.iter().any(|e| e["id"] == event_id.as_str())),
             format!(
-                "a VEN granted {target:?} could not read an event targeted at it; the grant is \
-                 written on the VEN object and the request named the target"
+                "a VEN granted {target:?} could not read an event targeted at it without naming the target; in 1.1.0 the grant on the VEN object is what matches, and `?targets=` only narrows"
             ),
         )
     })
@@ -1617,15 +1748,12 @@ async fn target_hiding_on_reads(run: &Runner) -> Outcome {
 
         let program = make_program(run, json!({ "programName": unique("program") })).await?;
         let program_id = program["id"].as_str().unwrap_or_default().to_string();
-        let event = make_event(run, event_body(&program_id, &[&mine, &theirs])).await?;
+        let mut body = event_body(&program_id, &[&mine, &theirs]);
+        body["nestedTargets"] = json!([[mine, theirs]]);
+        let event = make_event(run, body).await?;
         let event_id = event["id"].as_str().unwrap_or_default().to_string();
 
-        let visible = fetch(
-            run.virtual_end_node(),
-            "events",
-            &Query::new().param("targets", &mine),
-        )
-        .await?;
+        let visible = fetch(run.virtual_end_node(), "events", &Query::new().limit(50)).await?;
         let seen = visible
             .as_array()
             .and_then(|items| items.iter().find(|e| e["id"] == event_id.as_str()))
@@ -1636,13 +1764,85 @@ async fn target_hiding_on_reads(run: &Runner) -> Outcome {
                 ))
             })?;
 
-        let targets = seen["targets"].as_array().cloned().unwrap_or_default();
+        // Anywhere in the body: `targets`, and a nested list the VEN holds only part of.
+        let text = seen.to_string();
         expect(
-            !targets.iter().any(|t| t == &json!(theirs)),
+            !text.contains(&theirs),
             format!(
-                "the response carried {theirs:?}, a target this VEN was not granted. The full \
-                 target list on an event is a competitor's dispatch schedule, and target hiding \
-                 exists to conceal it: {targets:?}"
+                "the response carried {theirs:?}, a target this VEN was not granted. The full                  target list on an event is a competitor's dispatch schedule, and target hiding                  exists to conceal it: {seen}"
+            ),
+        )
+    })
+}
+
+/// A VEN's `?targets=` matches only targets it can see.
+///
+/// Without this, a VEN granted `A` asks `?targets=B` and learns from a non-empty answer that an
+/// event aimed at it is also aimed at `B` — a probe that defeats target hiding one guess at a time.
+/// The Definition's pseudocode matches the filter on the stored list; this is filed as an erratum.
+async fn target_filter_cannot_probe(run: &Runner) -> Outcome {
+    check!({
+        let mine = format!("{RUN_PREFIX}probe-mine");
+        let theirs = format!("{RUN_PREFIX}probe-theirs");
+        grant_target(run, &mine).await?;
+
+        let program = make_program(run, json!({ "programName": unique("program") })).await?;
+        let program_id = program["id"].as_str().unwrap_or_default().to_string();
+        let event = make_event(run, event_body(&program_id, &[&mine, &theirs])).await?;
+        let event_id = event["id"].as_str().unwrap_or_default().to_string();
+
+        let probed = fetch(
+            run.virtual_end_node(),
+            "events",
+            &Query::new().param("targets", &theirs),
+        )
+        .await?;
+        expect(
+            !probed
+                .as_array()
+                .is_some_and(|items| items.iter().any(|e| e["id"] == event_id.as_str())),
+            format!(
+                "?targets={theirs} from a VEN granted only {mine:?} returned the event, which                  tells it the event is also aimed at {theirs:?}"
+            ),
+        )
+    })
+}
+
+/// A `nestedTargets` list matches only when every string of it is granted `[Def §Targeted Objects]`.
+async fn nested_targets_match_whole_lists(run: &Runner) -> Outcome {
+    check!({
+        let region = format!("{RUN_PREFIX}region");
+        let class = format!("{RUN_PREFIX}class");
+        grant_target(run, &region).await?;
+
+        let program = make_program(run, json!({ "programName": unique("program") })).await?;
+        let program_id = program["id"].as_str().unwrap_or_default().to_string();
+
+        let mut partly = event_body(&program_id, &[]);
+        partly["nestedTargets"] = json!([[region, class]]);
+        let partly = make_event(run, partly).await?;
+        let partly_id = partly["id"].as_str().unwrap_or_default().to_string();
+
+        let mut wholly = event_body(&program_id, &[]);
+        wholly["nestedTargets"] = json!([[region]]);
+        let wholly = make_event(run, wholly).await?;
+        let wholly_id = wholly["id"].as_str().unwrap_or_default().to_string();
+
+        let listed = fetch(run.virtual_end_node(), "events", &Query::new().limit(50)).await?;
+        let ids: Vec<&str> = listed
+            .as_array()
+            .map(|items| items.iter().filter_map(|e| e["id"].as_str()).collect())
+            .unwrap_or_default();
+        expect(
+            ids.contains(&wholly_id.as_str()),
+            format!(
+                "a VEN granted {region:?} could not read an event nested-targeted [[{region:?}]]"
+            ),
+        )?;
+        expect(
+            !ids.contains(&partly_id.as_str()),
+            format!(
+                "a VEN granted only {region:?} read an event nested-targeted                  [[{region:?}, {class:?}]]; a nested list is an AND, so every string of it must                  be granted"
             ),
         )
     })
@@ -1696,7 +1896,6 @@ async fn ven_reads_only_its_own_vens(run: &Runner) -> Outcome {
             "vens",
             &Query::new(),
             Some(&json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": other,
                 "venName": unique("other-ven"),
             })),
@@ -1894,7 +2093,6 @@ async fn foreign_resource(run: &Runner) -> Result<(String, String), Outcome> {
         "resources",
         &Query::new(),
         Some(&json!({
-            "objectType": "BL_RESOURCE_REQUEST",
             "resourceName": unique("other-resource"),
             "venID": other_ven,
         })),
@@ -1929,7 +2127,7 @@ async fn ven_cannot_change_a_foreign_ven(run: &Runner) -> Outcome {
             run,
             "vens",
             &id,
-            json!({ "objectType": "VEN_VEN_REQUEST", "venName": unique("taken-over") }),
+            json!({ "venName": unique("taken-over") }),
             "venName",
         )
         .await
@@ -1946,7 +2144,6 @@ async fn ven_cannot_change_a_foreign_resource(run: &Runner) -> Outcome {
             "resources",
             &id,
             json!({
-                "objectType": "VEN_RESOURCE_REQUEST",
                 "resourceName": unique("taken-over"),
                 "venID": other_ven,
             }),
@@ -2025,7 +2222,7 @@ async fn foreign_write_is_404_not_403(run: &Runner) -> Outcome {
             run,
             "vens",
             &id,
-            json!({ "objectType": "VEN_VEN_REQUEST", "venName": unique("probe") }),
+            json!({ "venName": unique("probe") }),
             "venName",
         )
         .await?;
@@ -2050,50 +2247,83 @@ async fn foreign_write_is_404_not_403(run: &Runner) -> Outcome {
 /// the rule is most likely to have been left behind.
 async fn ven_cannot_grant_a_resource_targets(run: &Runner) -> Outcome {
     check!({
-        // The VEN's own VEN object, which is what a resource has to hang off.
-        let mine = fetch(run.virtual_end_node(), "vens", &Query::new().limit(50)).await?;
-        let Some(ven_id) = mine
-            .as_array()
-            .and_then(|v| v.first())
-            .and_then(|v| v["id"].as_str())
-            .map(str::to_string)
-        else {
-            return Err(Outcome::Skipped(
-                "this VEN credential owns no ven object, so it has nothing to hang a resource on"
-                    .into(),
-            ));
-        };
-
         let stolen = format!("{RUN_PREFIX}stolen-target");
+        // No `venID`: in 1.1.0 the VTN writes it from the token, and naming it is its own 403.
         let response = attempt(
             run.virtual_end_node(),
             "POST",
             "resources",
             &Query::new(),
             Some(&json!({
-                "objectType": "VEN_RESOURCE_REQUEST",
                 "resourceName": unique("res"),
-                "venID": ven_id,
                 "targets": [stolen],
             })),
             &[],
         )
         .await?;
-
-        // Either refusing the body or ignoring the field is conformant; honouring it is not.
-        let Some(created) = response.json().filter(|_| response.status.as_u16() == 201) else {
-            return Ok(());
-        };
-        if let Some(id) = created["id"].as_str() {
-            run.track("resources", id);
+        if let Some(id) = response
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        {
+            run.track("resources", &id);
         }
-        let targets = created["targets"].as_array().cloned().unwrap_or_default();
         expect(
-            !targets.iter().any(|t| t == &json!(stolen)),
+            response.status.as_u16() == 403,
             format!(
-                "a VEN granted its own resource the target {stolen:?}. Targets on a resource are a \
-                 grant, so this is a VEN awarding itself the right to read every event aimed at \
-                 that group"
+                "a VEN-written resource body naming targets answered {}, not 403. Targets on a                  resource are a grant, so honouring them is a VEN awarding itself the right to read                  every event aimed at that group",
+                response.status
+            ),
+        )
+    })
+}
+
+/// A VEN names neither its `clientID` nor a resource's `venID`; the VTN writes both from the token.
+async fn ven_cannot_name_its_identity(run: &Runner) -> Outcome {
+    check!({
+        let ven = attempt(
+            run.virtual_end_node(),
+            "POST",
+            "vens",
+            &Query::new(),
+            Some(&json!({ "venName": unique("ven"), "clientID": unique("someone-else") })),
+            &[],
+        )
+        .await?;
+        if let Some(id) = ven
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        {
+            run.track("vens", &id);
+        }
+        expect(
+            ven.status.as_u16() == 403,
+            format!(
+                "a VEN-written ven body naming a clientID answered {}, not 403; a VEN that names                  its own identity can enrol as another client",
+                ven.status
+            ),
+        )?;
+
+        let foreign = foreign_ven(run).await?;
+        let resource = attempt(
+            run.virtual_end_node(),
+            "POST",
+            "resources",
+            &Query::new(),
+            Some(&json!({ "resourceName": unique("res"), "venID": foreign })),
+            &[],
+        )
+        .await?;
+        if let Some(id) = resource
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        {
+            run.track("resources", &id);
+        }
+        expect(
+            resource.status.as_u16() == 403,
+            format!(
+                "a VEN-written resource body naming a venID answered {}, not 403; a VEN that                  names the ven a resource hangs off can attach it to another operator's",
+                resource.status
             ),
         )
     })
@@ -2268,7 +2498,7 @@ async fn report_round_trips(run: &Runner) -> Outcome {
 
 /// The VTN stamps a report's `clientID`; a body cannot claim one.
 ///
-/// `[Def §VEN created object privacy]` puts the identity on the credential, and every ownership
+/// `[Def §VEN Created Object Privacy]` puts the identity on the credential, and every ownership
 /// decision downstream reads that field. A VTN that copies it out of the body lets one VEN file a
 /// report *as* another — which hides the reading from its author and shows it to a competitor, and
 /// does both silently.
@@ -2395,7 +2625,6 @@ async fn ven_reads_only_its_own_resources(run: &Runner) -> Outcome {
             "resources",
             &Query::new(),
             Some(&json!({
-                "objectType": "BL_RESOURCE_REQUEST",
                 "resourceName": unique("other-resource"),
                 "venID": other_ven,
             })),
@@ -2410,6 +2639,24 @@ async fn ven_reads_only_its_own_resources(run: &Runner) -> Outcome {
             )));
         }
         if let Some(id) = planted
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        {
+            run.track("resources", &id);
+        }
+
+        // And one of its own, so the fault "every resource names a foreign VEN" has something to
+        // act on. 1.1.0: the VEN names neither its client nor its ven; the VTN writes both.
+        let own = attempt(
+            run.virtual_end_node(),
+            "POST",
+            "resources",
+            &Query::new(),
+            Some(&json!({ "resourceName": unique("own-resource") })),
+            &[],
+        )
+        .await?;
+        if let Some(id) = own
             .json()
             .and_then(|v| v["id"].as_str().map(str::to_string))
         {
@@ -2437,9 +2684,8 @@ async fn ven_reads_only_its_own_resources(run: &Runner) -> Outcome {
             ));
         };
 
-        // Which VENs the caller owns. A resource names its VEN, and 3.1.1 dropped `clientID` from
-        // the resource body as redundant with it, so ownership is established through the VEN
-        // rather than read off the resource.
+        // Which VENs the caller owns. A resource names its VEN, so ownership is established
+        // through the VEN the caller can read rather than trusted off the resource's `clientID`.
         let mine = fetch(run.virtual_end_node(), "vens", &Query::new().limit(50)).await?;
         let mine: Vec<String> = mine
             .as_array()
@@ -2545,7 +2791,7 @@ async fn active_excludes_transpired_events(run: &Runner) -> Outcome {
 ///
 /// A runtime skip rather than a precondition: whether a VTN has a broker is something only the VTN
 /// can say, and it says it here. MQTT is **optional** — "A VTN **MAY** support notifications via
-/// MQTT" `[Notifiers §7.2]` — so its absence is not a failure and must not be reported as one.
+/// MQTT" `[Def §Notifications > MQTT]` — so its absence is not a failure and must not be reported as one.
 async fn mqtt_binding(run: &Runner) -> Result<Value, Outcome> {
     let notifiers = fetch(run.business_logic(), "notifiers", &Query::new()).await?;
     notifiers
@@ -2680,6 +2926,216 @@ async fn mqtt_foreign_ven_topics_refused(run: &Runner) -> Outcome {
     })
 }
 
+/// `[Def §MQTT Upstream]`: a VTN that takes uploads hands each VEN a topic of its own. Business
+/// logic files no reports, so it is told none — and a VTN that answered it would be telling one
+/// client where every VEN publishes.
+async fn upload_topics_are_ven_only(run: &Runner) -> Outcome {
+    check!({
+        let binding = mqtt_binding(run).await?;
+        if binding["upstreamSupported"].as_bool() != Some(true) {
+            return Err(Outcome::Skipped(
+                "this VTN takes no reports over MQTT (upstreamSupported is not true)".into(),
+            ));
+        }
+        // The topic belongs to a VEN object, so the VEN needs one.
+        grant_target(run, &format!("{RUN_PREFIX}upload")).await?;
+        let path = "notifiers/mqtt/topics/upload/report";
+        let ven = attempt(
+            run.virtual_end_node(),
+            "GET",
+            path,
+            &Query::new(),
+            None,
+            &[],
+        )
+        .await?;
+        expect(
+            ven.status.is_success(),
+            format!(
+                "a VEN could not obtain its upload topic ({}) although the binding says \
+                 upstreamSupported",
+                ven.status
+            ),
+        )?;
+        let body = ven
+            .json()
+            .ok_or_else(|| Outcome::Failed("the upload topic response carried no JSON".into()))?;
+        expect(
+            body["topics"]["CREATE"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            format!("the upload topic set has no CREATE topic: {body}"),
+        )?;
+        let bl = attempt(run.business_logic(), "GET", path, &Query::new(), None, &[]).await?;
+        expect(
+            !bl.status.is_success(),
+            format!(
+                "business logic was told an upload topic ({}); uploads are a VEN's",
+                bl.status
+            ),
+        )
+    })
+}
+
+/// `[CL API-11]`: `WEBSOCKET` is a mechanism a VTN may offer. Whether it does is what
+/// `GET /notifiers` says, and a subscription must meet the same answer — accepting one the VTN
+/// cannot deliver leaves a subscriber waiting for ever.
+async fn websocket_mechanism_follows_notifiers(run: &Runner) -> Outcome {
+    check!({
+        let notifiers = fetch(run.virtual_end_node(), "notifiers", &Query::new()).await?;
+        let offered = notifiers["WEBSOCKET"].as_bool().unwrap_or(false);
+        let subscribe =
+            |entry: Value| json!({ "clientName": unique("ws"), "objectOperations": [entry] });
+        let entry =
+            json!({ "objects": ["EVENT"], "operations": ["CREATE"], "mechanism": "WEBSOCKET" });
+        let response = attempt(
+            run.virtual_end_node(),
+            "POST",
+            "subscriptions",
+            &Query::new(),
+            Some(&subscribe(entry.clone())),
+            &[],
+        )
+        .await?;
+        if let Some(id) = response
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            && response.status.is_success()
+        {
+            run.track("subscriptions", id);
+        }
+        if offered {
+            expect(
+                response.status.as_u16() == 201,
+                format!(
+                    "GET /notifiers offers WEBSOCKET, and a WEBSOCKET subscription answered {}",
+                    response.status
+                ),
+            )?;
+        } else {
+            expect(
+                response.status.is_client_error(),
+                format!(
+                    "GET /notifiers does not offer WEBSOCKET, and a WEBSOCKET subscription answered \
+                     {}; its subscriber would wait for notifications that never come",
+                    response.status
+                ),
+            )?;
+        }
+        let mut with_url = entry;
+        with_url["callbackUrl"] = json!("https://subscriber.invalid/hook");
+        let response = attempt(
+            run.virtual_end_node(),
+            "POST",
+            "subscriptions",
+            &Query::new(),
+            Some(&subscribe(with_url)),
+            &[],
+        )
+        .await?;
+        if let Some(id) = response
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            && response.status.is_success()
+        {
+            run.track("subscriptions", id);
+        }
+        expect(
+            response.status.as_u16() == 400,
+            format!(
+                "a WEBSOCKET entry carrying a callbackUrl answered {} (expected 400): which of the \
+                 two would the VTN deliver to?",
+                response.status
+            ),
+        )
+    })
+}
+
+/// `[CL API-13]`: "A reportDescriptor with conditions MUST contain a readingType." The User Guide's
+/// "Ad hoc Report" example omits it, so this is the copy-paste a VTN meets first.
+async fn report_conditions_need_a_reading_type(run: &Runner) -> Outcome {
+    check!({
+        let program = make_program(run, json!({ "programName": unique("rbe") })).await?;
+        let program_id = program["id"].as_str().unwrap_or_default();
+        let mut body = event_body(program_id, &[]);
+        body["reportDescriptors"] = json!([{
+            "payloadType": "USAGE", "frequency": 0,
+            "conditions": [{ "type": "DELTA_ABSOLUTE", "values": [2000] }]
+        }]);
+        let response = attempt(
+            run.business_logic(),
+            "POST",
+            "events",
+            &Query::new(),
+            Some(&body),
+            &[],
+        )
+        .await?;
+        if let Some(id) = response
+            .json()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            && response.status.is_success()
+        {
+            run.track("events", id);
+        }
+        expect(
+            response.status.as_u16() == 400,
+            format!(
+                "an event whose reportDescriptor has conditions and no readingType answered {} \
+                 (expected 400); a VEN cannot tell which reading the thresholds apply to",
+                response.status
+            ),
+        )
+    })
+}
+
+/// `[CL API-17]`: a payload may carry its descriptor's `payloadLabel` as its `type`, which is how
+/// two series of one payload type are told apart. A VTN must accept that and give both back.
+async fn payload_labels_resolve(run: &Runner) -> Outcome {
+    check!({
+        let program = make_program(run, json!({ "programName": unique("labels") })).await?;
+        let program_id = program["id"].as_str().unwrap_or_default();
+        let mut body = event_body(program_id, &[]);
+        body["payloadDescriptors"] = json!([
+            { "payloadType": "PRICE", "payloadLabel": "DAY_AHEAD", "units": "KWH", "currency": "EUR" },
+            { "payloadType": "PRICE", "payloadLabel": "INTRADAY", "units": "KWH", "currency": "EUR" }
+        ]);
+        body["intervals"] = json!([{ "id": 0, "payloads": [
+            { "type": "DAY_AHEAD", "values": [0.21] },
+            { "type": "INTRADAY", "values": [0.25] }
+        ]}]);
+        let created = make_event(run, body).await?;
+        let id = created["id"].as_str().unwrap_or_default();
+        let back = fetch(run.business_logic(), &format!("events/{id}"), &Query::new()).await?;
+        let labels: Vec<&str> = back["payloadDescriptors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["payloadLabel"].as_str())
+            .collect();
+        expect(
+            labels == ["DAY_AHEAD", "INTRADAY"],
+            format!(
+                "the payloadLabels did not come back: {}",
+                back["payloadDescriptors"]
+            ),
+        )?;
+        let types: Vec<&str> = back["intervals"][0]["payloads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["type"].as_str())
+            .collect();
+        expect(
+            types == ["DAY_AHEAD", "INTRADAY"],
+            format!(
+                "the labelled payloads did not come back as written: {}",
+                back["intervals"]
+            ),
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Extensions
 // ---------------------------------------------------------------------------
@@ -2801,6 +3257,72 @@ async fn problem_carries_a_traceable_instance(run: &Runner) -> Outcome {
     })
 }
 
+/// `[Def §Datetime]` `[CL DEF-02, API-04]`: a VTN writes `2026-01-20T01:01:00Z` and refuses a
+/// fractional, lower-case or `-00:00` timestamp with `400`.
+async fn datetime_form_is_enforced(run: &Runner) -> Outcome {
+    check!({
+        let created = make_program(run, json!({ "programName": unique("datetime") })).await?;
+        for field in ["createdDateTime", "modificationDateTime"] {
+            let value = created[field].as_str().unwrap_or_default();
+            let b = value.as_bytes();
+            let shaped = match b.len() {
+                20 => b[19] == b'Z',
+                25 => matches!(b[19], b'+' | b'-') && &value[19..] != "-00:00",
+                _ => false,
+            };
+            expect(
+                shaped && b.get(10) == Some(&b'T'),
+                format!(
+                    "{field} was written as {value:?}; 1.1.0 wants a capital T, Z or an offset, \
+                     and whole seconds"
+                ),
+            )?;
+        }
+
+        let start = "2026-02-11T12:00:00Z";
+        for (bad_start, bad_duration) in [
+            ("2026-02-11T12:00:00.000Z", None),
+            ("2026-02-11t12:00:00Z", None),
+            ("2026-02-11T12:00:00-00:00", None),
+            (start, Some("PT")),
+            (start, Some("one hour")),
+        ] {
+            let body = json!({
+                "programName": unique("datetime"),
+                "intervalPeriod": { "start": bad_start, "duration": bad_duration.unwrap_or("PT1H") },
+            });
+            let response = attempt(
+                run.business_logic(),
+                "POST",
+                "programs",
+                &Query::new(),
+                Some(&body),
+                &[],
+            )
+            .await?;
+            if let Some(id) = response
+                .json()
+                .and_then(|v| v["id"].as_str().map(str::to_string))
+            {
+                run.track("programs", &id);
+            }
+            let what = match bad_duration {
+                Some(d) => format!("a programme lasting {d:?}"),
+                None => format!(
+                    "a programme starting {bad_start:?} (JavaScript's toISOString() writes \
+                     milliseconds, and a VTN that takes them hands every reader a value it may \
+                     refuse)"
+                ),
+            };
+            expect(
+                response.status.as_u16() == 400,
+                format!("{what} answered {}, not 400", response.status),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 async fn program_name_lookup(run: &Runner) -> Outcome {
     check!({
         let name = unique("lookup");
@@ -2852,6 +3374,41 @@ async fn unauthorized_names_the_scheme(run: &Runner) -> Outcome {
         expect(
             response.header("www-authenticate").is_some(),
             "the 401 carried no WWW-Authenticate header".to_string(),
+        )
+    })
+}
+
+/// A token the VTN does not accept is answered as RFC 6750 §3 says: `401`, and a challenge naming
+/// `invalid_token`, so a client fetches a new token rather than retrying the old one.
+async fn invalid_token_is_named(run: &Runner) -> Outcome {
+    check!({
+        let client = run.anonymous().map_err(transport)?;
+        let response = attempt(
+            &client,
+            "GET",
+            "programs",
+            &Query::new(),
+            None,
+            &[(
+                "authorization".to_string(),
+                "Bearer oadr-conformance-not-a-token".to_string(),
+            )],
+        )
+        .await?;
+        expect(
+            response.status.as_u16() == 401,
+            format!(
+                "a made-up bearer token answered {}, not 401",
+                response.status
+            ),
+        )?;
+        let challenge = response.header("www-authenticate").unwrap_or_default();
+        expect(
+            challenge.contains("invalid_token"),
+            format!(
+                "the 401 for a made-up token challenged {challenge:?}; RFC 6750 §3 names the \
+                 error, invalid_token, so a client knows the token itself is the problem"
+            ),
         )
     })
 }

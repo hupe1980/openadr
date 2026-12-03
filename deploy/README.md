@@ -6,8 +6,8 @@ Run a local VTN and EMQX broker with Docker Compose.
 $ docker compose -f deploy/compose.yaml up --build
 ```
 
-That gives a VTN on `localhost:3000` with SQLite storage, and EMQX on `localhost:1883` configured to
-ask the VTN two questions.
+This starts a VTN on `localhost:3000` with SQLite storage, and EMQX on `localhost:1883` using the
+VTN for authentication and authorization.
 
 | File | |
 |---|---|
@@ -24,55 +24,50 @@ $ docker run --rm -p 127.0.0.1:3000:3000 ghcr.io/hupe1980/openadr \
 ```
 
 `dev` prints its credentials and the inspector link. Binding `0.0.0.0` inside the container needs
-`--ephemeral`; publishing the port on `127.0.0.1` keeps it yours.
+`--ephemeral`; publishing on `127.0.0.1` keeps the port local.
 
-For an interoperability harness, a VTN with known clients and no bootstrap step:
+A VTN with known clients, for an interoperability harness:
 
 ```console
 $ docker run --rm -p 127.0.0.1:3000:3000 ghcr.io/hupe1980/openadr vtn --listen 0.0.0.0:3000 --ephemeral \
       --client bl-1:bl-secret:bl --client ven-1:ven-secret:ven
-$ openadr conformance --url http://localhost:3000/openadr3/3.1.0 \
+$ openadr conformance --url http://localhost:3000/openadr3/1.1.0 \
       --bl-client bl-1:bl-secret --ven-client ven-1:ven-secret --ven-client-id ven-1
 ```
 
 ## What the broker asks the VTN, and why it has to
 
-Per-VEN topics are only privacy if the broker refuses one VEN a subscription to another's. The
-specification requires the VTN to arrange that and declines to say how `[Notifiers §9.4]`, because
-the VTN is the only party that knows which VEN a `clientID` belongs to.
+The broker must refuse one VEN a subscription to another's topics. The specification requires the
+VTN to arrange that without saying how `[Notifiers §9.4]`; only the VTN knows which VEN a
+`clientID` belongs to.
 
-**Who are you** — `POST /internal/mqtt/auth`. The OpenADR access token arrives as the MQTT
-*password*, which is the convention the binding names `[Notifiers §12.2]`, and the *username* must
-be the caller's own `clientID`. Checked through the same authenticator the REST API uses, so a
-revoked credential stops working on both at the same instant.
+**Authentication** — `POST /internal/mqtt/auth`. The OpenADR access token is the MQTT *password*
+`[Notifiers §12.2]`, and the *username* must be the caller's own `clientID`. It uses the same
+authenticator as the REST API, so a revoked credential stops working on both at once.
 
-**May you subscribe to this** — `POST /internal/mqtt/acl`. A username and a topic and no token,
-because that is all a broker has at subscribe time — so the answer comes from the topic:
-`…/vens/{venID}/…` is yours if that VEN's `clientID` is your username, and a collection-wide topic is
+**Authorization** — `POST /internal/mqtt/acl`. The broker sends a username and a topic, no token.
+`…/vens/{venID}/…` is allowed if that VEN's `clientID` is the username; a collection-wide topic is
 business logic's.
 
-Expose these two to the broker and to nothing else. They are a private contract between the pair,
-not part of the OpenADR surface, which is why they are mounted at the root rather than under the
-base path.
+Expose these two to the broker only. They are not part of the OpenADR API, so they are mounted at
+the root rather than under the base path.
 
 ## The VTN is a client of its own broker
 
-A broker configured this way authenticates *everyone* through the VTN — including the VTN's own
-publisher. Two lines follow from that, and leaving either out produces a fan-out that reconnects for
-ever against `NotAuthorized` with nothing else reporting a problem:
+The broker authenticates *everyone* through the VTN, including the VTN's own publisher. Without
+these two flags the publisher reconnects indefinitely against `NotAuthorized`:
 
 ```
 --mqtt-username=business-logic --mqtt-password=$BL_TOKEN   # a credential the callback accepts
 --mqtt-publisher-client=business-logic                     # the one identity /acl lets publish
 ```
 
-`/internal/mqtt/acl` refuses every publish it has not been told about, because a client that could
-publish could forge a dispatch instruction. `--mqtt-publisher-client` names the single exception,
-and it may publish only under this VTN's own `--mqtt-topic-prefix` — so the same identity on a
-shared broker still cannot reach another deployment's topics.
+`/internal/mqtt/acl` refuses every publish except from `--mqtt-publisher-client`, and that client
+may publish only under this VTN's `--mqtt-topic-prefix`, so it cannot reach another deployment's
+topics on a shared broker.
 
-If your broker authenticates the VTN some other way — its own user database, or mutual TLS — leave
-that flag off and the blanket refusal stands.
+If your broker authenticates the VTN another way (its own user database, or mutual TLS), omit that
+flag and all publishes are refused.
 
 ## Test broker authorization
 

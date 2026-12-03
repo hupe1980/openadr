@@ -1,302 +1,251 @@
 +++
 title = "Reading the specification"
-description = "Every place the OpenADR 3.1 specification is ambiguous or self-contradictory, what this implementation chose, and why — plus its optional additions."
+description = "Where the OpenADR 3 specification is ambiguous or self-contradictory, what this implementation chose, and its optional additions."
 weight = 120
 +++
 
-Every place where the OpenADR 3.1 specification is ambiguous, self-contradictory, or where this
-implementation deliberately departs from it. Each entry says what the source material does, what we
-do, and why.
+Where the OpenADR 3 specification, release 1.1.0, is ambiguous or self-contradictory, and where this
+implementation departs from it. Each entry gives the source, our choice, and the reason. For a VTN
+built on this crate, these are the places where behaviour is a choice rather than a requirement.
 
-If you are integrating against a VTN built on this crate, this is the page that tells you where its
-behaviour is a choice rather than a requirement.
+How the crate handles each 1.1.0 Changelog item is in the [specification coverage](@/docs/spec-coverage.md).
 
-Sources are the [public mirror](https://github.com/grid-coordination/openadr3-specification) of the
-specification: `openadr3.yaml` (the OpenAPI document, normative), `Definition.md` and
-`User_Guide.md`. The wire model tracks **3.1.0**, the released
-version; where the 3.1.1 development copy corrects 3.1.0 rather than changing it, that is noted
-below and both shapes are accepted.
+Sources are the OpenADR Alliance's release package for **OpenADR 3 release 1.1.0** (2026-12-01):
+the OpenAPI document (`spec/openadr3-v1.1.0.yaml`, normative), the Definition
+(`Definition-v1.1.0.adoc`), the User Guide and the Changelog, pinned by SHA-256 in `spec.lock`.
+Citations read `[CL API-NN]` for a Changelog entry, `[Def §Heading]` for a Definition section and
+`[UG §N]` for the User Guide. The wire model implements 1.1.0 only; there is no 3.1.0 mode.
 
 ---
 
 ## Contradictions in the source
 
-### `ven` and `resource` responses have two conflicting `objectType` values
-
-`openadr3.yaml` composes the `ven` response as `allOf: [objectMetadata, BlVenRequest]`.
-`objectMetadata.objectType` is the `objectTypes` enumeration, whose VEN member is `VEN`;
-`BlVenRequest.objectType` is enumerated as `BL_VEN_REQUEST`. A response cannot be both. `resource`
-has the same defect.
-
-**We emit `VEN` and `RESOURCE`.** That is what the notification discriminator needs — a subscriber
-receiving `{"objectType": "BL_VEN_REQUEST"}` could not match it against the `objectTypes` union — and
-it is what every implementation in the field does.
-
 ### `reportDescriptor.startInterval` means two different things
 
-User Guide §7.5 works the same field two ways.
+User Guide §7.5 uses the field two ways:
 
-*"Report on a subset of intervals"* (`startInterval = 1`, `numIntervals = 3`) shows a report covering
-intervals 1–3, i.e. `startInterval` is the **first covered** interval.
+- *"Report on a subset of intervals"* (`startInterval = 1`, `numIntervals = 3`) covers intervals
+  1–3: `startInterval` is the **first covered** interval.
+- *"Report on a subset of intervals at a regular period"* (`startInterval = 1`, `numIntervals = 2`,
+  `frequency = 2`, `repeat = 3`) has report 1 cover intervals 0–1, generated at the end of interval
+  1: `startInterval` is the **generation point**, with `numIntervals` counted backwards because
+  `historical` defaults to true. The rolling-forecast example agrees.
 
-*"Report on a subset of intervals at a regular period"* (`startInterval = 1`, `numIntervals = 2`,
-`frequency = 2`, `repeat = 3`) shows report 1 covering intervals 0–1 and generated at the end of
-interval 1 — i.e. `startInterval` is the **generation point**, with `numIntervals` counted backwards
-from it because `historical` defaults to true. The rolling-forecast example agrees with this reading.
-
-**We implement the generation-point reading**, which is the one that makes both fully-specified
-examples work. The subset example — `startInterval = 1`, `numIntervals = 3` — therefore covers
-intervals 0–1 here rather than 1–3, and it is the example that states neither `frequency` nor
-`repeat`.
+**We implement the generation-point reading**, which makes both fully-specified examples work. The
+subset example, which states neither `frequency` nor `repeat`, therefore covers intervals 0–1 here
+rather than 1–3.
 
 ### And `-1` points at a different end depending on direction
 
 `startInterval = -1` is documented as "end of last interval". For a historical report that is the
-last interval, and it is what we do. For a forecast — `historical = false`, where `numIntervals` runs
-*forwards* — the last interval is the wrong end: §7.5's own *"Forecast reporting"* example is all
-defaults but `historical = false`, and its diagram shows the report covering **all four** intervals
-and generated at the beginning of the first.
+last interval. For a forecast (`historical = false`, `numIntervals` running forwards), §7.5's
+*"Forecast reporting"* example — all defaults but `historical = false` — shows the report covering
+**all four** intervals, generated at the beginning of the first.
 
 **We read `-1` as the far end in the direction of travel**: the last interval when reporting
-backwards, the first when reporting forwards. Read literally in both directions, that example would
-produce a report covering the last interval only.
+backwards, the first when reporting forwards. A literal reading would make that example cover only
+the last interval.
 
 ### When a forecast is generated
 
-§7.5's rolling-report timeline draws "generate report N" at the *end* of the range each report
-covers, in both directions. §8.7 and §8.8 — the two complete worked forecast scenarios — say the
-opposite: *"startInterval = 0 indicates that a report should be generated when the first interval
-has begun (see historical = False)"*. §7.5's own forecast diagram agrees with §8.7.
+§7.5's rolling-report timeline draws "generate report N" at the *end* of each covered range, in both
+directions. §8.7 and §8.8, the two complete forecast scenarios, say *"startInterval = 0 indicates
+that a report should be generated when the first interval has begun (see historical = False)"*, and
+§7.5's own forecast diagram agrees.
 
 **We follow the prose.** A report is due at the boundary of the interval `startInterval` anchors on:
-its **end** when reporting backwards, its **start** when reporting forwards. A forty-eight-hour
-capability forecast delivered at the end of the forty-eight hours it forecasts is a historical
-record, and §8.7 exists to describe a deployment that wanted a forecast.
+its **end** when reporting backwards, its **start** when reporting forwards. A forecast delivered at
+the end of the period it forecasts would be a historical record.
 
 ### An event may imply intervals it does not list
 
-An event with no `intervals` array, an `intervalPeriod` carrying a start and a duration, and one or
-more `reportDescriptors` has an **implied** interval structure: one interval of that duration,
-repeating from that start `[UG §7.3, §8.7, §8.8]`. The count is not in the event — a descriptor's
-`numIntervals` supplies it — which is how a forty-eight-hour forecast is requested without
-forty-eight empty intervals in the body.
+An event with no `intervals` array, an `intervalPeriod` with a start and a duration, and one or more
+`reportDescriptors` has an **implied** interval structure: one interval of that duration, repeating
+from that start `[UG §7.3, §8.7, §8.8]`. A descriptor's `numIntervals` supplies the count, so a
+forty-eight-hour forecast needs no forty-eight empty intervals.
 
 **We resolve it.** Such an event is `active` from its `intervalPeriod.start` and, unless
 `event.duration` says otherwise, never ends. Its intervals carry no payloads, so they place nothing
-on a VEN's timeline — and neither do the explicit `payloads: []` intervals of the other report-only
-form. Priority resolves conflicting *instructions*, and a report request is not one; letting a
-`priority: 0` report request win its window against a real curtailment would silence the
-curtailment.
+on a VEN's timeline — nor do the explicit `payloads: []` intervals of the other report-only form.
+Priority resolves conflicting *instructions*; a report request is not one, and a `priority: 0`
+report request must not silence a real curtailment.
 
 The specification leaves the interval ids of an implied structure to the VEN, so a report against
 one quotes the VEN's own.
 
 ### A report covering sub-intervals quotes the parent interval's id
 
-3.1 added a compact form for serial data: a scalar payload carrying several values subdivides its
-interval, so three prices in a `PT3H` interval are three hourly sub-intervals `[UG §7.3]`. Report
-intervals quote the **event's** interval ids so the VTN can correlate them `[UG §7.5]` — and the
-compact form gives sub-intervals no ids of their own.
+A scalar payload carrying several values subdivides its interval, so three prices in a `PT3H`
+interval are three hourly sub-intervals `[UG §7.3]`. Report intervals quote the **event's** interval
+ids `[UG §7.5]`, and sub-intervals have no ids of their own.
 
 **We quote the parent's id, once per sub-interval.** A report covering three sub-intervals of
-interval `0` carries three intervals, all with `id: 0`, in time order. There is no other id to
-quote: inventing one would be a number the event never mentioned, and collapsing the three into one
-would lose the timing the report exists to carry. `ReportResource.intervalPeriod` and each interval's
-own period say which sub-interval each reading belongs to.
+interval `0` carries three intervals, all with `id: 0`, in time order. `ReportResource.intervalPeriod`
+and each interval's own period say which sub-interval each reading belongs to.
 
-If a program requires distinguishable ids, an event can simply declare the sub-intervals explicitly
-instead of using the compact form; the two are otherwise equivalent.
+A program that needs distinguishable ids can declare the sub-intervals explicitly instead; the two
+forms are otherwise equivalent.
 
-### The resource request bodies changed between 3.1.0 and 3.1.1
+### Releases are not backwards compatible
 
-3.1.0 requires `clientID` on `BL_RESOURCE_REQUEST` and `venID` on `VEN_RESOURCE_REQUEST`. 3.1.1
-removes both, because `venID` already determines the client, and a VEN's own resources belong to
-whichever VEN its token identifies — so the fields could only restate what the VTN already knows, or
-contradict it.
+3.1.0 was not backwards compatible with 3.0.1, and 1.1.0 changes the request bodies (one
+`venRequest` and one `resourceRequest`, split programme payload descriptors) and the targeting rule
+again.
 
-**Both fields are optional here**, so a 3.1.0 peer's body parses unchanged. Ownership is derived
-from `venID` and from the token regardless. A `VEN_RESOURCE_REQUEST` naming a *different* VEN is
-refused rather than silently redirected.
-
-Resource responses follow 3.1.1 and omit `clientID`. A strict 3.1.0 reader expects the field
-because 3.1.0 derives its response from `BL_RESOURCE_REQUEST`. Use `venID` to identify the
-owning VEN.
-
-### Versioning does not follow the semantic versioning it claims
-
-The Definition's Revision chapter states that OpenADR follows semantic versioning. 3.1.0 is not
-backwards compatible with 3.0.1 — endpoints, request bodies and query parameters all changed — and
-the 3.1.0 changelog says so outright.
-
-**We track 3.1 only.** Carrying 3.0 in the same model would mean two shapes for `targets`, two
-locations for `/resources`, and flat programme fields alongside `attributes`. Profile deviations are
-handled by adapters at the edge (`model::adapt`), not by weakening the model.
+**We implement 1.1.0 only.** There is no adapter or compatibility mode for a 3.1.0 peer. Profile
+deviations are handled by adapters at the edge (`model::adapt`), not by weakening the model.
 
 ---
 
+### Errata in the 1.1.0 package, and what this crate does meanwhile
+
+Reported to the OpenADR Alliance.
+
+- **`resource.clientID` is optional in the YAML**, while the Changelog (API-02, DEF-04) says the VTN
+  writes it. This VTN always writes it; the client reads it as optional.
+- **Cancellation has two spellings**: the Changelog (API-07) says a `0001-01-01T00:00:00Z` start
+  "with no duration", the User Guide says that start with `PT0S`. Both cancel here: `core` expands
+  the first to nothing, and the second is a zero-length window that is never in force. API-07's
+  "Before" line also cites a `0000-00-00` that 3.1.0 never had.
+- **`/auth/token`'s `401`** is declared with the `problem` schema, while the `authError` text says
+  `invalid_client` is a `401`. This VTN answers a refused grant `400` with an `authError` body, as
+  the path declares; the client accepts either status and decodes the body (`TokenRefused`).
+- **`mqttUploadRequest.operation`** offers `PUT` and `DELETE` for a `reportRequest` that names no
+  report. The upload ingest files a `POST` and drops the others, counted and logged.
+- **The User Guide's "Ad hoc Report" example** puts `conditions` on a report descriptor without a
+  `readingType`, leaving open whether the change is in a summed or a direct reading. This VTN refuses
+  such a descriptor with a `400` naming it; add the `readingType` the deployment means.
+- **Subscription `nestedTargets`** has a schema and no rule. It is stored and returned; delivery
+  filters on the subscription's `targets` only.
+- **ESP-2 and ESP-3** name no algorithm, format or key distribution, so nothing is built for them.
+  ESP-1 is mutual TLS, which `openadr vtn --tls-client-ca` offers.
+- **"3.1.1"**, 1.1.0's draft name, survives in the Definition, the User Guide and the YAML's `Link`
+  example. This crate says 1.1.0 everywhere.
+
 ## Deliberate departures
-
-### Business logic may delete reports but not create them
-
-The specification says only VENs write reports (`write_reports`: *"only VENs can write to
-reports"*). Taken literally, a report becomes unreachable once its VEN's credentials are revoked:
-nobody can delete it through the API.
-
-**We let business logic read and delete reports, but not create or update them.** A VEN still writes
-only its own. This is the smallest deviation that keeps the data manageable, and it is narrower than
-the alternative some implementations chose (splitting `write_reports` into two non-standard scopes).
 
 ### One VEN object per `clientID`
 
-The specification does not state a cardinality. But `VEN_VEN_REQUEST` carries no identity — the VTN
-must infer the VEN from the token — so a second VEN object for the same client makes `PUT /vens/{id}`
-and VEN-written resource creation ambiguous.
+The specification states no cardinality. But neither a VEN's `venRequest` nor its `resourceRequest`
+carries an identity — the VTN infers both from the token — so a second VEN object for the same
+client makes `PUT /vens/{id}` and VEN-written resource creation ambiguous.
 
-**We enforce one VEN per client**, returning `409` on the second. An aggregator representing many
-sites uses one VEN with many resources, or one credential per VEN.
+**We enforce one VEN per client**, returning `409` on the second. An aggregator uses one VEN with
+many resources, or one credential per VEN.
 
 ### A hidden object reads as `404`, not `403`
 
-The specification says a read that does not match returns an empty set, and is silent about
-single-object reads.
+The specification says a non-matching read returns an empty set, and is silent about single-object
+reads.
 
-**We return `404`.** A `403` would confirm that the object exists, which is exactly what targeting
-is meant to conceal. The same reasoning applies to VEN-scoped notifier topics: asking for another
-VEN's topics gives `404`, so ids cannot be enumerated.
-
-### Reading one object by id does not require naming targets
-
-`GET /events/{eventID}` carries the `read_targets` scope, and the Definition's Object Privacy chapter
-describes target matching in terms of "a VEN request to read a program or event object that has
-targets" without distinguishing a list from a single fetch.
-
-**We require the grant but not the query parameter.** The id *is* the request. The reader's grant is
-still intersected with the object's targets, so guessing ids reveals nothing it was not entitled to,
-and target hiding still applies to the response. Requiring the parameter as well would mean a VEN
-that followed a link from a notification could not fetch the object the notification named.
-
-### `GET /notifiers` is readable by any authenticated client
-
-The OpenAPI document marks it `read_all`, which is business logic's scope. But `/notifiers` is how a
-client learns the broker URI and how to authenticate to it, and 3.1's VEN-scoped topics exist for
-VENs — so a VEN that cannot read `/notifiers` can never use the feature that was added for it.
-
-**Any authenticated reader may call it.** It carries no object data. Every *topic* endpoint keeps
-the document's scope exactly, including the programme-scoped ones, which stay business logic's
-because the topics they name are collection-wide: subscribing to one yields every event of that
-programme with its full target set. A VEN reads its own under `mqtt/topics/vens/{venID}/…`.
-
-This is the **only** scope departure, and it is enforced as such: `cargo xtask check-paths` drives
-the VTN's real router with a business-logic credential and then with a VEN's, compares both answers
-against the document's `security` blocks, and fails on any difference it has not been told about by
-name.
+**We return `404`**, because a `403` would confirm the object exists. VEN-scoped notifier topics
+work the same way: asking for another VEN's topics gives `404`, so ids cannot be enumerated.
 
 ### A no-op `PUT` does not bump `modificationDateTime`
 
-The specification does not say. Bumping it on every `PUT` would wake every subscriber whenever a
-client re-sent an unchanged object, which is a common idempotent-write pattern.
+The specification does not say. Bumping on every `PUT` would wake every subscriber whenever a client
+re-sent an unchanged object.
 
-**We bump it only when the content actually changed.** If a conformance suite requires the opposite,
-this is one comparison in the storage layer.
+**We bump it only when the content changed.** The stamp then strictly advances — by a second past
+the previous one if the clock has not moved on, since the wire carries whole seconds.
 
 ### Error bodies are `application/problem+json`
 
 `openadr3.yaml` declares every error response as `application/json` carrying the `problem` schema.
-RFC 9457 §3 defines `application/problem+json` for exactly that body, and so do the Zalando API
-guidelines the `problem` shape comes from.
+RFC 9457 §3 defines `application/problem+json` for that body, as do the Zalando API guidelines the
+`problem` shape comes from.
 
-**We send `application/problem+json`.** The body is byte-identical either way, so a client that
-parses JSON is unaffected; one generated from the document's own schema and configured to refuse an
-unlisted media type would be. `openadr conformance` reports which type a peer uses as an
-**extension** check — information rather than non-conformance, because the document's reading is
-defensible too.
+**We send `application/problem+json`.** The body is identical either way; only a client configured to
+refuse an unlisted media type is affected. `openadr conformance` reports which type a peer uses as an
+**extension** check — information, not non-conformance.
 
 ### An event whose intervals cannot be resolved is rejected
 
 The specification places content validation on the client and says a VTN "may" ignore unknown
-content. An interval with no start and nothing to inherit one from, however, cannot be placed in
-time by any VEN — and neither can one with no duration whose successor does not say when it begins.
+content. But an interval with no start and nothing to inherit one from cannot be placed in time by
+any VEN — nor can one with no duration whose successor does not say when it begins.
 
-**We return `400`.** Catching it at the boundary turns a silent field failure into an error the
-publisher sees immediately.
+**We return `400`**, so the publisher sees the error instead of a silent field failure.
 
 ### A target may not contain a comma
 
 `[API target]` is `string`, `minLength: 1`, `maxLength: 128` — a comma is legal. This VTN refuses
 one, with a `400` naming the field.
 
-The reason is the leniency in [Additions](#additions-all-optional): `?targets=a,b` is accepted as two
-targets, because both forms occur in the field. A target carrying a comma would then be *one* value
-written onto an object and *two* filter terms asked for — and targets are the key of the whole
-object-privacy model, so a VEN granted `zone-a,north` and asking for it would match nothing.
+`?targets=a,b` is accepted as two targets (see [Additions](#additions-all-optional)), so a target
+containing a comma would be one value on an object but two filter terms in a query: a VEN granted
+`zone-a,north` and asking for it would match nothing. Other names (`venName`, `resourceName`,
+`clientName`, `programName`) are unaffected, because none travels in a list parameter.
 
-Both readings are defensible; holding them in different layers is not. Every other name —
-`venName`, `resourceName`, `clientName`, `programName` — is unaffected, because none travels in a
-list parameter.
+### A VEN's `?targets=` matches only targets it can see
+
+`[Def §Targeted Objects]` has a VEN's `?targets=` select by stored targets, then hide the targets the
+VEN was not granted. Read that way, a VEN granted `A` asking `?targets=B` receives an event targeted
+`["A", "B"]`, trimmed to `["A"]` — and has learned that `B` is on it.
+
+**For a VEN, `?targets=` matches only targets the VEN can see**: a granted `targets` string, or a
+string of a wholly granted `nestedTargets` list. Business logic's `?targets=` matches the stored set
+as written. Reported to the Alliance as an erratum. `openadr conformance` checks it at
+*recommended* severity, since the text as written permits the probe.
 
 ### An event whose durations run backwards is rejected
 
-The `duration` pattern is `^(-?)P…`, so `-PT1H` is well formed. Nothing OpenADR uses a duration for
-has a backwards reading: an interval would end before it began, an event would stop before it
-started. The minus is an artefact of a general ISO 8601 grammar.
+The `duration` pattern is `^(-?)P…`, so `-PT1H` is well formed, but no OpenADR duration has a
+backwards reading.
 
-**We return `400`, naming the field.** Stored instead, such an event is inert — its active window
-ends before it begins, so `?active=true` never returns it and no VEN ever sees it. The wire model
-still *parses* one, and `Duration::is_negative` reports it, because a client reading somebody else's
-VTN has to be able to say what it received.
+**We return `400`, naming the field.** The wire model still *parses* one, and
+`Duration::is_negative` reports it, so a client reading another VTN can say what it received.
 
 ---
 
 ## Additions, all optional
 
-None of these change a specified shape, and a client that ignores them sees a conformant VTN.
+None of these change a specified shape; a client that ignores them sees a conformant VTN.
 
 | Addition | Why |
 |---|---|
 | `ETag` / `If-None-Match` on every `GET` | OpenADR has no delta sync; every deployment polls. Plain HTTP, invisible to clients that ignore it. |
-| `GET /programs?programName=` | Finding one tariff among hundreds otherwise means paging the whole collection. `openadr3.yaml` declares no such parameter, so `GET /openapi.json` marks it as an extension. |
-| `targets=a,b` as well as `targets=a&targets=b` | Both forms occur in the field. It costs one character, and the cost is [paid at the edge](#a-target-may-not-contain-a-comma) rather than left to whichever layer reads the value first. |
-| Private-address check on webhook callbacks | The security chapter requires the HTTPS check and describes the server-side request forgery risk without mandating a check. This is the other half of that advice. |
-| `problem.type` as a dereferenceable URI | The schema allows any URI; `about:blank` helps nobody. Each one resolves to [its entry](@/docs/problems.md). |
-| `problem.instance` and `X-Request-Id` | The same id on both, so a client quoting one is quoting the other and an operator can find the request in the log. An id supplied by a proxy is kept. |
+| `targets=a,b` as well as `targets=a&targets=b` | Both forms occur in the field. The cost is [paid at the edge](#a-target-may-not-contain-a-comma). |
+| Private-address check on webhook callbacks | The security chapter requires the HTTPS check and describes the server-side request forgery risk without mandating a check. |
+| `problem.type` as a dereferenceable URI | The schema allows any URI. Each one resolves to [its entry](@/docs/problems.md). |
+| `problem.instance` and `X-Request-Id` | The same id on both, so an operator can find the request in the log. An id supplied by a proxy is kept. |
 | gzip and brotli response compression | "Support for a given compression format is optional for VTNs, although gzip is encouraged." |
-| A request body size limit and a request timeout | The security chapter delegates rate limiting to an API gateway. Not every deployment has one. |
+| A request body size limit and a request timeout | The security chapter delegates rate limiting to an API gateway, which not every deployment has. |
 | `X-OpenADR-Signature` on webhook deliveries | The security chapter recommends HMAC-signing payloads but defines no header. Ours is `v1=<hex>`: HMAC-SHA256 over `v1.<unix seconds>.<body>`, the instant in `X-OpenADR-Timestamp`. |
-| `X-OpenADR-Attempt` on webhook deliveries | The dispatcher's durable attempt count, so a receiver can recognise a retry and stay idempotent. |
+| `X-OpenADR-Attempt` on webhook deliveries | The dispatcher's durable attempt count, so a receiver can recognise a retry. |
 | `POST /auth/token` | Optional in the specification, and `501` unless the VTN is configured to issue tokens. With `internal-auth` it is a real client-credentials grant. |
-| `GET /health` | Not a specification endpoint, and outside the API's base path. Reports storage reachability and the notification backlog — pending, abandoned, and the age of the oldest undelivered entry. A subscriber that has stopped answering is otherwise invisible. |
+| `GET /health` | Outside the API's base path. Reports storage reachability and the notification backlog — pending, abandoned, and the age of the oldest undelivered entry. |
 | `GET /metrics` | Prometheus exposition, outside the base path. Request rate and latency by matched route, delivery outcomes by channel, and the outbox gauges. |
-| `GET /admin/outbox`, `POST /admin/outbox/retry` | Outside the base path, business logic's. `dead: 4` from `/health` is a number to alert on; these are what an operator acts on it with. Neither returns a notification body or a subscriber's `bearerToken`. |
-| `POST /internal/mqtt/auth`, `/internal/mqtt/acl` | Outside the base path, and a private contract between this VTN and its broker rather than an API. The specification requires the VTN to stop one VEN subscribing to another's topics and declares the mechanism out of scope; this is the mechanism, in the shape EMQX and `mosquitto-go-auth` already call. |
-| `GET /notifiers/mqtt/topics/vens/{venID}/reports` and `…/subscriptions` | 3.1.0 defines VEN-scoped topic endpoints for events, programmes and resources, and none for reports or subscriptions — but those are owned objects, so each notification goes to exactly one VEN, and the fan-out publishes to per-VEN topics for them too. Without these two endpoints a client had no way to discover a topic the VTN was publishing to. |
+| `GET /admin/outbox`, `POST /admin/outbox/retry` | Outside the base path, business logic's. How an operator acts on `dead: 4` from `/health`. Neither returns a notification body or a subscriber's `bearerToken`. |
+| `POST /internal/mqtt/auth`, `/internal/mqtt/acl` | Outside the base path; a private contract between this VTN and its broker. The specification requires the VTN to stop one VEN subscribing to another's topics and leaves the mechanism out of scope; this is the mechanism, in the shape EMQX and `mosquitto-go-auth` call. |
+| `GET /notifiers/mqtt/topics/vens/{venID}/reports` and `…/subscriptions` | 1.1.0 defines VEN-scoped topic endpoints for events, programmes and resources only. Reports and subscriptions are owned objects, published to per-VEN topics too; these endpoints make those topics discoverable. |
 
 ---
 
 ## Things the specification leaves to the implementation
 
-Recorded here because the choices are load-bearing.
-
 **Identifier format.** `objectID` is `^[a-zA-Z0-9_-]{1,128}$`. We additionally refuse `null`,
 `undefined`, `.` and `..`, which would be ambiguous in a path or in JSON.
 
-**Ordering.** Unspecified. Every collection is returned oldest-first with the object id as a
-tie-breaker. Offset pagination without an order returns non-repeatable pages; creation order also
-means an append-only collection never reshuffles the pages a client has already walked. The order
-holds to the nanosecond, including for objects created within the same second.
+**Ordering.** Every collection is returned oldest-first with the object id as a tie-breaker, so pages
+are repeatable and an append-only collection never reshuffles pages already walked. Timestamps are
+whole seconds; objects created in the same second are ordered by id, which the VTN assigns in
+sequence.
 
 **Filtering and pagination.** Every filter — targets, object privacy, `?active=` — is applied inside
-the query, before the page is cut. Filtering a page after cutting it returns short pages, and a
-client that treats a short page as the end of a collection would silently miss records it is
-entitled to.
+the query, before the page is cut, so pages are never short because of filtering.
 
-**What `?targets=` means.** "Targeting criteria can be used to filter responses to include only
-those objects that include target terms found in the query", and filters are additive
-(§Response Filtering). So a request naming a target returns **only** objects carrying one of the
-named targets — an untargeted object is not gated by targeting, but it does not carry the term
-either, so it does not match. Untargeted objects are reached by naming no target at all. On `/vens`
-and `/resources` the parameter is *only* a filter: those collections are gated by ownership, and
-§Object Privacy says target hiding is deliberately not performed on them, so a VEN reads its own
-objects with their full targets and without naming any.
+**What `?targets=` means.** It only narrows; what a VEN may see is decided by its grant
+`[Def §Targeted Objects]`. Filters are additive (§Response Filtering), so a request naming a target
+returns **only** objects carrying one of the named targets; untargeted objects are reached by naming
+no target. For a VEN the match is on the targets it can see (see
+[the departure above](#a-ven-s-targets-matches-only-targets-it-can-see)). On `/vens` and
+`/resources` the parameter is *only* a filter: those collections are gated by ownership, and
+§Object Privacy says target hiding is not performed on them, so a VEN reads its own objects with
+their full targets.
+
+**A subscription's `nestedTargets`.** A subscription's `targets` filter its notifications as a
+query's would. Its `nestedTargets` are stored and returned but not filtered on.
 
 <a id="numeric-precision"></a>
 **Numeric precision.** Send prices, capacities and curve coordinates as JSON numbers. For example,
@@ -304,81 +253,75 @@ objects with their full targets and without naming any.
 one `x` and one `y`. Use signed 64-bit values for integer payloads. A top-level quoted
 `"7.56"` is a string payload.
 
-Fractional values cross as binary64, as most peers parse them, and the crate is exact or it
-refuses. A value binary64 does not carry exactly (more than about 15 significant digits, such as
-`9007199254740.993`) fails to serialize, naming the value. A number read becomes the shortest decimal
-that rounds to the peer's binary64, so `0.1` stays `0.1` and everything read writes back unchanged.
-Digits a peer sends beyond binary64 are lost in its own parse and cannot be detected. The rule is
-the same when Cargo enables `serde_json/arbitrary_precision` through another dependency, such as
-`cls-eedi`. Arithmetic on the decoded value uses `Decimal`. In arbitrary-precision mode
-serde_json reserves the singleton object with the key `$serde_json::private::Number` for its own
-number representation. Avoid this spelling in extensions.
+Fractional values cross as binary64; the crate is exact or it refuses. A value binary64 does not
+carry exactly (more than about 15 significant digits, such as `9007199254740.993`) fails to
+serialize, naming the value. A number read becomes the shortest decimal that rounds to the peer's
+binary64, so `0.1` stays `0.1` and everything read writes back unchanged. Digits a peer sends beyond
+binary64 are lost in its own parse and cannot be detected. The rule is the same when Cargo enables
+`serde_json/arbitrary_precision` through another dependency, such as `cls-eedi`. Arithmetic on the
+decoded value uses `Decimal`. In arbitrary-precision mode serde_json reserves the singleton object
+with the key `$serde_json::private::Number`; avoid this spelling in extensions.
 
-**MQTT topic names.** The specification defines the *endpoints* that publish topic names, not the
-names themselves. Ours are `{prefix}/{collection}/{operation}`, with
+**MQTT topic names.** The specification defines the endpoints that publish topic names, not the
+names. Ours are `{prefix}/{collection}/{operation}`, with
 `{prefix}/{collection}/vens/{venID}/{operation}` for the VEN-scoped forms. The prefix is configurable
 so one broker can serve several VTNs.
 
 **Broker access control.** The specification says a VTN "MUST" enforce topic access "by any means
-necessary" and declares the mechanism out of scope. Publishing a private per-VEN copy is only half
-the job; the broker must also refuse cross-VEN subscriptions. The VTN answers the broker's
-authorization callbacks at `POST /internal/mqtt/auth` and `/internal/mqtt/acl`, in the shape EMQX
-and `mosquitto-go-auth` call; pointing the broker at them is deployment configuration.
+necessary" and leaves the mechanism out of scope. The broker must refuse cross-VEN subscriptions;
+the VTN answers its authorization callbacks at `POST /internal/mqtt/auth` and `/internal/mqtt/acl`,
+in the shape EMQX and `mosquitto-go-auth` call. Pointing the broker at them is deployment
+configuration.
 
 **Which objects a VEN's private topic carries.** `program` and `event` copies are filtered by
-targeting and carry only that VEN's own targets. `ven`, `resource`, `report` and `subscription` are
-filtered by *ownership* instead: a report carries no targets at all, so evaluating the targeting
-rule on it would admit every VEN.
+targeting and carry only that VEN's own targets — `targets` trimmed to its grant, and only the
+`nestedTargets` lists it holds entirely. `ven`, `resource`, `report` and `subscription` are
+filtered by *ownership*: a report carries no targets, so the targeting rule would admit every VEN.
 
 **Webhook retry and abandonment.** The specification asks a VTN to "retry to some degree, but not
-constantly and not forever", to back off, and to mark a persistently unreachable endpoint broken. The
-numbers are ours and all configurable: eight attempts, exponential backoff from two seconds capped at
-five minutes, and a `4xx` other than `408` or `429` never retried at all, because the receiver is
-saying "not this, ever" rather than "not now". An entry that exhausts its attempts is *abandoned*,
-not deleted — it stays queryable and is counted by `GET /health`, since a notification that was
-never delivered is exactly the thing an operator needs to be able to find.
+constantly and not forever", to back off, and to mark a persistently unreachable endpoint broken.
+Our defaults, all configurable: eight attempts, exponential backoff from two seconds capped at five
+minutes, and a `4xx` other than `408` or `429` never retried. An entry that exhausts its attempts is
+*abandoned*, not deleted: it stays queryable and is counted by `GET /health`.
 
-**When the recipients of a notification are decided.** At write time, inside the transaction, not
-when the delivery is attempted. A subscription created a moment after an event is therefore not told
-about that event — which matches the specification's framing, where the subscription's conditions
-are evaluated when the operation happens. Deferring the fan-out to delivery time would make the write
-cheaper but would let a subscription receive notifications for changes that predate it.
+**When the recipients of a notification are decided.** At write time, inside the transaction. A
+subscription created after an event is not told about that event, matching the specification's
+framing that conditions are evaluated when the operation happens.
 
 **Notifications are queued, not delivered inline.** A write records one row per entitled recipient
-in the same transaction as the object itself, and returns; a dispatcher delivers afterwards. So a
-notification can arrive slightly after the response that caused it, and it survives a VTN restart in
-between. A change that is refused announces nothing, and a change that is accepted is always
-announced eventually — including the objects a cascade removes, so deleting a programme announces
-the events and reports that went with it rather than only itself.
+in the same transaction as the object, and a dispatcher delivers afterwards. A notification can
+arrive slightly after the response that caused it, and survives a VTN restart. A refused change
+announces nothing; an accepted change is always announced eventually — including objects a cascade
+removes, so deleting a programme announces its events and reports too.
 
-**Delivery is at least once.** A dispatcher can deliver and then die before recording that it did, in
-which case the entry is delivered again. Every notification carries the object's identity and its
-`modificationDateTime`, so a receiver that cares can recognise a repeat; `X-OpenADR-Attempt` says
-which try this is. Exactly-once would need a two-phase commit with the receiver, which the protocol
-does not offer.
+**Delivery is at least once.** A dispatcher can deliver and die before recording it, so an entry may
+be delivered again. Every notification carries the object's identity and its
+`modificationDateTime`, so a receiver can recognise a repeat; `X-OpenADR-Attempt` says which try
+this is.
 
 **Callback address checks.** Refused: plain HTTP, and any host that is or resolves to a loopback,
 private, link-local, carrier-grade-NAT, multicast, reserved, IPv6 unique-local, IPv4-mapped-IPv6, NAT64 or `localhost` address. The
 URL as written is checked when the subscription is created and again before each delivery; what a
-*name* resolves to is checked inside the HTTP client's own resolver, so the answer that is inspected
-is the answer the socket is opened against. A subscription is not created at all until its endpoint
-answers the echo challenge.
+*name* resolves to is checked inside the HTTP client's own resolver, so the inspected answer is the
+one the socket connects to. A subscription is not created until its endpoint answers the echo
+challenge.
 
 **`GET /notifiers` reports what this VTN can actually deliver.** The specification expects
-`WEBHOOK: true` from a conformant VTN, and a VTN started without a webhook transport reports
-`false`. It is the smaller lie: the binding key exists so that a client *can* be told, and reporting
-`true` would have a subscriber create a subscription, receive nothing, and have no way to find out
-why. The same VTN answers `501` to `POST /subscriptions`, which is the only moment the subscriber is
-listening. Configure a transport and both become `true` and `201`.
+`WEBHOOK: true` from a conformant VTN; a VTN started without a webhook transport reports `false`, so
+a subscriber is not left waiting for notifications that never come. The same VTN answers `501` to
+`POST /subscriptions`. Configure a transport and both become `true` and `201`.
 
-**Payload validation strictness.** The Definitions say content validation is the client's business
-and private payload types are legal. We default to `warn`: unknown types pass silently, known types
+**Payload validation strictness.** The Definitions make content validation the client's business
+and allow private payload types. We default to `warn`: unknown types pass silently, known types
 that contradict their enumeration are logged. `strict` and `off` are configurable.
 
 **Token issuance.** `POST /auth/token` is optional. A VTN configured to delegate answers `501` and
 points at `GET /auth/server`. One configured with `internal-auth` runs the client-credentials grant
-itself: secrets are stored Argon2id-hashed, an unknown `client_id` costs the same as a known one so
-response time does not enumerate clients, a client may ask for fewer scopes than it holds but never
-for more, and errors are RFC 6749 `authError` bodies with a `400` — including `invalid_client`,
-because §5.2 requires `401` only when the client authenticated through the `Authorization` header,
-and here the credentials are in the body.
+itself:
+
+- secrets are stored Argon2id-hashed;
+- an unknown `client_id` costs the same as a known one, so response time does not enumerate clients;
+- a client may ask for fewer scopes than it holds, never more;
+- errors are RFC 6749 `authError` bodies with a `400`, including `invalid_client`, because §5.2
+  requires `401` only when the client authenticated through the `Authorization` header, and here the
+  credentials are in the body.

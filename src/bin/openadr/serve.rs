@@ -44,6 +44,13 @@ OPTIONS:
     --mqtt-password <SECRET>
     --mqtt-topic-prefix <P>    prefix for topic names   [default: openadr3/<version>]
     --mqtt-retain              publish with the retain flag
+    --mqtt-uploads             let VENs file reports over MQTT on their own upload
+                               topic; the VTN subscribes with the --mqtt-username
+                               identity, which must be --mqtt-publisher-client
+    --websocket                serve WebSocket notifications at /notifiers/ws; an
+                               upgrade must arrive over --tls-cert's listener
+    --websocket-without-tls    accept upgrades over plain HTTP too: only behind a
+                               TLS-terminating proxy, or on loopback
     --mqtt-bl-client <ID>      a clientID allowed to subscribe to collection-wide
                                topics via /internal/mqtt/acl. Repeatable.
     --mqtt-publisher-client <ID>
@@ -68,68 +75,30 @@ OPTIONS:
     --mdns-program <NAME>      a programName local VENs should follow. Repeatable.
 
 RETENTION:
-    `report` is the only object in OpenADR that grows without bound. Every other one is created
-    by business logic and deleted by it; a report is created by a fleet, on a schedule the VTN
-    itself asked for, and nothing in the protocol ever removes one. A thousand resources filing
-    quarter-hourly compliance data is about thirty-five million rows a year.
-
-    --report-retention deletes what is older. It is off by default and says so at start-up when
-    it is on, because reports are settlement data and forgetting them quietly is a billing
-    dispute. Deletion is permanent, announces nothing — there is no OpenADR notification saying
-    that a report you filed has been forgotten — and sweeps oldest-first in bounded batches, so
-    the first pass over a year of data is many small transactions rather than one long lock.
-
-    GET /health and GET /metrics both report how many reports are stored and how old the oldest
-    is, which is how a working sweeper is told apart from one that is configured and not
-    running.
+    Reports grow without bound. --report-retention deletes older ones, oldest-first in bounded
+    batches; it is off by default, and deletion is permanent and announces nothing. GET /health
+    and GET /metrics show how many reports are stored and the age of the oldest.
 
 TRANSPORT SECURITY:
-    --tls-cert and --tls-key serve the API over TLS 1.2+ directly, so the single-binary
-    deployment does not need a reverse proxy to be reachable over anything but plaintext.
-    ALPN offers h2 and http/1.1.
-
-    --tls-client-ca is the other direction and it is a *network* gate rather than an identity:
-    a peer whose certificate that CA did not issue is refused during the handshake, before a
-    byte of HTTP is parsed. Who the caller *is* still comes from the credential — see
-    AUTHENTICATION below — because a VTN with two identity sources is a VTN with two answers.
-    Fluvius' NetFlex profile is the deployment that wants the pair: mutual TLS at the edge and
-    --bl-token/--ven-token behind it, since the profile forbids OAuth2.
-
-    With TLS on, /auth/server and the mDNS record advertise https:// rather than http://.
+    --tls-cert and --tls-key serve TLS 1.2+ directly (ALPN h2 and http/1.1); /auth/server and the
+    mDNS record then advertise https://. --tls-client-ca refuses peers whose certificate that CA
+    did not issue — a network gate, not an identity: who the caller is still comes from the token.
 
 LOCAL DISCOVERY:
-    A VEN inside a customer site SHOULD be able to find the VTN on the same network without being
-    told a URL, and a VTN for that site SHOULD advertise itself. --mdns does that: the service type
-    is `_openadr3._tcp`, and the TXT record carries version, base_path, local_url, program_names
-    and requires_auth exactly as the specification spells them. `openadr discover` is the other end.
-
-    The advertised URL uses the .local hostname rather than an address, because a DHCP lease
-    changes and a name does not. Pass --public-url to advertise something else entirely.
+    --mdns advertises `_openadr3._tcp` with the TXT keys the specification names, under the
+    .local hostname. `openadr discover` is the other end; --public-url overrides the URL.
 
 WEBHOOKS:
-    A subscriber that stops answering costs `max_attempts` HTTP round trips on every write, for
-    ever, because giving up is per-notification and cannot see the pattern. The circuit breaker
-    stops that: after --breaker-threshold notifications abandoned in a row, new ones for that
-    subscription are not queued at all until --breaker-cooldown has passed and one probe succeeds.
-
-    A cut-off subscriber queues nothing, so it is deliberately visible rather than silent:
-    GET /admin/subscribers lists it with the error its endpoint returned, GET /health counts it,
-    and POST /admin/outbox/retry closes every breaker and revives the backlog in one call.
+    After --breaker-threshold notifications abandoned in a row, a subscription is cut off for
+    --breaker-cooldown, then one probe is let through. GET /admin/subscribers lists cut-off
+    subscribers, and POST /admin/outbox/retry closes every breaker.
 
 MQTT:
-    3.1 added push over a broker so a VEN behind a residential firewall can be reached at all.
-    --mqtt-broker turns it on: GET /notifiers starts naming the broker, the topic endpoints start
-    answering, and every write publishes a private copy to each entitled VEN's topic.
-
-    Point the broker's authorization callbacks at POST /internal/mqtt/auth and
-    POST /internal/mqtt/acl — without them any VEN can subscribe to any other VEN's topic, which
-    the specification requires the VTN to prevent. `deploy/emqx.conf` and `deploy/mosquitto.conf`
-    are working configurations, and `deploy/compose.yaml` runs the pair.
-
-    A broker configured that way authenticates the VTN too, so the VTN needs credentials the
-    callback accepts — --mqtt-username and --mqtt-password — and its clientID named in
-    --mqtt-publisher-client, which is the one identity /internal/mqtt/acl lets publish. Without it
-    the broker refuses its own VTN and the fan-out reconnects for ever against `NotAuthorized`.
+    --mqtt-broker publishes a private copy of each change to every entitled VEN's topic. Point
+    the broker's authorization at POST /internal/mqtt/auth and /internal/mqtt/acl, or any VEN can
+    read any topic; deploy/ has EMQX and Mosquitto configurations. If the broker authenticates the
+    VTN that way too, give it --mqtt-username/--mqtt-password and name it in
+    --mqtt-publisher-client. --mqtt-uploads lets VENs file reports through the broker.
 
 AUTHENTICATION (pick one):
     --anonymous                serve unauthenticated readers (public tariff mode)
@@ -149,33 +118,19 @@ AUTHENTICATION (pick one):
     --issuer <ISS>             require this `iss` claim            [external-auth]
     --audience <AUD>           require this `aud` claim. Repeatable [external-auth]
 
-    --bl-token/--ven-token are pre-shared secrets: fine for development and for a gateway that
-    has already authenticated the caller, not an OAuth2 grant. --client makes this VTN its own
-    authorization server; --jwks-url points it at somebody else's.
-
-    Prefer --client-hashed in anything but development: --client puts a plaintext secret in the
-    process table, where every other process on the machine can read it.
+    --bl-token/--ven-token are pre-shared secrets, for development or behind a gateway that has
+    authenticated the caller. Prefer --client-hashed to --client: a plaintext secret is visible
+    in the process table.
 
 STORAGE:
-    A postgres:// URL selects PostgreSQL, anything else is a SQLite file path. Postgres is the
-    choice for a multi-tenant or utility-scale VTN: several server instances can share it, and its
-    notification queue both scales across dispatchers and wakes them the instant a write commits.
-    SQLite is the choice for a site controller or a single-tenant pilot — one binary, one file.
+    A postgres:// URL selects PostgreSQL (several instances, shared outbox); anything else is a
+    SQLite file. Without --database everything is in memory, and a non-loopback --listen then
+    needs --ephemeral.
 
-    A subscription carries a `bearerToken` — a credential belonging to the *subscriber*, which the
-    VTN must be able to present when it calls their endpoint. Without --storage-key it is stored as
-    given, in the subscription row and in the notification queue, and it appears in every backup and
-    replica. With one it is sealed with AES-256-GCM and a per-value nonce:
+    --storage-key seals subscribers' bearer tokens with AES-256-GCM; without it they are stored
+    as given. Existing rows are sealed on their next write. Losing the key loses those tokens:
 
         openadr vtn --database ./openadr.sqlite --storage-key $(openssl rand -hex 32)
-
-    Turning it on against an existing database is safe and needs no migration: rows written before
-    it read back as they stand, and are sealed the next time they are written. Losing the key makes
-    the sealed credentials unrecoverable — the subscriptions survive, and their tokens do not.
-
-    Without --database the VTN keeps everything in memory and loses it on restart. Binding a
-    non-loopback address with in-memory storage requires --ephemeral, so that shipping a VTN that
-    silently forgets its programmes has to be a deliberate act.
 
 ENVIRONMENT:
     RUST_LOG                   tracing filter, e.g. openadr=debug
@@ -216,6 +171,9 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut mqtt_password: Option<String> = None;
     let mut mqtt_topic_prefix: Option<String> = None;
     let mut mqtt_retain = false;
+    let mut mqtt_uploads = false;
+    let mut websocket = false;
+    let mut websocket_without_tls = false;
     let mut mqtt_bl_clients: Vec<String> = Vec::new();
     let mut mqtt_publisher_client: Option<String> = None;
     let mut report_retention: Option<String> = None;
@@ -273,6 +231,9 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--mqtt-password" => mqtt_password = Some(value()?),
             "--mqtt-topic-prefix" => mqtt_topic_prefix = Some(value()?),
             "--mqtt-retain" => mqtt_retain = true,
+            "--mqtt-uploads" => mqtt_uploads = true,
+            "--websocket" => websocket = true,
+            "--websocket-without-tls" => websocket_without_tls = true,
             "--mqtt-bl-client" => mqtt_bl_clients.push(value()?),
             "--mqtt-publisher-client" => mqtt_publisher_client = Some(value()?),
             "--report-retention" => report_retention = Some(value()?),
@@ -297,9 +258,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // TLS is decided before anything is advertised: `/auth/server` and the mDNS record both name a
-    // URL, and a client sent to `http://` on a listener that only speaks TLS fails at the transport
-    // with nothing to read.
+    // Decided before anything is advertised: `/auth/server` and mDNS both name a URL with a scheme.
     let serve_tls = tls_cert.is_some() || tls_key.is_some() || tls_client_ca.is_some();
     if serve_tls && (tls_cert.is_none() || tls_key.is_none()) {
         return Err("--tls-cert and --tls-key are both needed to serve TLS".into());
@@ -309,9 +268,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let scheme = if serve_tls { "https" } else { "http" };
 
-    // What a *client* would have to type. `--listen 0.0.0.0:3000` is a bind address, not a URL:
-    // advertising it from `/auth/server` sends every client to an address that means "everywhere"
-    // on its own machine.
+    // The URL a client uses; a bind address like `0.0.0.0` is not one.
     let base = public_url
         .clone()
         .unwrap_or_else(|| format!("{scheme}://{}", advertised_host(&listen)));
@@ -340,18 +297,13 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         audiences,
     })?;
 
-    // What the mDNS record says about credentials. `--anonymous` alone is a read-only public VTN;
-    // anything else expects a token, and a VEN told otherwise loops on `401`s with no explanation.
-    //
-    // Gated, because the record is the only reader: a build without `mdns` computing it is an
-    // unused binding, and CI compiles every feature combination with `-D warnings`.
+    // For the mDNS record: only `--anonymous` alone serves without a token.
     #[cfg(feature = "mdns")]
     let requires_auth = !(anonymous && !static_tokens_configured);
 
     let storage = resolve_storage(database.as_deref(), &listen, ephemeral)?;
 
-    // The same policy the API applies when a subscription is created and the transport applies
-    // before every delivery, so a URL cannot be accepted at one and refused at the other.
+    // Shared by the API and the webhook transport so both judge a URL the same way.
     let callback_policy = if webhook_allow_private {
         eprintln!(
             "warning: --webhook-allow-private accepts callback URLs on loopback and private \n\
@@ -363,8 +315,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         openadr::vtn::notify::CallbackPolicy::default()
     };
 
-    // The page carries no data and grants nothing, but it is a browser surface: on loopback by
-    // default, elsewhere only with the same acknowledgement in-memory storage needs.
+    // A browser surface: loopback only, unless acknowledged with `--ephemeral`.
     if inspector && !ephemeral && !is_loopback(&listen) {
         return Err(format!(
             "refusing to serve the inspector on {listen}; it is meant for loopback. Pass \
@@ -411,10 +362,42 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("--mqtt-publisher-client {id:?}: {e}"))?,
         );
     }
+    if websocket_without_tls && !websocket {
+        return Err("--websocket-without-tls relaxes --websocket, which was not given".into());
+    }
+    if websocket {
+        #[cfg(feature = "websocket")]
+        {
+            if !serve_tls && !websocket_without_tls {
+                tracing::warn!(
+                    "--websocket on a plain-HTTP listener refuses every upgrade, because the bearer \
+                     token rides it. Serve with --tls-cert, or pass --websocket-without-tls if TLS \
+                     ends at a proxy in front of this VTN"
+                );
+            }
+            config.websocket = Some(openadr::vtn::WebSocketPolicy {
+                require_tls: !websocket_without_tls,
+                ..Default::default()
+            });
+        }
+        #[cfg(not(feature = "websocket"))]
+        return Err(
+            "--websocket needs the `websocket` feature; rebuild with --features websocket".into(),
+        );
+    }
+    if mqtt_uploads && mqtt_broker.is_none() {
+        return Err("--mqtt-uploads needs --mqtt-broker: uploads arrive through the broker".into());
+    }
+    if mqtt_uploads && config.mqtt_publisher_client.is_none() {
+        tracing::warn!(
+            "--mqtt-uploads without --mqtt-publisher-client: a broker authorizing through \
+             /internal/mqtt/acl will refuse the VTN's subscription to the upload topics"
+        );
+    }
     if let Some(broker) = &mqtt_broker {
-        // What the VTN connects to and what a client is told to connect to may differ: the broker
-        // is often reachable privately from the VTN and publicly from everybody else.
+        // Clients may reach the broker at a different URL than the VTN does.
         config.mqtt = Some(openadr::model::MqttNotifierBinding {
+            upstream_supported: false,
             uris: vec![mqtt_advertise.clone().unwrap_or_else(|| broker.clone())],
             serialization: openadr::model::Serialization::Json,
             authentication: openadr::model::MqttAuthentication::Oauth2BearerToken {
@@ -428,8 +411,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         if mqtt_username.is_some() && config.mqtt_publisher_client.is_none() {
-            // The broker is being given credentials for this VTN, which means it authenticates the
-            // VTN — and `/internal/mqtt/acl` refuses every publish it has not been told about.
+            // The broker authenticates the VTN, and `/internal/mqtt/acl` refuses unnamed publishers.
             tracing::warn!(
                 "--mqtt-username is set but --mqtt-publisher-client is not: if this broker \
                  authorizes through /internal/mqtt/acl it will refuse this VTN's own publishes, \
@@ -442,15 +424,14 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?
         .block_on(async move {
-            // `mut` only when a notifier can be attached, which is the `webhook` feature.
+            // `mut` only when a notifier can be attached.
             #[cfg_attr(not(any(feature = "webhook", feature = "mqtt")), allow(unused_mut))]
             let mut builder = Vtn::builder()
                 .storage(storage.resolve(storage_key).await?)
                 .authenticator(authenticator)
                 .config(config);
 
-            // One `Notifiers` holds both transports and routes each queued delivery by its channel,
-            // so a broker entry is never handed to the webhook transport and vice versa.
+            // Routes each queued delivery to the transport for its channel.
             #[cfg_attr(not(any(feature = "webhook", feature = "mqtt")), allow(unused_mut))]
             let mut transports = openadr::vtn::notify::Notifiers::new();
 
@@ -485,18 +466,24 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 #[cfg(feature = "mqtt")]
                 {
                     use openadr::vtn::notify::{MqttConfig, MqttNotifier};
-                    transports = transports.with(MqttNotifier::connect(MqttConfig {
+                    let mqtt = MqttConfig {
                         url: url.clone(),
                         username: mqtt_username,
                         password: mqtt_password,
                         retain: mqtt_retain,
                         ..Default::default()
-                    })?);
+                    };
+                    if mqtt_uploads {
+                        // Same identity: only the publisher may read upload topics.
+                        builder = builder.mqtt_uploads(mqtt.clone());
+                        tracing::info!("MQTT report uploads enabled");
+                    }
+                    transports = transports.with(MqttNotifier::connect(mqtt)?);
                     tracing::info!(broker = %url, "MQTT delivery enabled");
                 }
                 #[cfg(not(feature = "mqtt"))]
                 {
-                    drop((url, mqtt_username, mqtt_password, mqtt_retain));
+                    drop((url, mqtt_username, mqtt_password, mqtt_retain, mqtt_uploads));
                     return Err(
                         "--mqtt-broker needs the `mqtt` feature; rebuild with --features mqtt"
                             .into(),
@@ -510,8 +497,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
             let vtn = builder.build();
 
-            // Held for as long as the server runs: dropping it withdraws the record, and an mDNS
-            // record outlives the process that published it otherwise.
+            // Held while serving; dropping it withdraws the record.
             #[cfg(feature = "mdns")]
             let _advertisement = match mdns {
                 true => Some(advertise(
@@ -558,10 +544,7 @@ pub fn run_vtn(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         })
 }
 
-/// Everything the authentication flags asked for.
-///
-/// Several fields are only read by a feature-gated branch, so a build without those features would
-/// otherwise warn about them — which would be the warning telling the truth for the wrong reason.
+/// Everything the authentication flags asked for. Some fields are read only by feature-gated code.
 #[allow(dead_code)]
 struct AuthOptions {
     token_url: String,
@@ -703,8 +686,7 @@ fn build_authenticator(
 
 /// The host a client should use, given what the server binds to.
 ///
-/// A wildcard bind is not an address anybody can connect to, so it becomes `localhost` and the
-/// operator is told to pass `--public-url` for anything else.
+/// A wildcard bind becomes `localhost`; `--public-url` overrides it.
 fn advertised_host(listen: &str) -> String {
     let (host, port) = match listen.rsplit_once(':') {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
@@ -736,9 +718,7 @@ impl Backend {
         self,
         key: Option<Vec<u8>>,
     ) -> Result<SharedStorage, Box<dyn std::error::Error>> {
-        // A durable backend holding a subscriber's credential in the clear is the thing B-32
-        // exists for, and an operator who has not chosen either way should be told once, loudly,
-        // rather than discovering it in a backup.
+        // Warn when subscriber credentials would be stored in the clear on disk.
         let durable = !matches!(self, Backend::Memory);
         if durable && key.is_none() {
             tracing::warn!(
@@ -749,8 +729,7 @@ impl Backend {
         }
         match self {
             Backend::Memory => {
-                // Nothing to seal: an in-memory map is not at rest. Saying so is better than a
-                // flag that silently does nothing.
+                // Nothing at rest to seal.
                 if key.is_some() {
                     tracing::warn!(
                         "--storage-key is ignored with in-memory storage, which never writes a row"
@@ -773,7 +752,7 @@ impl Backend {
                 if let Some(key) = &key {
                     store = store.with_encryption_key(key)?;
                 }
-                // The URL carries a password. Log that Postgres is in use, never with what.
+                // The URL carries a password, so it is not logged.
                 tracing::info!(sealed = key.is_some(), "using PostgreSQL storage");
                 Ok(std::sync::Arc::new(store))
             }
@@ -781,11 +760,8 @@ impl Backend {
     }
 }
 
-/// Read a 32-byte storage key from a hex or base64 string.
-///
-/// Both shapes, because an operator generating one reaches for `openssl rand -hex 32` or
-/// `-base64 32` and neither is more correct than the other. The length is checked here so the
-/// error names the real problem rather than surfacing as "storage unavailable".
+/// Read a 32-byte storage key from a hex or base64 string (`openssl rand -hex 32` or
+/// `-base64 32`). The length is checked here so the error is specific.
 fn parse_storage_key(value: &str) -> Result<Vec<u8>, String> {
     let value = value.trim();
     let bytes = if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -816,11 +792,8 @@ fn is_postgres_url(value: &str) -> bool {
     value.starts_with("postgres://") || value.starts_with("postgresql://")
 }
 
-/// Refuse the combination that loses data silently.
-///
-/// In-memory storage on a loopback address is a development server. On a public address it is a
-/// VTN that forgets every programme when it restarts, and nothing in the protocol tells a VEN that
-/// happened — so it takes an explicit `--ephemeral`.
+/// Choose the storage backend. In-memory storage on a non-loopback address loses state on restart,
+/// so it requires `--ephemeral`.
 fn resolve_storage(
     database: Option<&str>,
     listen: &str,
@@ -860,9 +833,7 @@ fn resolve_storage(
 
 /// Read a retention period: `90d`, `12h`, `30m`, `45s`, or a bare number of seconds.
 ///
-/// Deliberately *not* ISO 8601. `P90D` is the specification's spelling for a duration on the wire,
-/// and this is an operator typing into a systemd unit — where every other tool in the stack accepts
-/// `90d`. A flag that took `P90D` would be the wire format leaking into the command line.
+/// Not ISO 8601: this is operator input, written the way other CLI tools accept it.
 fn parse_duration(spec: &str) -> Result<std::time::Duration, String> {
     let spec = spec.trim();
     let (digits, multiplier) = match spec.as_bytes().last() {
@@ -876,8 +847,7 @@ fn parse_duration(spec: &str) -> Result<std::time::Duration, String> {
         .parse()
         .map_err(|_| format!("{spec:?} is not a duration; try 90d, 12h, 30m or 3600s"))?;
     if count == 0 {
-        // Zero would delete every report the instant it was filed, which is never what somebody
-        // meant to type and is unrecoverable.
+        // Zero would delete every report as it arrives.
         return Err(
             "a retention period of zero would delete every report as it arrives; omit \
                     --report-retention to keep reports for ever"
@@ -904,8 +874,7 @@ pub(crate) fn is_loopback(listen: &str) -> bool {
 
 /// Start the mDNS advertisement for a running VTN.
 ///
-/// The instance name, the hostname and the port are the three things a browser needs; everything
-/// else is the TXT record `VtnService` renders, which is tested without a network.
+/// The TXT record itself is rendered (and tested) by `VtnService`.
 #[cfg(feature = "mdns")]
 fn advertise(
     listen: &str,
@@ -934,9 +903,8 @@ fn advertise(
     if let Some(host) = host {
         service = service.with_hostname(host);
     }
-    // `openapi_url` is one of the keys the record is defined to carry `[Def §Discovery]`, and the
-    // VTN serves the document it names. Derived from `local_url` rather than restated, so a change
-    // of scheme, host or base path moves both.
+    // `openapi_url` `[Def §Discovery and Configuration of Local VTNs]`, derived from `local_url`
+    // so the two cannot diverge.
     let openapi_url = service.openapi_url();
     Ok(Advertisement::start(
         &service.with_openapi_url(openapi_url),
@@ -949,8 +917,7 @@ mod tests {
 
     #[test]
     fn a_storage_key_reads_in_either_shape_an_operator_generates() {
-        // `openssl rand -hex 32` and `openssl rand -base64 32`. Neither is more correct, so both
-        // are accepted rather than one being the documented shape and the other a puzzling error.
+        // `openssl rand -hex 32` and `openssl rand -base64 32`.
         let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         assert_eq!(parse_storage_key(hex).unwrap().len(), 32);
         assert!(
@@ -963,7 +930,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode([7u8; 32])
         };
         assert_eq!(parse_storage_key(&b64).unwrap(), vec![7u8; 32]);
-        // Surrounding whitespace, because the value usually arrives through a shell.
+        // Surrounding whitespace from a shell is tolerated.
         assert_eq!(
             parse_storage_key(&format!("  {b64}\n")).unwrap(),
             vec![7u8; 32]
@@ -972,8 +939,7 @@ mod tests {
 
     #[test]
     fn a_storage_key_of_the_wrong_length_says_so_and_says_how_to_make_one() {
-        // The failure an operator actually hits is a 16-byte key, and "storage unavailable" is not
-        // an answer to it.
+        // A 16-byte key is the common mistake.
         let short = {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.encode([1u8; 16])
@@ -985,8 +951,7 @@ mod tests {
 
     #[test]
     fn a_sixty_four_character_non_hex_string_is_read_as_base64_not_refused() {
-        // The hex branch is chosen by shape, so a base64 value that happens to be 64 characters
-        // long must not fall into it and fail.
+        // The hex branch is chosen by shape; 64-char base64 must not fall into it.
         let b64 = {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.encode([9u8; 32])
@@ -1025,12 +990,10 @@ mod tests {
             Duration::from_secs(3_600)
         );
 
-        // Zero is refused rather than honoured: it would delete every report as it arrived, it is
-        // never what anyone meant, and it cannot be undone.
+        // Zero would delete every report as it arrived.
         assert!(super::parse_duration("0").is_err());
         assert!(super::parse_duration("0d").is_err());
-        // And so is anything that is not a period at all, including the wire format's own spelling
-        // — which would otherwise parse as a bare number and mean something else entirely.
+        // So is anything that is not a period, including ISO 8601.
         assert!(super::parse_duration("P90D").is_err());
         assert!(super::parse_duration("").is_err());
         assert!(super::parse_duration("-1d").is_err());
@@ -1058,8 +1021,7 @@ mod tests {
 
     #[test]
     fn a_wildcard_bind_is_not_advertised_as_a_url() {
-        // `/auth/server` hands a client a URL to connect to. `0.0.0.0` means "every interface on
-        // *my* machine", so sending it to a client sends the client to itself.
+        // `0.0.0.0` is a bind address, not somewhere a client can connect.
         assert_eq!(super::advertised_host("0.0.0.0:3000"), "localhost:3000");
         assert_eq!(super::advertised_host("[::]:3000"), "localhost:3000");
         assert_eq!(super::advertised_host("10.0.0.5:3000"), "10.0.0.5:3000");

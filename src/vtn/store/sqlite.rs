@@ -29,13 +29,14 @@ use std::sync::Arc;
 use crate::core::{Grant, GrantIndex, OwnerFilter, TargetFilter, active_window};
 use crate::model::{
     ClientId, Event, EventRequest, ObjectId, ObjectType, Operation, Program, ProgramRequest,
-    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Target, Timestamp, Ven,
+    Report, ReportRequest, Resource, Subscription, SubscriptionRequest, Target, Targeting,
+    Timestamp, Ven,
 };
 
 use super::outbox::support;
 use super::sql::{
-    cooldown_end, decode, decode_subscription, encode, encode_subscription, id, not_found,
-    route_columns, route_from_columns, stamp, time,
+    self, cooldown_end, decode, decode_subscription, destination, encode, encode_subscription, id,
+    not_found, route_columns, route_from_columns, stamp, time,
 };
 use super::{
     BreakerPolicy, DeadLetter, EventQuery, OutboxId, OutboxStats, OwnerKind, ProgramQuery, Queued,
@@ -152,11 +153,14 @@ CREATE TABLE IF NOT EXISTS resource (
 
 -- Targets for every kind of object that carries them, in one table so the privacy predicate is one
 -- join whatever it is filtering.
+-- `list` is -1 for a `targets` string and the index of its list for a `nestedTargets` string
+-- (schema version 2, OpenADR 3 1.1.0).
 CREATE TABLE IF NOT EXISTS object_target (
     object_id    TEXT NOT NULL,
     object_type  TEXT NOT NULL,
+    list         INTEGER NOT NULL DEFAULT -1,
     target       TEXT NOT NULL,
-    PRIMARY KEY (object_id, object_type, target)
+    PRIMARY KEY (object_id, object_type, list, target)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS object_target_lookup ON object_target(target, object_type);
 
@@ -191,6 +195,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     callback_url     TEXT,
     bearer_token     TEXT,
     topic            TEXT,
+    socket_client    TEXT,
     notification     TEXT NOT NULL,
     attempts         INTEGER NOT NULL DEFAULT 0,
     -- NULL means abandoned: attempts are exhausted and it will not be tried again.
@@ -386,48 +391,21 @@ struct TargetSql {
 }
 
 fn target_sql(filter: &TargetFilter, object_type: ObjectType, alias: &str) -> TargetSql {
-    let untargeted = format!(
-        "NOT EXISTS (SELECT 1 FROM object_target t \
-         WHERE t.object_id = {alias}.id AND t.object_type = '{}')",
-        object_type.as_str()
-    );
-    match filter {
-        TargetFilter::Any => TargetSql {
-            clause: "1 = 1".into(),
-            binds: Vec::new(),
-        },
-        TargetFilter::Untargeted => TargetSql {
-            clause: untargeted,
-            binds: Vec::new(),
-        },
-        TargetFilter::UntargetedOrAnyOf(allowed) if allowed.is_empty() => TargetSql {
-            clause: untargeted,
-            binds: Vec::new(),
-        },
-        TargetFilter::AnyOf(allowed) if allowed.is_empty() => TargetSql {
-            clause: "0 = 1".into(),
-            binds: Vec::new(),
-        },
-        TargetFilter::UntargetedOrAnyOf(allowed) => TargetSql {
-            clause: format!("({untargeted} OR {})", carries(alias, object_type, allowed)),
-            binds: allowed.clone(),
-        },
-        TargetFilter::AnyOf(allowed) => TargetSql {
-            clause: carries(alias, object_type, allowed),
-            binds: allowed.clone(),
-        },
-    }
+    let mut binds = Vec::new();
+    let clause = sql::target_predicate(filter, object_type, alias, &mut SqliteBinder(&mut binds));
+    TargetSql { clause, binds }
 }
 
-/// `EXISTS` over the target table, with one placeholder per target.
-fn carries(alias: &str, object_type: ObjectType, allowed: &[Target]) -> String {
-    let placeholders = vec!["?"; allowed.len()].join(", ");
-    format!(
-        "EXISTS (SELECT 1 FROM object_target t \
-         WHERE t.object_id = {alias}.id AND t.object_type = '{}' \
-         AND t.target IN ({placeholders}))",
-        object_type.as_str()
-    )
+/// `IN (?, ?, …)`, one bind per target, in the order the predicate names them.
+struct SqliteBinder<'a>(&'a mut Vec<Target>);
+
+impl sql::Binder for SqliteBinder<'_> {
+    fn member(&mut self, column: &str, list: &[Target], negate: bool) -> String {
+        self.0.extend(list.iter().cloned());
+        let placeholders = vec!["?"; list.len()].join(", ");
+        let not = if negate { "NOT " } else { "" };
+        format!("{column} {not}IN ({placeholders})")
+    }
 }
 
 /// The `WHERE` fragment for an ownership filter.
@@ -597,7 +575,7 @@ impl SqliteStorage {
         tx: &mut sqlx::SqliteConnection,
         object_id: &ObjectId,
         object_type: ObjectType,
-        targets: &[Target],
+        targeting: Targeting<'_>,
     ) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM object_target WHERE object_id = ?1 AND object_type = ?2")
             .bind(object_id.as_str())
@@ -605,13 +583,14 @@ impl SqliteStorage {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        for target in targets {
+        for (list, target) in sql::target_rows(targeting) {
             sqlx::query(
-                "INSERT OR IGNORE INTO object_target (object_id, object_type, target) \
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO object_target (object_id, object_type, list, target) \
+                 VALUES (?1, ?2, ?3, ?4)",
             )
             .bind(object_id.as_str())
             .bind(object_type.as_str())
+            .bind(list)
             .bind(target.as_str())
             .execute(&mut *tx)
             .await
@@ -649,7 +628,13 @@ impl Storage for SqliteStorage {
         .execute(&mut *tx)
         .await
         .map_err(|e| conflict_value(e, |_| request.program_name.to_string()))?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Program, &request.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Program,
+            request.targeting(),
+        )
+        .await?;
         let program = Program {
             id: object_id,
             created_date_time: now,
@@ -732,7 +717,7 @@ impl Storage for SqliteStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
 
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -746,7 +731,7 @@ impl Storage for SqliteStorage {
         .execute(&mut *tx)
         .await
         .map_err(|e| conflict_value(e, |_| request.program_name.to_string()))?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Program, &request.targets).await?;
+        Self::write_targets(&mut tx, object_id, ObjectType::Program, request.targeting()).await?;
         let program = Program {
             id: object_id.clone(),
             created_date_time: existing.created_date_time,
@@ -849,7 +834,7 @@ impl Storage for SqliteStorage {
             },
             other => other,
         })?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Event, &request.targets).await?;
+        Self::write_targets(&mut tx, &object_id, ObjectType::Event, request.targeting()).await?;
         let event = Event {
             id: object_id,
             created_date_time: now,
@@ -937,7 +922,7 @@ impl Storage for SqliteStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
         // The window is derived from the intervals, so it is recomputed with them.
         let window = active_window(&request, now).ok().flatten();
@@ -962,7 +947,7 @@ impl Storage for SqliteStorage {
             },
             other => other,
         })?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Event, &request.targets).await?;
+        Self::write_targets(&mut tx, object_id, ObjectType::Event, request.targeting()).await?;
         let event = Event {
             id: object_id.clone(),
             created_date_time: existing.created_date_time,
@@ -1157,7 +1142,7 @@ impl Storage for SqliteStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
         let mut tx = self.pool.begin().await.map_err(db)?;
         sqlx::query(
@@ -1264,7 +1249,7 @@ impl Storage for SqliteStorage {
             &mut tx,
             &object_id,
             ObjectType::Subscription,
-            &request.targets,
+            Targeting::plain(&request.targets),
         )
         .await?;
         let subscription = Subscription {
@@ -1414,7 +1399,7 @@ impl Storage for SqliteStorage {
         let modified = if existing.content == request {
             existing.modification_date_time
         } else {
-            now
+            super::advanced(existing.modification_date_time, now)
         };
 
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -1445,7 +1430,7 @@ impl Storage for SqliteStorage {
             &mut tx,
             object_id,
             ObjectType::Subscription,
-            &request.targets,
+            Targeting::plain(&request.targets),
         )
         .await?;
         let subscription = Subscription {
@@ -1520,7 +1505,13 @@ impl Storage for SqliteStorage {
                 _ => ven.ven_name.to_string(),
             })
         })?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Ven, &ven.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Ven,
+            Targeting::plain(&ven.targets),
+        )
+        .await?;
         ven.id = object_id;
         Self::queue(
             &mut tx,
@@ -1618,7 +1609,7 @@ impl Storage for SqliteStorage {
         let modified = if unchanged {
             existing.modification_date_time
         } else {
-            ven.modification_date_time
+            super::advanced(existing.modification_date_time, ven.modification_date_time)
         };
 
         let stored = Ven {
@@ -1646,7 +1637,13 @@ impl Storage for SqliteStorage {
                 _ => stored.ven_name.to_string(),
             })
         })?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Ven, &stored.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            object_id,
+            ObjectType::Ven,
+            Targeting::plain(&stored.targets),
+        )
+        .await?;
         Self::queue(
             &mut tx,
             fanout,
@@ -1730,7 +1727,13 @@ impl Storage for SqliteStorage {
                 other => other,
             },
         )?;
-        Self::write_targets(&mut tx, &object_id, ObjectType::Resource, &resource.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            &object_id,
+            ObjectType::Resource,
+            Targeting::plain(&resource.targets),
+        )
+        .await?;
         resource.id = object_id;
         Self::queue(
             &mut tx,
@@ -1820,7 +1823,10 @@ impl Storage for SqliteStorage {
             modification_date_time: if unchanged {
                 existing.modification_date_time
             } else {
-                resource.modification_date_time
+                super::advanced(
+                    existing.modification_date_time,
+                    resource.modification_date_time,
+                )
             },
             ..resource
         };
@@ -1846,7 +1852,13 @@ impl Storage for SqliteStorage {
                 other => other,
             },
         )?;
-        Self::write_targets(&mut tx, object_id, ObjectType::Resource, &stored.targets).await?;
+        Self::write_targets(
+            &mut tx,
+            object_id,
+            ObjectType::Resource,
+            Targeting::plain(&stored.targets),
+        )
+        .await?;
         Self::queue(
             &mut tx,
             fanout,
@@ -1938,7 +1950,8 @@ impl Storage for SqliteStorage {
         // Claim and read back in one transaction, so two dispatchers cannot take the same rows.
         let mut tx = self.pool.begin().await.map_err(db)?;
         let rows = sqlx::query(
-            "SELECT id, attempts, subscription_id, callback_url, bearer_token, topic, notification \
+            "SELECT id, attempts, subscription_id, callback_url, bearer_token, topic, socket_client, \
+                    notification \
              FROM outbox \
              WHERE next_attempt_at IS NOT NULL AND next_attempt_at <= ?1 \
                AND (lease_until IS NULL OR lease_until <= ?1) \
@@ -1971,8 +1984,14 @@ impl Storage for SqliteStorage {
                             ObjectId::new(s).map_err(|e| StorageError::Unavailable(e.to_string()))
                         })
                         .transpose()?,
-                    route: route_from_columns(row.get(3), row.get(4), row.get(5), &self.sealer)?,
-                    notification: decode(row.get(6))?,
+                    route: route_from_columns(
+                        row.get(3),
+                        row.get(4),
+                        row.get(5),
+                        row.get(6),
+                        &self.sealer,
+                    )?,
+                    notification: decode(row.get(7))?,
                 },
             });
         }
@@ -2050,7 +2069,7 @@ impl Storage for SqliteStorage {
     async fn dead_letters(&self, limit: usize) -> Result<Vec<DeadLetter>, StorageError> {
         let rows = sqlx::query(
             "SELECT id, enqueued_at, attempts, last_error, subscription_id, object_type, \
-                    object_id, callback_url, topic \
+                    object_id, callback_url, topic, socket_client \
              FROM outbox WHERE next_attempt_at IS NULL ORDER BY id DESC LIMIT ?1",
         )
         .bind(limit as i64)
@@ -2064,6 +2083,7 @@ impl Storage for SqliteStorage {
                 let object_type: String = row.get(5);
                 let callback_url: Option<String> = row.get(7);
                 let topic: Option<String> = row.get(8);
+                let socket_client: Option<String> = row.get(9);
                 Ok(DeadLetter {
                     id: row.get(0),
                     enqueued_at: time(row.get(1))?,
@@ -2074,7 +2094,7 @@ impl Storage for SqliteStorage {
                         StorageError::Unavailable(format!("unknown object type {object_type:?}"))
                     })?,
                     object_id: id(row.get(6))?,
-                    destination: callback_url.or(topic).unwrap_or_default(),
+                    destination: destination(callback_url, topic, socket_client),
                 })
             })
             .collect()
@@ -2311,16 +2331,18 @@ async fn insert_deliveries(
     let stamped = stamp(now);
     for chunk in deliveries.chunks(INSERT_CHUNK) {
         // `(?, …)` groups, one per row. Built rather than written out because the count varies, and
-        // the *shape* is fixed: nine columns, the first and last of which are the same timestamp.
-        let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+        // the *shape* is fixed: ten columns, the first and last of which are the same timestamp.
+        let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
         let statement = crate::std_shim::format!(
             "INSERT INTO outbox (enqueued_at, subscription_id, object_type, object_id, \
-             callback_url, bearer_token, topic, notification, next_attempt_at) VALUES {values}"
+             callback_url, bearer_token, topic, socket_client, notification, next_attempt_at) \
+             VALUES {values}"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement));
         for delivery in chunk {
             let (object_type, object_id) = support::subject(delivery);
-            let (callback_url, bearer_token, topic) = route_columns(&delivery.route, sealer)?;
+            let (callback_url, bearer_token, topic, socket_client) =
+                route_columns(&delivery.route, sealer)?;
             query = query
                 .bind(stamped.clone())
                 .bind(delivery.subscription_id.as_ref().map(|s| s.to_string()))
@@ -2329,6 +2351,7 @@ async fn insert_deliveries(
                 .bind(callback_url)
                 .bind(bearer_token)
                 .bind(topic)
+                .bind(socket_client)
                 .bind(encode(&delivery.notification)?)
                 .bind(stamped.clone());
         }
@@ -2404,13 +2427,16 @@ mod tests {
         let request = SubscriptionRequest {
             client_name: ClientName::new("subscriber").unwrap(),
             program_id: None,
-            object_operations: vec![ObjectOperation {
-                objects: vec![ObjectType::Event],
-                operations: vec![Operation::Create],
-                callback_url: "https://example.com/hook".into(),
-                bearer_token: Some(TOKEN.into()),
-            }],
+            object_operations: vec![
+                ObjectOperation::webhook(
+                    vec![ObjectType::Event],
+                    vec![Operation::Create],
+                    "https://example.com/hook",
+                )
+                .with_bearer_token(TOKEN),
+            ],
             targets: Vec::new(),
+            nested_targets: Vec::new(),
         };
 
         let created = store

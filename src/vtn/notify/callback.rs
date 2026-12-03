@@ -2,7 +2,7 @@
 //!
 //! The specification's webhook chapter is a threat model, and the threat is the VTN itself: a
 //! subscriber names a URL, and the VTN then makes requests to it from inside the operator's network
-//! `[Def §Webhooks]`.
+//! `[Def §Security > Webhooks]`.
 //!
 //! The rule has two halves, and both matter:
 //!

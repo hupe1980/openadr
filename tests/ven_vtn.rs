@@ -69,7 +69,7 @@ impl Fixture {
             ))
             .clock(Arc::new(FixedClock::new(now())))
             .config(VtnConfig {
-                base_path: "/openadr3/3.1.0".into(),
+                base_path: "/openadr3/1.1.0".into(),
                 ..Default::default()
             })
             .build();
@@ -82,7 +82,7 @@ impl Fixture {
             let _ = axum::serve(listener, served).await;
         });
         Self {
-            base: format!("http://{addr}/openadr3/3.1.0"),
+            base: format!("http://{addr}/openadr3/1.1.0"),
             router,
         }
     }
@@ -133,7 +133,7 @@ impl Fixture {
         use axum::http::{Method, Request, header};
         let mut builder = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).unwrap())
-            .uri(format!("/openadr3/3.1.0{path}"))
+            .uri(format!("/openadr3/1.1.0{path}"))
             .header(header::AUTHORIZATION, format!("Bearer {BL}"));
         let request = match body {
             Some(b) => {
@@ -170,7 +170,6 @@ impl Fixture {
             "PUT",
             &format!("/vens/{ven_id}"),
             Some(json!({
-                "objectType": "BL_VEN_REQUEST",
                 "clientID": client_id,
                 "venName": ven_name,
                 "targets": targets,
@@ -211,18 +210,20 @@ impl Fixture {
 /// `limit` has a `maximum` of 50 in `openadr3.yaml` and no `default`, so what a VTN returns when it
 /// is sent no `limit` is entirely its own business. This layer makes that concrete: an explicit
 /// `limit` is honoured, and a request without one is answered twenty at a time.
-fn pages_twenty_by_default(router: axum::Router) -> axum::Router {
+fn caps_pages_at_twenty(router: axum::Router) -> axum::Router {
     use axum::http::{Request, Uri};
     router.layer(axum::middleware::from_fn(
         async |mut request: Request<axum::body::Body>, next: axum::middleware::Next| {
             let uri = request.uri().clone();
-            let query = uri.query().unwrap_or_default();
-            if !query.split('&').any(|p| p.starts_with("limit=")) {
-                let separator = if query.is_empty() { "" } else { "&" };
-                let rebuilt = format!("{}?{query}{separator}limit=20", uri.path());
-                if let Ok(uri) = rebuilt.parse::<Uri>() {
-                    *request.uri_mut() = uri;
-                }
+            let mut pairs: Vec<&str> = uri
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|p| !p.is_empty() && !p.starts_with("limit="))
+                .collect();
+            pairs.push("limit=20");
+            if let Ok(uri) = format!("{}?{}", uri.path(), pairs.join("&")).parse::<Uri>() {
+                *request.uri_mut() = uri;
             }
             next.run(request).await
         },
@@ -231,10 +232,10 @@ fn pages_twenty_by_default(router: axum::Router) -> axum::Router {
 
 #[tokio::test]
 async fn a_ven_follows_every_event_against_a_vtn_that_pages_small() {
-    // The VEN decides "was that the whole collection?" from the length of one page. That question
-    // only has an answer if the VEN named the page size: against a VTN that pages at twenty, a
-    // reader comparing against its own default of fifty concludes it has everything after twenty
-    // events and follows a truncated schedule — silently, with a `200` at both ends.
+    // A VTN may cap a page below the `limit` asked for `[CL API-15]`, so a page's length says
+    // nothing about the collection: the `next` link does `[CL API-16]`. A VEN that asked for fifty,
+    // got twenty and concluded that was everything would follow a truncated schedule — silently,
+    // with a `200` at both ends.
     let vtn = Vtn::builder()
         .storage(MemoryStorage::shared())
         .authenticator(Arc::new(
@@ -244,7 +245,7 @@ async fn a_ven_follows_every_event_against_a_vtn_that_pages_small() {
         ))
         .clock(Arc::new(FixedClock::new(now())))
         .config(VtnConfig {
-            base_path: "/openadr3/3.1.0".into(),
+            base_path: "/openadr3/1.1.0".into(),
             ..Default::default()
         })
         .build();
@@ -252,13 +253,13 @@ async fn a_ven_follows_every_event_against_a_vtn_that_pages_small() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = vtn.router();
-    let served = pages_twenty_by_default(router.clone());
+    let served = caps_pages_at_twenty(router.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, served).await;
     });
 
     let fixture = Fixture {
-        base: format!("http://{addr}/openadr3/3.1.0"),
+        base: format!("http://{addr}/openadr3/1.1.0"),
         router,
     };
 
@@ -352,10 +353,7 @@ async fn a_ven_sees_only_what_it_was_granted_and_notices_a_cancellation() {
     let fixture = Fixture::start().await;
     let program = fixture.program("grid-aware-charging").await;
 
-    let ven = fixture.ven(
-        VenConfig::new("charge-point-42".parse().unwrap())
-            .with_targets(["group1".parse().unwrap()]),
-    );
+    let ven = fixture.ven(VenConfig::new("charge-point-42".parse().unwrap()));
     let registered = ven.register().await.unwrap();
 
     // Targeted, and this VEN has been granted nothing yet.
@@ -528,7 +526,12 @@ async fn a_descriptor_asking_to_aggregate_gets_one_summed_series() {
         "{:?}",
         reports[0]["payloadDescriptors"]
     );
-    assert_eq!(descriptors[0]["objectType"], "REPORT_PAYLOAD_DESCRIPTOR");
+    // 1.1.0 drops the descriptor discriminator: the field a descriptor sits in says which it is.
+    assert!(
+        descriptors[0].get("objectType").is_none(),
+        "{:?}",
+        descriptors[0]
+    );
     assert_eq!(descriptors[0]["payloadType"], "USAGE");
     // The unit and the reading type the VTN asked for come back with the numbers, rather than
     // leaving a consumer to assume kilowatt-hours.
@@ -1018,4 +1021,101 @@ async fn the_interval_helper_quotes_the_events_own_ids() {
         due[1].payload_type.as_str()
     );
     assert_eq!(intervals[0].payloads[0].values, vec![Value::Integer(10)]);
+}
+
+/// A meter whose one reading the test sets. It types it with the plain payload type and ignores
+/// the label, as most meters will, so the runtime's relabelling is what the test sees.
+#[derive(Default, Clone)]
+struct DialMeter(Arc<Mutex<i64>>);
+
+#[async_trait]
+impl Meter for DialMeter {
+    async fn read(&self, due: &DueReport) -> Result<Vec<ReportResource>, VenError> {
+        Ok(vec![ReportResource {
+            resource_name: ResourceName::new("site").unwrap(),
+            interval_period: None,
+            intervals: vec![Interval::new(
+                0,
+                vec![ValuesMap::new(
+                    due.payload_type.clone(),
+                    vec![Value::Integer(*self.0.lock().unwrap())],
+                )],
+            )],
+        }])
+    }
+}
+
+/// US3 and US4 end to end `[CL API-13]` `[CL API-17]`: a labelled, conditioned descriptor files a
+/// baseline, holds through a 4 % move, files on a 6 % one, files a heartbeat after `frequency`
+/// quiet intervals, and stops when the event does. Each report says its label and what it means.
+#[tokio::test]
+async fn a_ven_reports_by_exception_against_the_last_reported_value() {
+    let fixture = Fixture::start().await;
+    let program = fixture.program("rbe").await;
+    let meter = DialMeter::default();
+    let clock = MovableClock::at("2026-02-11T07:00:00Z");
+    let runtime = VenRuntime::with_meter(
+        fixture.client(),
+        VenConfig::new("rbe-1".parse().unwrap())
+            .with_max_clock_skew(std::time::Duration::from_secs(86_400 * 3650)),
+        meter.clone(),
+    )
+    .with_clock(clock.clone());
+    runtime.register().await.unwrap();
+    fixture
+        .bl(
+            "POST",
+            "/events",
+            Some(json!({
+                "programID": program, "eventName": "rbe",
+                "intervalPeriod": { "start": "2026-02-11T07:00:00Z", "duration": "PT15M" },
+                "intervals": (0..8).map(|id| json!({ "id": id, "payloads": [] })).collect::<Vec<_>>(),
+                "reportDescriptors": [{
+                    "payloadType": "USAGE", "payloadLabel": "SITE_USAGE",
+                    "readingType": "DIRECT_READ", "frequency": 4,
+                    "conditions": [{ "type": "DELTA_RELATIVE", "values": [0.05] }]
+                }]
+            })),
+        )
+        .await;
+    runtime.sync().await.unwrap();
+
+    // Every 15 minutes from 07:00 to 09:15, the reading and whether it is filed.
+    let steps = [
+        (100, true),  // 07:00 the baseline
+        (104, false), // 07:15 4 %
+        (106, true),  // 07:30 6 % of 100: filed, and 106 is the new baseline
+        (108, false), // 07:45 under 2 % of 106
+        (108, false), // 08:00
+        (108, false), // 08:15
+        (108, true),  // 08:30 four intervals since 07:30: the heartbeat
+        (108, false), // 08:45
+        (500, false), // 09:00 the event is over
+        (900, false), // 09:15
+    ];
+    let mut filed = 0;
+    for (i, (reading, expected)) in steps.into_iter().enumerate() {
+        *meter.0.lock().unwrap() = reading;
+        let got = runtime.submit_due_reports().await.unwrap();
+        assert_eq!(got.len(), usize::from(expected), "step {i} ({reading})");
+        filed += got.len();
+        clock.advance(std::time::Duration::from_secs(15 * 60));
+    }
+    assert_eq!(filed, 3);
+
+    let reports = fixture.bl("GET", "/reports", None).await;
+    let reports = reports.as_array().unwrap();
+    assert_eq!(reports.len(), 3);
+    let values: Vec<_> = reports
+        .iter()
+        .map(|r| r["resources"][0]["intervals"][0]["payloads"][0]["values"][0].clone())
+        .collect();
+    assert_eq!(values, [json!(100), json!(106), json!(108)]);
+    let first = &reports[0];
+    assert_eq!(
+        first["resources"][0]["intervals"][0]["payloads"][0]["type"],
+        "SITE_USAGE"
+    );
+    assert_eq!(first["payloadDescriptors"][0]["payloadLabel"], "SITE_USAGE");
+    assert_eq!(first["payloadDescriptors"][0]["payloadType"], "USAGE");
 }

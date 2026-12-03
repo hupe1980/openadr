@@ -8,7 +8,7 @@ use openadr::{
     core::{Access, Grant, IntervalExpander, ReportSchedule, Role, Timeline, active_window},
     model::{
         ClientId, Duration, EventRequest, Interval, IntervalPeriod, ObjectId, Priority, StartTime,
-        Target, Timestamp, Value, ValuesMap,
+        Target, Targeting, Timestamp, Value, ValuesMap,
     },
 };
 use proptest::prelude::*;
@@ -297,31 +297,38 @@ proptest! {
     /// A reader never sees a target it did not ask for, nor one the object does not carry.
     ///
     /// This is target hiding stated as an invariant rather than as three examples: the visible set
-    /// is always a subset of both the request and the object.
+    /// is always a subset of both the grant and the object: a target the VEN was not granted never
+    /// appears, and a nested list appears only whole and only when every string of it is granted
+    /// `[Def §Targeted Objects]`.
     #[test]
-    fn visible_targets_are_a_subset_of_both_the_request_and_the_object(
+    fn visible_targets_are_a_subset_of_both_the_grant_and_the_object(
         granted in prop::collection::vec(0usize..8, 0..5),
         requested in prop::collection::vec(0usize..8, 0..5),
         on_object in prop::collection::vec(0usize..8, 0..5),
+        nested_on_object in prop::collection::vec(prop::collection::vec(0usize..8, 1..4), 0..3),
     ) {
+        let grant: Vec<Target> = granted.iter().map(|i| label(*i)).collect();
         let role = Role::Ven {
             client_id: ClientId::new("c").unwrap(),
-            grant: Grant::from_targets(granted.iter().map(|i| label(*i))),
+            grant: Grant::from_targets(grant.clone()),
         };
         let requested: Vec<Target> = requested.iter().map(|i| label(*i)).collect();
         let object: Vec<Target> = on_object.iter().map(|i| label(*i)).collect();
+        let nested: Vec<Vec<Target>> = nested_on_object
+            .iter()
+            .map(|l| l.iter().map(|i| label(*i)).collect())
+            .collect();
+        let targeting = Targeting { targets: &object, nested: &nested };
 
-        let access = Access::list(role, requested.clone());
-        if let Some(visible) = access.visible_targets(&object) {
-            for t in &visible {
+        let access = Access::list(role, requested);
+        if let Some(visible) = access.visible(targeting) {
+            for t in &visible.targets {
                 prop_assert!(object.contains(t), "leaked a target the object does not carry");
-                if !object.is_empty() {
-                    prop_assert!(requested.contains(t), "leaked a target nobody asked for");
-                    prop_assert!(
-                        granted.iter().any(|i| &label(*i) == t),
-                        "leaked a target that was never granted"
-                    );
-                }
+                prop_assert!(grant.contains(t), "leaked a target that was never granted");
+            }
+            for list in &visible.nested {
+                prop_assert!(nested.contains(list), "invented a nested list");
+                prop_assert!(list.iter().all(|t| grant.contains(t)), "leaked a partly granted list");
             }
         }
     }
@@ -345,8 +352,8 @@ proptest! {
         );
         let bl = Access::list(Role::BusinessLogic, requested);
 
-        if ven.admits(&object) {
-            prop_assert!(bl.admits(&object), "a VEN saw an object business logic could not");
+        if ven.admits(Targeting::plain(&object)) {
+            prop_assert!(bl.admits(Targeting::plain(&object)), "a VEN saw an object business logic could not");
         }
     }
 
@@ -371,8 +378,8 @@ proptest! {
         let mut large = small.clone();
         large.push(label(extra));
 
-        if with(small).admits(&object) {
-            prop_assert!(with(large).admits(&object), "a wider grant lost visibility");
+        if with(small).admits(Targeting::plain(&object)) {
+            prop_assert!(with(large).admits(Targeting::plain(&object)), "a wider grant lost visibility");
         }
     }
 }
@@ -581,7 +588,9 @@ fn descriptor(
         payload_type: "USAGE".parse().unwrap(),
         reading_type: None,
         units: None,
+        payload_label: None,
         targets: Vec::new(),
+        nested_targets: Vec::new(),
         aggregate: false,
         start_interval,
         num_intervals,
@@ -589,6 +598,7 @@ fn descriptor(
         frequency,
         repeat,
         report_intervals: openadr::model::ReportIntervals::default(),
+        conditions: None,
     }
 }
 
