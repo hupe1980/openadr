@@ -115,7 +115,9 @@ subscriptions, target-hidden like a webhook body.
 ## Transport security
 
 `--tls-cert` and `--tls-key` serve the API over TLS 1.2+ with ALPN offering h2 and http/1.1, with no
-reverse proxy needed. The certificate is validated before the port opens.
+reverse proxy needed. The certificate is validated before the port opens. Key exchange prefers the
+post-quantum hybrid X25519MLKEM768 on every connection, including PostgreSQL; `openadr version`
+names it, and [the TLS provider](@/docs/client.md#tls-provider) can be your own.
 
 `--tls-client-ca` refuses any connection whose client certificate that CA did not issue, during the
 handshake. It is a **network gate, not an identity**: who the caller *is* stays with the credential.

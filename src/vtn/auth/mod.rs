@@ -18,7 +18,7 @@ mod jwt;
 
 #[cfg(feature = "internal-auth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "internal-auth")))]
-pub use internal::{InternalAuth, InternalAuthBuilder};
+pub use internal::{InternalAuth, InternalAuthBuilder, WeakSigningKey};
 #[cfg(feature = "external-auth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "external-auth")))]
 pub use jwt::{JwtAuthenticator, JwtConfig};

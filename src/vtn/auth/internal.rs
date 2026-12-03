@@ -29,6 +29,14 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
 use super::{AuthError, Authenticator, Principal, Scopes, TokenError};
+
+/// HS256 keys shorter than the hash output are weak (RFC 7518 §3.2).
+const MIN_SIGNING_KEY: usize = 32;
+
+/// A token signing key shorter than 32 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a token signing key must be at least 32 bytes (RFC 7518 §3.2); got {0}")]
+pub struct WeakSigningKey(pub usize);
 use crate::model::{
     ClientCredentialRequest, ClientCredentialResponse, ClientId, OAuthError, OAuthErrorKind,
 };
@@ -216,13 +224,17 @@ impl InternalAuthBuilder {
         self
     }
 
-    /// The key tokens are signed with.
+    /// The key tokens are signed with: at least 32 bytes, as HS256 requires (RFC 7518 §3.2).
     ///
     /// Supply one when more than one VTN instance serves the same clients; without it each process
     /// generates its own and a restart invalidates outstanding tokens.
-    pub fn signing_key(mut self, key: impl Into<Vec<u8>>) -> Self {
-        self.signing_key = Some(key.into());
-        self
+    pub fn signing_key(mut self, key: impl Into<Vec<u8>>) -> Result<Self, WeakSigningKey> {
+        let key = key.into();
+        if key.len() < MIN_SIGNING_KEY {
+            return Err(WeakSigningKey(key.len()));
+        }
+        self.signing_key = Some(key);
+        Ok(self)
     }
 
     /// The `iss` claim, and the audience tokens are minted for. Defaults to the token URL.
@@ -272,8 +284,8 @@ impl InternalAuthBuilder {
         });
         InternalAuth {
             clients: self.clients,
-            encoding: EncodingKey::from_secret(&key),
-            decoding: DecodingKey::from_secret(&key),
+            encoding: EncodingKey::from_secret(&key).expect("signing keys are never empty"),
+            decoding: DecodingKey::from_secret(&key).expect("signing keys are never empty"),
             issuer: self.issuer,
             token_url: self.token_url,
             ttl: self.ttl,
@@ -422,6 +434,17 @@ mod tests {
             client_secret: secret.into(),
             scope: scope.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_signing_key_shorter_than_the_hash_is_refused() {
+        let builder = || InternalAuth::builder("https://vtn.test/auth/token");
+        assert_eq!(
+            builder().signing_key(vec![1; 31]).unwrap_err(),
+            WeakSigningKey(31)
+        );
+        assert!(builder().signing_key(Vec::new()).is_err());
+        assert!(builder().signing_key(vec![1; 32]).is_ok());
     }
 
     fn auth() -> InternalAuth {

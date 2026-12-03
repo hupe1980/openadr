@@ -336,3 +336,63 @@ async fn count(storage: &SharedStorage) -> u64 {
         .unwrap()
         .count
 }
+
+#[tokio::test]
+async fn negotiates_the_post_quantum_hybrid() {
+    // 041-post-quantum-tls/SR-001: a default build offers X25519MLKEM768 first, so a client and the
+    // listener settle on it in the first flight, with nothing configured.
+    let ca = Authority::new("openadr test CA");
+    let (certificate, key) = ca.issue(vec!["localhost".into()]);
+    let base = serve(TlsConfig::from_pem(certificate.as_bytes(), key.as_bytes()).unwrap()).await;
+    let port = base.split(':').nth(2).unwrap().split('/').next().unwrap();
+
+    let provider = openadr::install_crypto_provider().unwrap().clone();
+    assert_eq!(
+        format!("{:?}", provider.kx_groups[0].name()),
+        "X25519MLKEM768",
+        "the hybrid is preferred, not merely present"
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    use rustls::pki_types::pem::PemObject as _;
+    for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca.pem().as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let session = tls.get_ref().1;
+    assert_eq!(
+        session
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name())),
+        Some("X25519MLKEM768".into())
+    );
+    assert_eq!(
+        session.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+}
+
+#[test]
+fn the_version_command_names_the_key_exchange() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openadr"))
+        .arg("version")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let tls = stdout
+        .lines()
+        .find(|l| l.starts_with("tls"))
+        .expect(&stdout);
+    assert!(tls.contains("aws-lc-rs · X25519MLKEM768, X25519"), "{tls}");
+    assert!(tls.contains("TLS 1.3, TLS 1.2"), "{tls}");
+}

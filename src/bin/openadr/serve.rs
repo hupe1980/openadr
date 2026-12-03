@@ -635,7 +635,7 @@ fn build_authenticator(
                 };
             }
             if let Some(key) = options.token_key {
-                auth = auth.signing_key(key.into_bytes());
+                auth = auth.signing_key(key.into_bytes())?;
             } else {
                 tracing::warn!(
                     "no --token-key: this instance signs with a fresh random key, so a restart \

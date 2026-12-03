@@ -88,3 +88,28 @@ fn a_new_crate_is_named() {
         "the check must name the crate it did not expect"
     );
 }
+
+/// The crypto side of the footprint: aws-lc-rs everywhere, the hybrid first even where the
+/// storage driver builds its own provider, and ring nowhere.
+#[test]
+fn every_tls_role_is_on_aws_lc_rs_with_the_hybrid_first() {
+    for features in [&["--features", "postgres"][..], &["--all-features"][..]] {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "tree", "--locked", "-p", "openadr", "-e", "features", "-i", "rustls",
+            ])
+            .args(["--target", "all", "--no-default-features"])
+            .args(features)
+            .output()
+            .expect("cargo runs");
+        let tree = String::from_utf8(output.stdout).expect("cargo tree prints UTF-8");
+        for wanted in [r#"feature "aws_lc_rs""#, r#"feature "prefer-post-quantum""#] {
+            assert!(tree.contains(wanted), "{features:?}: rustls lacks {wanted}");
+        }
+        assert!(
+            !tree.contains(r#"feature "ring""#),
+            "{features:?}: ring is back"
+        );
+    }
+}

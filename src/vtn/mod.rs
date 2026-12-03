@@ -847,6 +847,7 @@ impl Vtn {
             addr = ?listener.local_addr()?,
             base_path = %self.state.config.base_path,
             scheme = "https",
+            key_exchange = ?server_config.crypto_provider().kx_groups.first().map(|g| g.name()),
             "VTN listening"
         );
         let background = self.spawn_background();

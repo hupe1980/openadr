@@ -27,7 +27,8 @@
 //! Storage backends are `sqlite` and `postgres`; authentication backends are `internal-auth` and
 //! `external-auth`; push transports are `webhook` and `mqtt`. Every flag is read by a `cfg`.
 //! A subscriber can enable `webhook-signature` or `mqtt` on its own. TLS roles use the process
-//! provider, with a ring fallback when the default `tls-ring` feature is enabled.
+//! provider; the default `tls-aws-lc-rs` feature installs aws-lc-rs, post-quantum hybrid first, when
+//! the application installed none.
 //!
 //! ## Serving
 //!

@@ -3,7 +3,7 @@ rust-version = 1.88
 [features]
 client = [std]
 conformance = [client]
-default = [std, tls-ring]
+default = [std, tls-aws-lc-rs]
 external-auth = [vtn]
 internal-auth = [vtn]
 jiff = []
@@ -13,7 +13,7 @@ postgres = [vtn]
 sqlite = [vtn]
 std = []
 tls = [vtn]
-tls-ring = []
+tls-aws-lc-rs = []
 ven = [client]
 vtn = [std]
 webhook = [vtn, webhook-signature]
@@ -8711,7 +8711,7 @@ pub fn openadr::vtn::auth::InternalAuthBuilder::client_hashed(self, impl core::c
 pub fn openadr::vtn::auth::InternalAuthBuilder::clock(self, alloc::rcs::arc::Arc<dyn openadr::core::Clock>) -> Self
 pub fn openadr::vtn::auth::InternalAuthBuilder::issuer(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn openadr::vtn::auth::InternalAuthBuilder::max_concurrent_verifications(self, usize) -> Self
-pub fn openadr::vtn::auth::InternalAuthBuilder::signing_key(self, impl core::convert::Into<alloc::vec::Vec<u8>>) -> Self
+pub fn openadr::vtn::auth::InternalAuthBuilder::signing_key(self, impl core::convert::Into<alloc::vec::Vec<u8>>) -> core::result::Result<Self, openadr::vtn::auth::WeakSigningKey>
 pub fn openadr::vtn::auth::InternalAuthBuilder::ttl(self, core::time::Duration) -> Self
 impl core::fmt::Debug for openadr::vtn::auth::InternalAuthBuilder
 pub fn openadr::vtn::auth::InternalAuthBuilder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -8853,6 +8853,28 @@ impl core::marker::Unpin for openadr::vtn::auth::StaticTokenAuth
 impl core::marker::UnsafeUnpin for openadr::vtn::auth::StaticTokenAuth
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::vtn::auth::StaticTokenAuth
 impl core::panic::unwind_safe::UnwindSafe for openadr::vtn::auth::StaticTokenAuth
+pub struct openadr::vtn::auth::WeakSigningKey(pub usize)
+impl core::clone::Clone for openadr::vtn::auth::WeakSigningKey
+pub fn openadr::vtn::auth::WeakSigningKey::clone(&self) -> Self
+impl core::cmp::Eq for openadr::vtn::auth::WeakSigningKey
+impl core::cmp::PartialEq for openadr::vtn::auth::WeakSigningKey
+pub fn openadr::vtn::auth::WeakSigningKey::eq(&self, &Self) -> bool
+impl core::error::Error for openadr::vtn::auth::WeakSigningKey
+impl core::fmt::Debug for openadr::vtn::auth::WeakSigningKey
+pub fn openadr::vtn::auth::WeakSigningKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for openadr::vtn::auth::WeakSigningKey
+pub fn openadr::vtn::auth::WeakSigningKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for openadr::vtn::auth::WeakSigningKey
+impl core::marker::StructuralPartialEq for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Forget for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Freeze for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Move for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Send for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Sync for openadr::vtn::auth::WeakSigningKey
+impl core::marker::Unpin for openadr::vtn::auth::WeakSigningKey
+impl core::marker::UnsafeUnpin for openadr::vtn::auth::WeakSigningKey
+impl core::panic::unwind_safe::RefUnwindSafe for openadr::vtn::auth::WeakSigningKey
+impl core::panic::unwind_safe::UnwindSafe for openadr::vtn::auth::WeakSigningKey
 pub trait openadr::vtn::auth::Authenticator: core::marker::Send + core::marker::Sync + 'static
 pub fn openadr::vtn::auth::Authenticator::allows_anonymous(&self) -> bool
 pub fn openadr::vtn::auth::Authenticator::authenticate<'life0, 'life1, 'async_trait>(&'life0 self, core::option::Option<&'life1 str>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::vtn::auth::Principal, openadr::vtn::auth::AuthError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait

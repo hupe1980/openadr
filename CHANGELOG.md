@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.13.0] — 2026-12-03
+
+Post-quantum TLS by default, on one crypto provider: aws-lc-rs.
+
+### Breaking
+
+- `tls-ring` is gone; the default feature is `tls-aws-lc-rs`. It installs aws-lc-rs, with the
+  hybrid X25519MLKEM768 first, only when the application installed no provider. ring is no longer
+  a dependency of any feature.
+- `InternalAuthBuilder::signing_key` returns `Result` and refuses keys shorter than 32 bytes
+  (`WeakSigningKey`, RFC 7518 §3.2); so does `--token-key`.
+
+### Changed
+
+- PostgreSQL TLS, credential sealing and JWT signing and validation run on aws-lc-rs
+  (jsonwebtoken 12). Values sealed by earlier releases still open.
+- `openadr version` prints the TLS provider, key exchange groups, protocol versions and FIPS mode;
+  the TLS listener logs its preferred key exchange at start and the negotiated one per connection
+  at debug level.
+
 ## [0.12.0] — 2026-12-03
 
 OpenADR 3 **1.1.0** (Alliance release of 2026-12-01), as a hard cut: there is no 3.1.0 mode.
@@ -448,6 +468,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.13.0]: https://github.com/hupe1980/openadr/releases/tag/v0.13.0
 [0.12.0]: https://github.com/hupe1980/openadr/releases/tag/v0.12.0
 [0.11.1]: https://github.com/hupe1980/openadr/releases/tag/v0.11.1
 [0.11.0]: https://github.com/hupe1980/openadr/releases/tag/v0.11.0

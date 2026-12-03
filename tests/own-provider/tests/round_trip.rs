@@ -1,4 +1,6 @@
-//! A downstream application chooses its own provider and trusts its private VTN.
+//! A downstream application installs its own provider — here a post-quantum-only one — and the
+//! crate uses it unchanged: with default features off nothing else could be installed, and every
+//! handshake below can only succeed over X25519MLKEM768.
 use std::sync::Arc;
 
 use openadr::{
@@ -29,11 +31,15 @@ impl Meter for UsageMeter {
 }
 
 #[tokio::test]
-async fn aws_lc_ven_reports_over_verified_https() {
-    // 032-tls-provider/SR-001. Run in its own binary so no other test installs a provider.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .unwrap();
+async fn the_applications_provider_is_used_unchanged() {
+    // 041-post-quantum-tls/SR-003, 032-tls-provider/SR-001. Its own binary, so nothing else
+    // installs a provider first.
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+    .install_default()
+    .unwrap();
     let installed = rustls::crypto::CryptoProvider::get_default().unwrap();
 
     let ca_key = rcgen::KeyPair::generate().unwrap();

@@ -45,14 +45,12 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Application-selected TLS provider
+      - name: One crypto provider, the application's when it installs one
         run: |
-          graph=$(cargo tree --locked -p aws-lc-consumer -e features,no-dev -i rustls)
-          grep -F 'rustls feature "aws_lc_rs"' <<< "$graph"
-          if grep -F 'rustls feature "ring"' <<< "$graph"; then exit 1; fi
-          release_graph=$(cargo tree --locked --color never -p openadr --all-features -e normal,build --prefix none)
-          if grep -E '^aws-lc-(rs|sys) v' <<< "$release_graph"; then exit 1; fi
-          cargo test --locked -p aws-lc-consumer
+          if cargo tree --locked --workspace --all-features -e normal,build,dev -i ring 2>/dev/null | grep -q .; then
+            echo "ring is back in the graph"; exit 1
+          fi
+          cargo test --locked -p own-provider
           cargo test --locked -p openadr --no-default-features --features ven --test missing_provider
 
       - name: Consumer-selected JSON number precision

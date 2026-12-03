@@ -77,7 +77,7 @@ $ cargo add openadr --features ven                   # the VEN loop, on top of t
 $ cargo add openadr --features conformance           # measure any VTN
 ```
 
-Features: `std` and `tls-ring` (default) · `jiff` · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
+Features: `std` and `tls-aws-lc-rs` (default) · `jiff` · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
 `internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `websocket` · `mdns` · `tls`. CI
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
 
@@ -85,7 +85,9 @@ Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features 
 only on `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros` and `thiserror`. Drop
 `-F std` for `no_std`.
 
-For a VEN using AWS-LC, see [TLS provider selection](https://hupe1980.github.io/openadr/docs/client/#selecting-a-tls-provider).
+TLS runs on aws-lc-rs with the post-quantum hybrid X25519MLKEM768 first; `openadr version` shows
+what a handshake offers. To bring your own provider, see
+[TLS provider](https://hupe1980.github.io/openadr/docs/client/#tls-provider).
 
 ## A durable VTN
 

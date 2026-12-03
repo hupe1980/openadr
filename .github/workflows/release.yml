@@ -119,7 +119,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       # The one thing a musl target needs here that the runner does not already have: a C compiler
-      # for the vendored C in the tree — `ring`, and SQLite under the `sqlite` feature. `musl-tools`
+      # for the vendored C in the tree — AWS-LC, and SQLite under the `sqlite` feature. `musl-tools`
       # pulls in `musl-dev`, which installs `<arch>-linux-musl-gcc`, and that is the name the `cc`
       # crate looks for by default. No `CC_*` or linker variable is needed: Rust's musl targets ship
       # a self-contained musl to link against.

@@ -40,14 +40,14 @@ allow = [
 ]
 confidence-threshold = 0.9
 
-[[licenses.clarify]]
-name = "ring"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
-
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+deny = [
+    # One crypto provider: aws-lc-rs. ring has no ML-KEM, so it can never offer the post-quantum
+    # hybrid, and a second provider is a second library to evaluate.
+    { name = "ring", reason = "aws-lc-rs is the crate's only crypto provider" },
+]
 
 [sources]
 unknown-registry = "deny"

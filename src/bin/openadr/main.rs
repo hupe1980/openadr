@@ -99,6 +99,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 env!("CARGO_PKG_VERSION"),
                 openadr::SPEC_VERSION
             );
+            #[cfg(any(
+                feature = "client",
+                feature = "external-auth",
+                feature = "tls",
+                feature = "webhook",
+                feature = "mqtt",
+            ))]
+            println!("{}", tls_line());
             Ok(())
         }
         Some("help") | Some("--help") | None => {
@@ -286,6 +294,38 @@ fn hash_secret(_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .into())
 }
 
+/// What a handshake offers, read from the live provider so it cannot drift from it.
+#[cfg(any(
+    feature = "client",
+    feature = "external-auth",
+    feature = "tls",
+    feature = "webhook",
+    feature = "mqtt",
+))]
+fn tls_line() -> String {
+    let Ok(provider) = openadr::install_crypto_provider() else {
+        return "tls      no provider installed".into();
+    };
+    let groups: Vec<String> = provider
+        .kx_groups
+        .iter()
+        .map(|g| format!("{:?}", g.name()))
+        .collect();
+    let mut versions: Vec<String> = Vec::new();
+    for suite in &provider.cipher_suites {
+        let v = format!("{:?}", suite.version().version).replace("TLSv1_", "TLS 1.");
+        if !versions.contains(&v) {
+            versions.push(v);
+        }
+    }
+    format!(
+        "tls      aws-lc-rs · {} · {} · FIPS {}",
+        groups.join(", "),
+        versions.join(", "),
+        if provider.fips() { "yes" } else { "no" }
+    )
+}
+
 fn print_help() {
     println!(
         "openadr {} — OpenADR {} tooling
@@ -303,7 +343,7 @@ USAGE:
     openadr discover                   find local VTNs on this network over mDNS
     openadr explain [<name>]           what a problem type or a conformance check means
     openadr hash-secret <SECRET>       hash a client secret for --client-hashed
-    openadr version                    print the version
+    openadr version                    print the version and what a TLS handshake offers
     openadr help                       print this message
 
     `openadr vtn --help`, `openadr get --help` and `openadr conformance --help` have the

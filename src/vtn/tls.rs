@@ -268,6 +268,14 @@ pub(super) async fn serve(
                 }
             };
 
+            let session = stream.get_ref().1;
+            tracing::debug!(
+                %peer,
+                version = ?session.protocol_version(),
+                key_exchange = ?session.negotiated_key_exchange_group().map(|g| g.name()),
+                "TLS established"
+            );
+
             // The peer's chain, captured once here rather than looked up per request: it is a
             // property of the connection, and every request on it shares one.
             let certificates = stream

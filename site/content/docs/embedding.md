@@ -14,14 +14,14 @@ compile without `std`.
 |---|---|---|
 | *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros`, `thiserror` |
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
-| `tls-ring` *(default)* | ring fallback for TLS roles | `rustls/ring` only when rustls is in use |
+| `tls-aws-lc-rs` *(default)* | installs aws-lc-rs, post-quantum hybrid first, when the application installed no provider | `rustls/aws_lc_rs` only when rustls is in use |
 | `jiff` | `Timestamp` to and from `jiff::Timestamp`, `Duration` from `jiff::SignedDuration` — `no_std`-capable | — |
 | `client` | the HTTP client | `reqwest`, `rustls`, `tokio`, `url` |
 | `ven` | the VEN runtime loop, on top of `client` | `async-trait` |
 | `conformance` | the black-box suite, on top of `client` | — |
 | `vtn` | the server | `axum`, `tower`, `tower-http`, `tokio`, `uuid`, `sha2`, `base64` |
-| `sqlite` | SQLite storage | `sqlx`, `ring` |
-| `postgres` | PostgreSQL storage | `sqlx`, `ring` |
+| `sqlite` | SQLite storage | `sqlx`, `aws-lc-rs` |
+| `postgres` | PostgreSQL storage, TLS on aws-lc-rs | `sqlx`, `aws-lc-rs` |
 | `internal-auth` | the VTN's own `/auth/token` | `jsonwebtoken`, `argon2`, `rand` |
 | `external-auth` | JWT validation against a JWKS | `jsonwebtoken`, `reqwest`, `rustls` |
 | `webhook` | webhook delivery | `reqwest`, `rustls`, `rand`, `hmac`, `sha2` |

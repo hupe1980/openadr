@@ -301,7 +301,7 @@ async fn a_symmetric_key_in_a_key_set_is_never_used() {
     let forged = jsonwebtoken::encode(
         &header,
         &valid_claims(),
-        &EncodingKey::from_secret(b"secret-the-whole-world-can-read"),
+        &EncodingKey::from_secret(b"secret-the-whole-world-can-read").unwrap(),
     )
     .unwrap();
 
@@ -559,4 +559,97 @@ async fn an_outage_is_503_end_to_end_and_never_a_challenge() {
         response.headers().get("www-authenticate").is_none(),
         "an outage is not a rejection of the credential"
     );
+}
+
+/// Every algorithm the validator admits, under the crypto backend the crate ships: the published
+/// key accepts, a key of the same family that is not published refuses.
+#[tokio::test]
+async fn every_admitted_algorithm_accepts_its_key_and_refuses_another() {
+    use jsonwebtoken::jwk::Jwk;
+    use rcgen::{
+        KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256,
+    };
+
+    fn key(alg: Algorithm) -> EncodingKey {
+        let (pair, rsa) = match alg {
+            Algorithm::RS256 | Algorithm::PS256 => (KeyPair::generate_for(&PKCS_RSA_SHA256), true),
+            Algorithm::ES256 => (KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256), false),
+            Algorithm::ES384 => (KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384), false),
+            Algorithm::EdDSA => (KeyPair::generate_for(&PKCS_ED25519), false),
+            other => unreachable!("{other:?} is not admitted"),
+        };
+        let der = pair.unwrap().serialize_der();
+        match alg {
+            _ if rsa => EncodingKey::from_rsa_der(pkcs1(&der)),
+            // jsonwebtoken reads only the 48-byte PKCS#8 v1 form of an Ed25519 key; the generator
+            // writes v2, which appends the public key. Both carry the seed at the same offset.
+            Algorithm::EdDSA => {
+                let mut v1 = hex("302e020100300506032b657004220420");
+                v1.extend_from_slice(&der[16..48]);
+                EncodingKey::from_ed_der(&v1)
+            }
+            _ => EncodingKey::from_ec_der(&der),
+        }
+    }
+
+    /// The PKCS#1 key inside a PKCS#8 wrapper: the body of its last element, an OCTET STRING.
+    fn pkcs1(der: &[u8]) -> &[u8] {
+        fn tlv(at: &[u8]) -> (usize, usize) {
+            match at[1] {
+                n if n < 0x80 => (2, n as usize),
+                n => {
+                    let width = (n & 0x7f) as usize;
+                    let len = at[2..2 + width]
+                        .iter()
+                        .fold(0, |acc, b| acc << 8 | *b as usize);
+                    (2 + width, len)
+                }
+            }
+        }
+        let (header, _) = tlv(der);
+        let mut at = header;
+        loop {
+            let (h, len) = tlv(&der[at..]);
+            if at + h + len == der.len() {
+                return &der[at + h..];
+            }
+            at += h + len;
+        }
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    for alg in [
+        Algorithm::RS256,
+        Algorithm::PS256,
+        Algorithm::ES256,
+        Algorithm::ES384,
+        Algorithm::EdDSA,
+    ] {
+        let published = key(alg);
+        let mut public =
+            serde_json::to_value(Jwk::from_encoding_key(&published, alg).unwrap()).unwrap();
+        public["kid"] = json!(KID);
+        let server = Jwks::serve(json!({"keys": [public]})).await;
+        let auth = server.authenticator();
+
+        let mut header = Header::new(alg);
+        header.kid = Some(KID.to_string());
+        let genuine = jsonwebtoken::encode(&header, &valid_claims(), &published).unwrap();
+        let forged = jsonwebtoken::encode(&header, &valid_claims(), &key(alg)).unwrap();
+
+        assert!(
+            auth.authenticate(Some(&genuine)).await.is_ok(),
+            "{alg:?} refused its own key"
+        );
+        assert!(
+            auth.authenticate(Some(&forged)).await.is_err(),
+            "{alg:?} accepted another key"
+        );
+    }
 }

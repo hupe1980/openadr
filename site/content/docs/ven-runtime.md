@@ -10,7 +10,7 @@ $ cargo add openadr --features ven
 
 [The client](@/docs/client.md) is the transport. The runtime is the loop on top of it: everything a
 VEN does that is not business logic. It uses the TLS provider and trust roots of the client you pass
-to it; see [Configure TLS for an embedded VEN](@/docs/client.md#selecting-a-tls-provider).
+to it; see [TLS provider](@/docs/client.md#tls-provider).
 
 ```rust
 use openadr::client::{Client, VirtualEndNode};

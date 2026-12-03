@@ -378,8 +378,8 @@ fn algorithm_of(key: &jwk::Jwk) -> Option<Algorithm> {
         },
         AlgorithmParameters::OctetKeyPair(_) => Some(Algorithm::EdDSA),
         // `OctetKey` is a symmetric secret, and a symmetric secret in a *published* key set is not
-        // a secret. Refused rather than used.
-        AlgorithmParameters::OctetKey(_) => None,
+        // a secret. Refused rather than used; so is any key type added after this was written.
+        _ => None,
     }
 }
 

@@ -25,8 +25,8 @@
 //!
 //! [`MemoryStorage`]: super::MemoryStorage
 
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use super::StorageError;
 
@@ -229,6 +229,14 @@ mod tests {
         // tells a reader which subscribers share a credential.
         let s = sealer();
         assert_ne!(s.seal("same").unwrap(), s.seal("same").unwrap());
+    }
+
+    #[test]
+    fn a_value_sealed_by_the_previous_release_still_opens() {
+        // Sealed by 0.12.0 (ring) under this key. AES-256-GCM is a standard, so a change of
+        // library must not change what a stored credential decrypts to.
+        let stored = "enc:v1:oTVro70QHX1Ryt37UnkwwHwVzO6wAlEPGC3ytnbYd1rbbUPJEpKE1VqWZsU=";
+        assert_eq!(sealer().unseal(stored).unwrap(), "subscriber-token");
     }
 
     #[test]

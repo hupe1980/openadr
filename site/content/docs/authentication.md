@@ -70,7 +70,7 @@ use openadr::vtn::auth::{InternalAuth, Scope, Scopes};
 let auth = InternalAuth::builder("https://vtn.example.com/openadr3/1.1.0/auth/token")
     .client("bl-1", &bl_secret, Scopes::new(Scope::BUSINESS_LOGIC))?
     .client_hashed("ven-1", &stored_argon2_hash, Scopes::new(Scope::VEN))
-    .signing_key(signing_key)
+    .signing_key(signing_key)? // at least 32 bytes
     .ttl(std::time::Duration::from_secs(3600))
     .build();
 ```
@@ -88,7 +88,7 @@ let auth = InternalAuth::builder("https://vtn.example.com/openadr3/1.1.0/auth/to
 - **Tokens are signed JWTs**, so several VTN instances sharing `--token-key` accept each other's
   tokens with no shared session store.
 
-Without `--token-key` each process generates a random key, so a restart invalidates outstanding
+`--token-key` must be at least 32 bytes (RFC 7518 §3.2). Without it each process generates a random key, so a restart invalidates outstanding
 tokens and clients fetch new ones. The binary warns.
 
 Errors are RFC 6749 bodies with a `400`, except a `503`, which means the VTN could not attempt the
