@@ -2,7 +2,8 @@
 #
 # `--features` names exactly what this deployment uses: a smaller binary, and a build that fails
 # rather than starts if a flag is asked for that was not compiled in.
-FROM rust:1-slim AS build
+# Build on the Debian release the runtime image is, so the binary needs no newer glibc than it has.
+FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release --features vtn,client,sqlite,webhook,mqtt,websocket,internal-auth,mdns,tls \
