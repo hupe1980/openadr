@@ -386,7 +386,10 @@ async fn ensure_program(
             "programs",
             Some(&json!({
                 "programName": name,
-                "programLongName": format!("{long_name} (seeded by openadr dev)"),
+                "attributes": [{
+                    "type": "PROGRAM_LONG_NAME",
+                    "values": [format!("{long_name} (seeded by openadr dev)")],
+                }],
                 "eventPayloadDescriptors": [{
                     "payloadType": payload_type,
                     "units": units,
