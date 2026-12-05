@@ -29,7 +29,7 @@ features so the crate installs none of its own:
 
 ```toml
 [dependencies]
-openadr = { version = "0.13", default-features = false, features = ["ven"] }
+openadr = { version = "0.14", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 
@@ -187,7 +187,8 @@ match ven.events().get(&id).await {
   `invalid_client` means a wrong id or secret — reconfigure rather than retry.
 - `ClientError::Auth` is a token exchange that failed without such a body.
 - `ClientError::Encode` means the request was never sent: the body holds a value JSON cannot carry
-  exactly ([numeric precision](@/docs/spec-notes.md#numeric-precision)). Retrying won't help.
+  exactly ([numeric precision](@/docs/spec-notes.md#numeric-precision)), or an instant with a
+  fraction of a second (`floor_second()` it). Retrying won't help.
 
 ## Profile adapters
 

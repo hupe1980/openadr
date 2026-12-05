@@ -421,8 +421,14 @@ pub fn parse_body<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> Result<T, Ap
     }
     // `serde_json::Error` already ends its own message with "at line L column C"; naming the
     // position again in front of it printed it twice in every refusal this VTN has ever sent.
-    serde_json::from_slice(bytes)
-        .map_err(|e| ApiError::BadRequest(format!("malformed request body: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        ApiError::BadRequest(match e.classify() {
+            serde_json::error::Category::Data => {
+                format!("the request body does not match the 1.1.0 schema: {e}")
+            }
+            _ => format!("the request body is not JSON: {e}"),
+        })
+    })
 }
 
 /// Check an optional attribute list, which is the shape `program`, `ven` and `resource` use.

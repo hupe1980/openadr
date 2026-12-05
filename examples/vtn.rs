@@ -57,7 +57,8 @@ async fn seed(
     storage: &openadr::vtn::store::SharedStorage,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use openadr::core::Clock;
-    let now = SystemClock.now();
+    // Whole seconds: a store serves what it is handed, and the wire carries no fractions.
+    let now = SystemClock.now().floor_second();
 
     // The VEN object, with the grant on it. The VEN example registers under this same `venName`,
     // finds this object rather than creating a second, and inherits the target.

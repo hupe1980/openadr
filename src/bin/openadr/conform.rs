@@ -156,7 +156,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         print!("{report}");
     }
     let meta = openadr::conformance::RunMeta {
-        generated: openadr::model::Timestamp::now().to_string(),
+        generated: openadr::model::Timestamp::now().floor_second().to_string(),
         suite_version: env!("CARGO_PKG_VERSION").into(),
         spec_version: openadr::SPEC_VERSION.into(),
     };

@@ -360,6 +360,10 @@ pub struct ResourceQuery {
 /// `modificationDateTime`; they are *not* responsible for authorization, which happens a layer up so
 /// that every backend enforces exactly the same rules.
 ///
+/// Every `now` is whole seconds, as a [`Vtn`](crate::vtn::Vtn)'s clock is: what a backend stamps is
+/// served, and the wire refuses a fraction of a second `[CL API-04]`. A caller with its own clock
+/// passes [`Timestamp::floor_second`].
+///
 /// # Why every mutation takes a [`Fanout`]
 ///
 /// Because the notification has to be queued in the *same* transaction as the change. The caller

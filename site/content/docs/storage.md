@@ -66,10 +66,10 @@ Columns keep queries indexable. Cascades and uniqueness live in the schema.
 interval expansion, not a stored field; answering it at read time would expand every event on every
 request.
 
-**Timestamps are stored fixed-width**, nine fractional digits. `Timestamp`'s `Display` prints the
-fewest digits needed, and compared as text `…:00.55Z` sorts before `…:00.5Z` (`5` is below `Z` in
-ASCII). Collections are ordered by `(created_at, id)` for repeatable offset pagination, which
-variable-width text would break.
+**Timestamps are stored in their wire form**: whole seconds, UTC, always 20 characters
+(`2026-01-20T01:01:00Z`), so text order is time order. The VTN's clock ticks in whole seconds, so
+what it stores is what it serves. Collections are ordered by `(created_at, id)` for repeatable
+offset pagination.
 
 ## Referential integrity
 
@@ -165,6 +165,7 @@ The conformance suite enforces three rules:
    call `fanout.deliveries(&object, operation)` — pure and synchronous, so it works inside a
    transaction — and insert the rows before committing. Pass `Fanout::none()` to skip
    notifications when calling storage directly.
-3. **Order by `(created_at, id)`,** to the nanosecond.
+3. **Order by `(created_at, id)`.** Every `now` a backend is handed is whole seconds, so objects
+   created in the same second are ordered by `id`.
 
 Then run the suite against it.

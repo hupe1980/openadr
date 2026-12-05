@@ -15,12 +15,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Unexpected};
 /// which is what makes a VTN answer `400` to `2026-01-20T01:01:00.000Z` from JavaScript's
 /// `toISOString()`.
 ///
-/// The wire carries whole seconds; the type does not insist on them, because a local clock
-/// measuring a wait to the next transition needs better than a second (D-122). Formatting —
-/// `Display` and `Serialize` alike — therefore writes the instant [floored to the
-/// second](Self::floor_second), in UTC, so nothing this crate emits breaks the rule above. A VTN
-/// stamps `createdDateTime` and `modificationDateTime` already floored, so what it stores is what
-/// it serves.
+/// The type holds nanoseconds, because a local clock measuring a wait to the next transition needs
+/// better than a second (D-122). The wire does not: **serializing an instant with a fraction of a
+/// second fails**, naming the instant, rather than moving it. Floor it with
+/// [`floor_second`](Self::floor_second) or build it from whole seconds. `Display` writes the
+/// instant exactly, fraction included, so a log shows the value held. A VTN's clock ticks in whole
+/// seconds, so nothing it stamps can trip this.
 ///
 /// To exchange an instant with jiff, enable the `jiff` feature for `From` both ways; with any
 /// other library, use [`as_second`](Self::as_second) and [`from_second`](Self::from_second).
@@ -42,6 +42,7 @@ impl Timestamp {
     }
 
     /// The instant floored to the whole second: what the wire can carry `[CL API-04]`.
+    #[must_use]
     pub fn floor_second(self) -> Self {
         let mut second = self.0.as_second();
         if self.0.subsec_nanosecond() < 0 {
@@ -112,10 +113,10 @@ fn out_of_range(error: jiff::Error) -> TimeError {
     TimeError::OutOfRange(error.to_string())
 }
 
-/// The wire form: whole seconds, UTC, `Z`.
+/// UTC with `Z`: the wire form for a whole second, and the fraction too when there is one.
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.floor_second().0, f)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -138,8 +139,14 @@ impl FromStr for Timestamp {
     }
 }
 
+/// Whole seconds only `[CL API-04]`: an instant with a fraction is refused, never moved.
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.subsec_nanosecond() != 0 {
+            return Err(serde::ser::Error::custom(TimeError::SubSecond(
+                self.to_string(),
+            )));
+        }
         serializer.collect_str(self)
     }
 }
@@ -172,6 +179,12 @@ pub enum TimeError {
     /// Not a valid ISO 8601 duration, or one the schema's pattern forbids.
     #[error("invalid ISO 8601 duration: {0}")]
     Duration(String),
+    /// An instant with a fraction of a second, which the wire cannot carry.
+    #[error(
+        "{0} has a fraction of a second, and OpenADR carries whole seconds [CL API-04]: floor it \
+         with Timestamp::floor_second, or build it from whole seconds"
+    )]
+    SubSecond(String),
     /// The caller requested a finite duration for the "forever" sentinel.
     #[error("expected a finite duration, received P9999Y")]
     ExpectedFinite,
@@ -248,7 +261,10 @@ impl fmt::Display for StartTime {
 
 impl Serialize for StartTime {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
+        match self {
+            StartTime::Now => s.serialize_str(NOW_CANONICAL),
+            StartTime::At(t) => t.serialize(s),
+        }
     }
 }
 
@@ -625,6 +641,8 @@ pub(crate) fn is_schema_duration(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{StartTime, Timestamp};
+
     #[cfg(feature = "jiff")]
     #[test]
     fn every_jiff_instant_round_trips() {
@@ -643,17 +661,53 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_second_instant_is_written_floored() {
-        let at = Timestamp::from_nanosecond(1_773_446_400_999_999_999).unwrap();
-        assert_eq!(at.to_string(), "2026-03-14T00:00:00Z");
+    fn a_sub_second_instant_is_refused_on_the_wire_not_moved() {
+        // 16:00:00.5 written as 16:00:00 starts a cap half a second early, and says nothing.
+        let at: Timestamp = "2026-01-01T16:00:00Z".parse().unwrap();
+        let at = at
+            .checked_add(core::time::Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(at.to_string(), "2026-01-01T16:00:00.5Z");
+        let err = serde_json::to_string(&at).unwrap_err().to_string();
+        assert!(
+            err.contains("2026-01-01T16:00:00.5Z")
+                && err.contains("floor_second")
+                && err.contains("API-04"),
+            "{err}"
+        );
+        // The same instant nested in a start time, the way an event carries it.
+        assert!(serde_json::to_string(&StartTime::At(at)).is_err());
+        // Floored, it is the wire form.
         assert_eq!(
-            serde_json::to_string(&at).unwrap(),
-            r#""2026-03-14T00:00:00Z""#
+            serde_json::to_string(&at.floor_second()).unwrap(),
+            r#""2026-01-01T16:00:00Z""#
         );
         // Floored, not truncated: before the epoch the fraction rounds down too.
         let before = Timestamp::from_nanosecond(-1).unwrap();
+        assert!(serde_json::to_string(&before).is_err());
         assert_eq!(before.floor_second().as_second(), -1);
-        assert_eq!(before.to_string(), "1969-12-31T23:59:59Z");
+        assert_eq!(before.floor_second().to_string(), "1969-12-31T23:59:59Z");
+        assert_eq!(
+            serde_json::to_string(&StartTime::Now).unwrap(),
+            r#""0001-01-01T00:00:00Z""#
+        );
+    }
+
+    proptest::proptest! {
+        /// Whole seconds round-trip byte for byte; any fraction is refused.
+        #[test]
+        fn the_wire_carries_whole_seconds_or_nothing(
+            second in -62_135_596_800_i64..253_402_300_799,
+            nanos in 0_u32..1_000_000_000,
+        ) {
+            let whole = Timestamp::from_second(second).unwrap();
+            let json = serde_json::to_string(&whole).unwrap();
+            proptest::prop_assert_eq!(serde_json::from_str::<Timestamp>(&json).unwrap(), whole);
+            proptest::prop_assert_eq!(json.len(), 22);
+            let at = whole.checked_add(core::time::Duration::from_nanos(u64::from(nanos))).unwrap();
+            proptest::prop_assert_eq!(serde_json::to_string(&at).is_ok(), nanos == 0);
+            proptest::prop_assert_eq!(at.floor_second(), whole);
+        }
     }
 
     #[test]

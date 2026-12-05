@@ -105,8 +105,10 @@ async fn the_applications_provider_is_used_unchanged() {
         .create(&ProgramRequest::new("metering".parse().unwrap()))
         .await
         .unwrap();
-    // The first interval is ready to report. The second keeps the event in the active poll.
-    let start = Timestamp::now()
+    // The first interval is ready to report. The second keeps the event in the active poll. Whole
+    // seconds, because the wire refuses a fraction.
+    let now = Timestamp::now().floor_second();
+    let start = now
         .checked_sub(std::time::Duration::from_secs(120))
         .unwrap();
     let request = serde_json::from_value(json!({
@@ -114,7 +116,7 @@ async fn the_applications_provider_is_used_unchanged() {
         "intervalPeriod": {"start": start, "duration": "PT1M"},
         "intervals": [
             {"id": 0, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [60]}]},
-            {"id": 1, "intervalPeriod": {"start": Timestamp::now(), "duration": "PT1H"},
+            {"id": 1, "intervalPeriod": {"start": now, "duration": "PT1H"},
              "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [60]}]}
         ],
         "reportDescriptors": [{"payloadType": "USAGE", "startInterval": 0, "numIntervals": 1,

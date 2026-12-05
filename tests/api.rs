@@ -62,8 +62,18 @@ impl Harness {
     }
 
     fn with_policy(payload_policy: openadr::schema::Policy) -> Self {
-        let storage = MemoryStorage::shared();
         let notifier = RecordingNotifier::shared();
+        Self::build(payload_policy, now(), notifier.clone(), notifier)
+    }
+
+    /// A VTN whose clock reads `at` and whose deliveries go to `transport`.
+    fn build(
+        payload_policy: openadr::schema::Policy,
+        at: Timestamp,
+        transport: Arc<dyn openadr::vtn::notify::Notifier>,
+        notifier: Arc<RecordingNotifier>,
+    ) -> Self {
+        let storage = MemoryStorage::shared();
         let auth = StaticTokenAuth::new("http://vtn.test/auth/token")
             .with_business_logic(BL, ClientId::new("bl").unwrap())
             .with_ven(VEN_A, ClientId::new("client-a").unwrap())
@@ -88,8 +98,8 @@ impl Harness {
         let vtn = Vtn::builder()
             .storage(storage.clone())
             .authenticator(Arc::new(auth))
-            .clock(Arc::new(FixedClock::new(now())))
-            .notifier(notifier.clone())
+            .clock(Arc::new(FixedClock::new(at)))
+            .notifier(transport)
             .config(VtnConfig {
                 base_path: "/openadr3/1.1.0".into(),
                 payload_policy,
@@ -3360,4 +3370,133 @@ async fn report_conditions_without_a_reading_type_are_refused() {
         body["reportDescriptors"][0]["conditions"][1]["values"][0],
         json!(0.2)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wire fidelity: nothing written is moved, nothing read is dropped
+// ---------------------------------------------------------------------------
+
+/// Every RFC 3339 string in a body, wherever it is nested.
+fn instants(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if s.len() >= 20 && s.as_bytes()[10] == b'T' && s.ends_with('Z') => {
+            out.push(s.clone());
+        }
+        Value::Array(items) => items.iter().for_each(|v| instants(v, out)),
+        Value::Object(map) => map.values().for_each(|v| instants(v, out)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn a_vtn_on_a_sub_second_clock_serves_whole_seconds_everywhere() {
+    // Before the VTN read its clock in whole seconds, the in-memory outbox kept the clock's
+    // nanoseconds, and the dead-letter listing could not be written once the wire refused them.
+    #[derive(Debug)]
+    struct Gone;
+    #[async_trait::async_trait]
+    impl openadr::vtn::notify::Notifier for Gone {
+        fn handles(&self, _: openadr::vtn::notify::Channel) -> bool {
+            true
+        }
+        async fn deliver(
+            &self,
+            _: &openadr::vtn::notify::Delivery,
+            _: u32,
+        ) -> Result<(), openadr::vtn::notify::DeliveryFailure> {
+            Err(openadr::vtn::notify::DeliveryFailure::permanent("410 Gone"))
+        }
+        fn name(&self) -> &'static str {
+            "gone"
+        }
+    }
+
+    let at = now()
+        .checked_add(std::time::Duration::from_millis(750))
+        .unwrap();
+    let h = Harness::build(
+        openadr::schema::Policy::default(),
+        at,
+        Arc::new(Gone),
+        RecordingNotifier::shared(),
+    );
+    let (status, body) = h
+        .post(
+            "/subscriptions",
+            BL,
+            json!({
+                "clientName": "bl",
+                "objectOperations": [{
+                    "objects": ["PROGRAM"],
+                    "operations": ["CREATE"],
+                    "callbackUrl": "https://hooks.example.com/openadr",
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, program) = h.post("/programs", BL, json!({ "programName": "p" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{program}");
+    h.vtn.dispatcher().drain().await;
+
+    let mut seen = Vec::new();
+    instants(&program, &mut seen);
+    for path in ["/admin/outbox", "/admin/subscribers"] {
+        let response = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {BL}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!body.as_array().unwrap().is_empty(), "{path}: {body}");
+        instants(&body, &mut seen);
+    }
+    assert!(seen.len() >= 3, "{seen:?}");
+    for instant in &seen {
+        assert_eq!(instant, "2026-02-11T06:00:00Z", "{seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_programme_in_the_3_0_shape_is_refused_with_the_1_1_0_name() {
+    // 1.1.0 split `payloadDescriptors`. A client still sending it used to get a `201` and a
+    // programme without units, whose prices every VEN then read without knowing what they were.
+    let h = Harness::new();
+    let (status, body) = h
+        .post(
+            "/programs",
+            BL,
+            json!({
+                "programName": "day-ahead",
+                "payloadDescriptors": [{ "payloadType": "PRICE", "units": "KWH", "currency": "EUR" }]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["type"].as_str().unwrap().ends_with("/bad-request"),
+        "{body}"
+    );
+    let detail = body["detail"].as_str().unwrap();
+    for needle in [
+        "payloadDescriptors",
+        "eventPayloadDescriptors",
+        "reportPayloadDescriptors",
+        "API-01",
+    ] {
+        assert!(detail.contains(needle), "{needle} missing from {detail}");
+    }
+    let (_, programs) = h.get("/programs", Some(BL)).await;
+    assert_eq!(programs, json!([]), "a refused programme was stored");
 }

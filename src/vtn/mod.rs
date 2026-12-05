@@ -169,7 +169,7 @@ pub struct AppState {
     pub storage: SharedStorage,
     /// How credentials are resolved.
     pub authenticator: SharedAuthenticator,
-    /// Where time comes from.
+    /// Where time comes from, in whole seconds (see [`VtnBuilder::clock`]).
     pub clock: Arc<dyn Clock>,
     /// Server behaviour.
     pub config: Arc<VtnConfig>,
@@ -201,11 +201,24 @@ impl AppState {
         false
     }
 
-    /// The instant to stamp `createdDateTime` and `modificationDateTime` with: the clock, floored
-    /// to the whole second the wire carries `[Def §Datetime]` `[CL API-04]`, so a write's response
-    /// matches later reads.
+    /// The instant to stamp `createdDateTime` and `modificationDateTime` with: the clock, which
+    /// ticks in the whole seconds the wire carries `[Def §Datetime]` `[CL API-04]`.
     pub fn stamp(&self) -> crate::model::Timestamp {
-        self.clock.now().floor_second()
+        self.clock.now()
+    }
+}
+
+/// The VTN's clock: the injected one, floored to the second.
+///
+/// Every instant a VTN records — object stamps, outbox and breaker times, leases, retention cut-offs
+/// — comes from here, and every one of them may be served, so none can carry a fraction the wire
+/// would refuse `[CL API-04]`. One floor here rather than one per call site.
+#[derive(Debug)]
+struct WholeSeconds(Arc<dyn Clock>);
+
+impl Clock for WholeSeconds {
+    fn now(&self) -> crate::model::Timestamp {
+        self.0.now().floor_second()
     }
 }
 
@@ -345,7 +358,8 @@ impl<S> VtnBuilder<S> {
         self
     }
 
-    /// Override the clock, for tests and deterministic replay.
+    /// Override the clock, for tests and deterministic replay. The VTN reads it floored to the
+    /// whole second, because everything it stamps may be served.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -501,7 +515,7 @@ impl VtnBuilder<Ready> {
                 .storage
                 .expect("VtnBuilder<Ready> is only reachable through `storage`"),
             authenticator,
-            clock: self.clock,
+            clock: Arc::new(WholeSeconds(self.clock)),
             config: config.clone(),
             // An empty set rather than `NullNotifier`, so `GET /notifiers` reports
             // `WEBHOOK: false` and undeliverable subscriptions are refused.

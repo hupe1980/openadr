@@ -34,12 +34,12 @@ pub const PROBLEMS: &[ProblemType] = &[
     ProblemType {
         slug: "bad-request",
         status: Some(400),
-        meaning: "The request is malformed in a way the more specific types below do not cover. Not retryable unchanged.",
+        meaning: "The body is not JSON, or does not match the 1.1.0 schema: a missing or mistyped property, a value outside its pattern, or a key an earlier OpenADR 3 release used. `detail` names the field, and for a retired key its 1.1.0 name. Not retryable unchanged.",
     },
     ProblemType {
         slug: "invalid-payload",
         status: Some(400),
-        meaning: "The body parsed as JSON but failed validation — a field out of range, a missing required property, a pattern that does not match. `detail` names the field.",
+        meaning: "The body matches the schema, but a payload contradicts the enumeration for its type, and the VTN refuses that (strict payload policy). `detail` names each payload and what was expected.",
     },
     ProblemType {
         slug: "dangling-reference",

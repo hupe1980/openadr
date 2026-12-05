@@ -3769,6 +3769,7 @@ pub enum openadr::model::time::TimeError
 pub openadr::model::time::TimeError::Duration(alloc::string::String)
 pub openadr::model::time::TimeError::ExpectedFinite
 pub openadr::model::time::TimeError::OutOfRange(alloc::string::String)
+pub openadr::model::time::TimeError::SubSecond(alloc::string::String)
 pub openadr::model::time::TimeError::Timestamp(alloc::string::String)
 impl core::clone::Clone for openadr::model::time::TimeError
 pub fn openadr::model::time::TimeError::clone(&self) -> Self
@@ -4545,6 +4546,7 @@ pub enum openadr::model::TimeError
 pub openadr::model::TimeError::Duration(alloc::string::String)
 pub openadr::model::TimeError::ExpectedFinite
 pub openadr::model::TimeError::OutOfRange(alloc::string::String)
+pub openadr::model::TimeError::SubSecond(alloc::string::String)
 pub openadr::model::TimeError::Timestamp(alloc::string::String)
 impl core::clone::Clone for openadr::model::time::TimeError
 pub fn openadr::model::time::TimeError::clone(&self) -> Self

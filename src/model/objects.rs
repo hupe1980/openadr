@@ -646,6 +646,70 @@ impl<'a> Targeting<'a> {
 // Program
 // ---------------------------------------------------------------------------
 
+/// Programme keys an earlier OpenADR 3 release used.
+///
+/// Unknown keys are ignored, as the schema allows. These are refused, because each is a key a peer
+/// *meant*: ignoring it silently drops what it carried — units, most dangerously.
+const RETIRED_PROGRAM_KEYS: [&str; 10] = [
+    "payloadDescriptors",
+    "programLongName",
+    "retailerName",
+    "retailerLongName",
+    "programType",
+    "country",
+    "principalSubdivision",
+    "timeZoneOffset",
+    "bindingEvents",
+    "localPrice",
+];
+
+/// What 1.1.0 calls a retired programme key.
+fn replacement(key: &str) -> &'static str {
+    if key == "payloadDescriptors" {
+        "eventPayloadDescriptors and reportPayloadDescriptors [CL API-01]"
+    } else {
+        "an entry in attributes, where 3.1.0 moved it"
+    }
+}
+
+/// The guard behind [`RETIRED_PROGRAM_KEYS`]: reads only those keys, writes nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Retired;
+
+impl Serialize for Retired {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        serializer.serialize_map(Some(0))?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Guard;
+        impl<'de> serde::de::Visitor<'de> for Guard {
+            type Value = Retired;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a programme")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Retired, A::Error> {
+                if let Some(key) = map.next_key::<String>()? {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "`{key}` is not an OpenADR 3 1.1.0 programme field: use {}",
+                        replacement(&key)
+                    )));
+                }
+                Ok(Retired)
+            }
+        }
+        // Flattened, asking for these fields alone hands over only these keys, and leaves every
+        // other one to the field that owns it — so any key that arrives is a retired one.
+        deserializer.deserialize_struct("Retired", &RETIRED_PROGRAM_KEYS, Guard)
+    }
+}
+
 /// A link to a human- or machine-readable description of a programme.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgramDescription {
@@ -690,6 +754,9 @@ pub struct ProgramRequest {
         deserialize_with = "super::nested_targets"
     )]
     pub nested_targets: Vec<Vec<Target>>,
+    /// Refuses the keys earlier releases used; holds nothing. Build with [`ProgramRequest::new`].
+    #[serde(flatten)]
+    retired: Retired,
 }
 
 impl ProgramRequest {
@@ -704,6 +771,7 @@ impl ProgramRequest {
             attributes: None,
             targets: Vec::new(),
             nested_targets: Vec::new(),
+            retired: Retired,
         }
     }
 
@@ -1533,6 +1601,44 @@ mod tests {
 
     use super::*;
     use crate::std_shim::vec;
+
+    #[test]
+    fn a_retired_programme_key_is_refused_with_its_replacement() {
+        for key in RETIRED_PROGRAM_KEYS {
+            let body = serde_json::json!({ "programName": "p", key: "anything" });
+            let fields = serde_json::json!({
+                "id": "p1", "createdDateTime": "2026-01-01T00:00:00Z",
+                "modificationDateTime": "2026-01-01T00:00:00Z", "programName": "p", key: 1
+            });
+            for err in [
+                serde_json::from_value::<ProgramRequest>(body.clone()).unwrap_err(),
+                serde_json::from_str::<ProgramRequest>(&body.to_string()).unwrap_err(),
+                serde_json::from_value::<Program>(fields).unwrap_err(),
+            ] {
+                let err = err.to_string();
+                assert!(err.contains(key) && err.contains("use "), "{key}: {err}");
+            }
+        }
+        let err = serde_json::from_value::<ProgramRequest>(serde_json::json!({
+            "programName": "p",
+            "eventPayloadDescriptors": [{ "payloadType": "PRICE" }],
+            "payloadDescriptors": [{ "payloadType": "PRICE" }],
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("eventPayloadDescriptors and reportPayloadDescriptors [CL API-01]"),
+            "the old key beside the new one must not pass: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_programme_key_is_still_ignored_and_nothing_extra_is_written() {
+        let p: ProgramRequest =
+            serde_json::from_str(r#"{"programName":"p","x-vendor":{"a":1}}"#).unwrap();
+        assert_eq!(p, ProgramRequest::new("p".parse().unwrap()));
+        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"programName":"p"}"#);
+    }
 
     #[test]
     fn a_fractional_event_builds_in_one_chain() {

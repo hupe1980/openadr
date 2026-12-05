@@ -35,8 +35,8 @@ Match on `type`, not on `title` or `detail`, which may be reworded. `status` rep
 
 | `type` | Status | Meaning |
 |---|---|---|
-| `bad-request` | 400 | The request is malformed in a way the more specific types below do not cover. Not retryable unchanged. |
-| `invalid-payload` | 400 | The body parsed as JSON but failed validation — a field out of range, a missing required property, a pattern that does not match. `detail` names the field. |
+| `bad-request` | 400 | The body is not JSON, or does not match the 1.1.0 schema: a missing or mistyped property, a value outside its pattern, or a key an earlier OpenADR 3 release used. `detail` names the field, and for a retired key its 1.1.0 name. Not retryable unchanged. |
+| `invalid-payload` | 400 | The body matches the schema, but a payload contradicts the enumeration for its type, and the VTN refuses that (strict payload policy). `detail` names each payload and what was expected. |
 | `dangling-reference` | 400 | The body refers to an object that does not exist, typically a `programID` on an event. The URL was fine; the payload was not. |
 | `unsupported-media-type` | 415 | The body was labelled something other than `application/json` or an RFC 6839 `+json` type. |
 | `payload-too-large` | 413 | The body exceeds the VTN's configured limit. |

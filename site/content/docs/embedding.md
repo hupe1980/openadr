@@ -78,8 +78,18 @@ carries it exactly, and refused otherwise ([numeric precision](@/docs/spec-notes
 **A duration parser that follows the schema, not ISO 8601.** The specification's pattern forbids
 fractional hours and minutes and mutually excludes days and weeks, so `PT1.5H` is refused.
 
+**Instants in whole seconds on the wire.** `Timestamp` holds nanoseconds, so a local wait to the
+next transition is exact, but OpenADR carries whole seconds `[CL API-04]`. Serializing an instant
+with a fraction fails, naming it; `floor_second()` is the explicit fix. A VTN's clock ticks in whole
+seconds, and a `Storage` implementation is handed nothing else.
+
 **Time from your own library.** With `jiff`, `jiff::Timestamp::from(window.start)` and back, with no
 error to handle; the feature ties you to jiff 1. Otherwise, `as_nanosecond` and `from_nanosecond`.
+
+**Programmes in the 1.1.0 shape only.** A programme carrying `payloadDescriptors` (1.1.0 split it
+into `eventPayloadDescriptors` and `reportPayloadDescriptors`) or a 3.0 field 3.1.0 moved into
+`attributes` (`retailerName`, `programType`, …) fails to decode, naming the 1.1.0 key. Other unknown
+keys are ignored.
 
 **Durations that read like the User Guide.** `Duration::from_secs(3600)` writes `PT1H` and
 `from_nanos` writes `PT1H30M0.5S`. `TryFrom` takes a `core::time::Duration`, and with `jiff` a

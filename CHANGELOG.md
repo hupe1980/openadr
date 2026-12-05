@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.14.0] — 2026-12-05
+
+Nothing written is silently moved, nothing read is silently dropped.
+
+### Breaking
+
+- Serializing a `Timestamp` with a fraction of a second fails (`TimeError::SubSecond`, naming the
+  instant and `Timestamp::floor_second`); the client reports it as `ClientError::Encode` before
+  sending. It used to be floored, so a start of 16:00:00.5 went out as 16:00:00.
+- `Timestamp`'s `Display` writes the instant exactly, fraction included.
+- A programme carrying a key 1.1.0 retired — `payloadDescriptors`, or a 3.0 field 3.1.0 moved into
+  `attributes` (`retailerName`, `programType`, …) — is refused with its 1.1.0 name; the VTN answers
+  `400`. It used to be ignored, so a 3.0-era programme lost its units. Other unknown keys are still
+  ignored. `ProgramRequest` gains a private field: build it with `new`.
+- A VTN reads its clock in whole seconds; `Storage` implementations receive whole seconds only.
+
+### Fixed
+
+- The in-memory store kept the clock's nanoseconds in the outbox and breaker state, so the three
+  backends served different times for the same write.
+- A body that is valid JSON but does not match the schema says so; "malformed request body" was
+  the wording for both cases. The registry text of `bad-request` and `invalid-payload` now matches
+  what the VTN sends.
+
 ## [0.13.0] — 2026-12-03
 
 Post-quantum TLS by default, on one crypto provider: aws-lc-rs.
@@ -468,6 +492,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.14.0]: https://github.com/hupe1980/openadr/releases/tag/v0.14.0
 [0.13.0]: https://github.com/hupe1980/openadr/releases/tag/v0.13.0
 [0.12.0]: https://github.com/hupe1980/openadr/releases/tag/v0.12.0
 [0.11.1]: https://github.com/hupe1980/openadr/releases/tag/v0.11.1

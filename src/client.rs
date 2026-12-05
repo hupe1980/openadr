@@ -1326,6 +1326,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_sub_second_start_is_refused_before_sending() {
+        // Sent floored, a cap built for 16:00:00.5 would start half a second early.
+        let client = Client::<BusinessLogic>::builder("http://vtn.invalid:9/")
+            .unwrap()
+            .build()
+            .unwrap();
+        let start: crate::model::Timestamp = "2026-01-01T16:00:00Z".parse().unwrap();
+        let start = start
+            .checked_add(core::time::Duration::from_millis(500))
+            .unwrap();
+        let event = EventRequest::new("p1".parse().unwrap()).with_interval_period(
+            crate::model::IntervalPeriod::new(
+                crate::model::StartTime::At(start),
+                "PT1H".parse().unwrap(),
+            ),
+        );
+        let err = client.events().create(&event).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Encode(ref m)
+                if m.contains("2026-01-01T16:00:00.5Z") && m.contains("floor_second")),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_missing_trailing_slash_does_not_eat_the_base_path() {
         // `Url::join` replaces the last segment when the base has no trailing slash, which silently
