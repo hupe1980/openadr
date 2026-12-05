@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.14.1] — 2026-12-05
+
+### Fixed
+
+- An MQTT subscriber that the broker refused once stayed connected and received nothing, for good.
+  EMQX refuses (`0x80`) while its authorization source is still starting, so a VTN started before
+  its broker could miss every report upload, and a VEN every push. The connection now subscribes on
+  every connect, not only when the broker restored no session, and a refused subscription ends the
+  session and is retried with backoff; the disconnect reason names the refused filter.
+
 ## [0.14.0] — 2026-12-05
 
 Nothing written is silently moved, nothing read is silently dropped.
@@ -492,6 +502,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.14.1]: https://github.com/hupe1980/openadr/releases/tag/v0.14.1
 [0.14.0]: https://github.com/hupe1980/openadr/releases/tag/v0.14.0
 [0.13.0]: https://github.com/hupe1980/openadr/releases/tag/v0.13.0
 [0.12.0]: https://github.com/hupe1980/openadr/releases/tag/v0.12.0

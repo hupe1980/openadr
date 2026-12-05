@@ -139,7 +139,7 @@ impl MqttPush {
             .map(|t| (t.clone(), QoS::AtLeastOnce))
             .collect();
 
-        // The connection re-subscribes on every reconnect where the broker lost the session.
+        // The connection subscribes on every connect, and retries a subscription the broker refused.
         let (events, incoming) = tokio::sync::mpsc::channel(32);
         let connection = Connection::open(
             address,

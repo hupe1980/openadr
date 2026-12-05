@@ -19,11 +19,15 @@
 //!
 //! ## Reconnection
 //!
-//! The writer task reconnects with capped backoff and — the part that matters — **re-subscribes
-//! whenever the broker reports `session_present = false`** `[MQTT 3.1.1 §3.2.2.2]`. A client that
-//! connects with `cleanSession = 0` and assumes its subscriptions survived a broker restart stops
+//! The writer task reconnects with capped backoff and — the part that matters — **subscribes on
+//! every connect, and treats a refused subscription as a failed session**. A client that connects
+//! with `cleanSession = 0` and trusts `session_present` `[MQTT 3.1.1 §3.2.2.2]` stays deaf when the
+//! subscription was refused the first time: a broker whose authorization source is still starting
+//! answers `0x80`, and no session it restores holds the subscription. Either way the client stops
 //! receiving anything, for ever, with no error at either end. That is the failure per-VEN topics
-//! exist to prevent, arriving through the transport instead.
+//! exist to prevent, arriving through the transport instead. Re-sending an existing subscription
+//! replaces it without interrupting delivery `[MQTT 3.1.1 §3.8.4]`, so subscribing every time costs
+//! one packet.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -347,19 +351,19 @@ async fn session(
     connected.store(true, Ordering::Relaxed);
     let _ = events.send(Incoming::Connected(ack)).await;
 
-    // The whole reason `session_present` is decoded. See the module note.
-    if !subscriptions.is_empty() && !ack.session_present {
+    // Every connect, whatever `session_present` says. See the module note.
+    if !subscriptions.is_empty() {
         // `u16::MAX` is reserved for this one packet: it is sent before any caller can reach the
-        // command channel for this session, and nothing waits on its `SUBACK` — a refusal shows up
-        // as a topic that never delivers, which `subscribe()`'s returned codes are for.
+        // command channel for this session. Its `SUBACK` is checked in the loop below.
         let packet = codec::encode_subscribe(u16::MAX, subscriptions);
         stream
             .write_all(&packet)
             .await
             .map_err(|e| MqttError::Disconnected(e.to_string()))?;
-        tracing::info!(
+        tracing::debug!(
             filters = subscriptions.len(),
-            "the broker restored no session; re-subscribing"
+            session_present = ack.session_present,
+            "subscribing"
         );
     }
 
@@ -386,6 +390,22 @@ async fn session(
                     Some(Packet::PubAck(id)) => {
                         if let Some(tx) = pending.lock().await.publishes.remove(&id) {
                             let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Some(Packet::SubAck { packet_id: u16::MAX, codes }) => {
+                        // `0x80` is a refusal `[MQTT 3.1.1 §3.9.3]`. Staying connected would
+                        // deliver nothing; ending the session retries with backoff.
+                        let refused: Vec<&str> = subscriptions
+                            .iter()
+                            .zip(&codes)
+                            .filter(|(_, code)| **code == 0x80)
+                            .map(|((filter, _), _)| filter.as_str())
+                            .collect();
+                        if !refused.is_empty() {
+                            return Err(MqttError::Disconnected(format!(
+                                "the broker refused the subscription to {}",
+                                refused.join(", ")
+                            )));
                         }
                     }
                     Some(Packet::SubAck { packet_id, codes }) => {
@@ -504,5 +524,102 @@ async fn read_packet(
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// One packet from the client: its first byte and its body.
+    async fn packet(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let header = tokio::time::timeout(Duration::from_secs(5), socket.read_u8())
+            .await
+            .expect("the client sent nothing")
+            .unwrap();
+        let (mut length, mut shift) = (0_usize, 0);
+        loop {
+            let byte = socket.read_u8().await.unwrap();
+            length |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        (header, body)
+    }
+
+    /// Accept, answer `CONNECT`, and answer the `SUBSCRIBE` that must follow with `code`.
+    async fn connect_and_subscribe(
+        listener: &TcpListener,
+        session_present: bool,
+        code: u8,
+    ) -> TcpStream {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the client never connected again")
+            .unwrap();
+        assert_eq!(packet(&mut socket).await.0, 0x10, "CONNECT first");
+        socket
+            .write_all(&[0x20, 0x02, u8::from(session_present), 0x00])
+            .await
+            .unwrap();
+        let (header, body) = packet(&mut socket).await;
+        assert_eq!(header, 0x82, "a SUBSCRIBE on every connect, session or not");
+        socket
+            .write_all(&[0x90, 0x03, body[0], body[1], code])
+            .await
+            .unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_is_retried_until_the_broker_grants_it() {
+        // EMQX asks the VTN whether a subscription is allowed. Before that answer is wired up it
+        // says 0x80, and a client that stayed connected — and, reconnecting into the restored
+        // session, did not subscribe again — never received an upload for the rest of its life.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address =
+            BrokerAddress::parse(&format!("mqtt://{}", listener.local_addr().unwrap())).unwrap();
+        let (events, mut incoming) = mpsc::channel(16);
+        let _connection = Connection::open(
+            address,
+            ConnectionConfig {
+                client_id: "ingest".into(),
+                max_backoff: Duration::from_millis(50),
+                ..Default::default()
+            },
+            vec![("openadr3/upload/reports/+".into(), QoS::AtLeastOnce)],
+            events,
+        );
+
+        let _refused = connect_and_subscribe(&listener, false, 0x80).await;
+        let mut granted = connect_and_subscribe(&listener, true, 0x01).await;
+        let topic = b"openadr3/upload/reports/ven-1";
+        let mut publish = vec![0x30, (2 + topic.len() + 2) as u8, 0x00, topic.len() as u8];
+        publish.extend_from_slice(topic);
+        publish.extend_from_slice(b"{}");
+        granted.write_all(&publish).await.unwrap();
+
+        let mut seen = Vec::new();
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match incoming.recv().await.unwrap() {
+                    Incoming::Message { topic, .. } => return topic,
+                    other => seen.push(format!("{other:?}")),
+                }
+            }
+        })
+        .await
+        .expect("the granted subscription never delivered");
+        assert_eq!(delivered, "openadr3/upload/reports/ven-1");
+        assert!(
+            seen.iter()
+                .any(|e| e.contains("refused the subscription to openadr3/upload/reports/+")),
+            "the refusal must reach the owner of the connection, naming the filter: {seen:?}"
+        );
     }
 }
