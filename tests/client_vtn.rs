@@ -372,7 +372,7 @@ async fn a_ven_registers_itself_and_files_a_report() {
         ))
         .await
         .expect("file report");
-    assert_eq!(report.client_id.as_ref().unwrap().as_str(), "client-a");
+    assert_eq!(report.client_id.as_str(), "client-a");
 
     // Business logic reads it.
     let reports = bl.reports().list().await.unwrap();

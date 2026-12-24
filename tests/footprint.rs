@@ -22,7 +22,6 @@ const ALLOWED: &[&str] = &[
     "proc-macro2",
     "quote",
     "rust_decimal",
-    "rust_decimal_macros",
     "serde",
     "serde_core",
     "serde_derive",

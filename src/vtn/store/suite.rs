@@ -204,7 +204,7 @@ pub async fn deleting_a_programme_takes_its_events_and_reports(s: &dyn Storage) 
     let r = s
         .create_report(
             ReportRequest::new(e.id.clone(), ClientName::new("ven-1").unwrap(), Vec::new()),
-            Some(ClientId::new("c1").unwrap()),
+            ClientId::new("c1").unwrap(),
             now(),
             &Fanout::none(),
         )
@@ -786,7 +786,7 @@ pub async fn ownership_filters_reports(s: &dyn Storage) {
     for client in ["c1", "c2"] {
         s.create_report(
             ReportRequest::new(e.id.clone(), ClientName::new(client).unwrap(), Vec::new()),
-            Some(ClientId::new(client).unwrap()),
+            ClientId::new(client).unwrap(),
             now(),
             &Fanout::none(),
         )
@@ -966,7 +966,7 @@ pub async fn an_update_keeps_the_identity_and_replaces_the_content(s: &dyn Stora
     let filed = s
         .create_report(
             ReportRequest::new(e.id.clone(), ClientName::new("ven-a").unwrap(), Vec::new()),
-            Some(ClientId::new("c1").unwrap()),
+            ClientId::new("c1").unwrap(),
             now(),
             &Fanout::none(),
         )
@@ -1081,7 +1081,7 @@ pub async fn a_delete_returns_the_object_and_then_it_is_gone(s: &dyn Storage) {
     let filed = s
         .create_report(
             ReportRequest::new(e.id.clone(), ClientName::new("ven-a").unwrap(), Vec::new()),
-            Some(ClientId::new("c1").unwrap()),
+            ClientId::new("c1").unwrap(),
             now(),
             &Fanout::none(),
         )
@@ -1754,7 +1754,7 @@ pub async fn an_event_deletion_announces_its_reports(s: &dyn Storage) {
     let report = s
         .create_report(
             ReportRequest::new(event.id.clone(), ClientName::new("c1").unwrap(), Vec::new()),
-            Some(ClientId::new("c1").unwrap()),
+            ClientId::new("c1").unwrap(),
             now(),
             &Fanout::none(),
         )
@@ -2352,7 +2352,7 @@ async fn three_aged_reports(s: &dyn Storage) -> (Vec<ObjectId>, Timestamp) {
         let r = s
             .create_report(
                 ReportRequest::new(e.id.clone(), ClientName::new("ven-1").unwrap(), Vec::new()),
-                Some(ClientId::new("c1").unwrap()),
+                ClientId::new("c1").unwrap(),
                 at,
                 &Fanout::none(),
             )

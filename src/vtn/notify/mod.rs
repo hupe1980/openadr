@@ -484,7 +484,7 @@ impl Fanout {
     fn owner_of<'a>(&'a self, object: &'a AnyObject) -> Option<&'a ClientId> {
         match object {
             AnyObject::Ven(v) => Some(&v.client_id),
-            AnyObject::Report(r) => r.client_id.as_ref(),
+            AnyObject::Report(r) => Some(&r.client_id),
             AnyObject::Subscription(s) => Some(&s.client_id),
             AnyObject::Resource(r) => self
                 .grants
@@ -1161,7 +1161,7 @@ mod tests {
             created_date_time: now(),
             modification_date_time: now(),
             object_type: ObjectType::Report,
-            client_id: Some(ClientId::new(client).unwrap()),
+            client_id: ClientId::new(client).unwrap(),
             content: ReportRequest::new(
                 "evt-1".parse().unwrap(),
                 ClientName::new(client).unwrap(),
@@ -1218,20 +1218,8 @@ mod tests {
 
     #[test]
     fn an_owned_object_with_no_resolvable_owner_reaches_no_private_topic() {
-        // Fail closed: a report whose `clientID` the VTN never stamped belongs to nobody.
-        use crate::model::{Report, ReportRequest};
-        let orphan = AnyObject::Report(Report {
-            id: "rpt-2".parse().unwrap(),
-            created_date_time: now(),
-            modification_date_time: now(),
-            object_type: ObjectType::Report,
-            client_id: None,
-            content: ReportRequest::new(
-                "evt-1".parse().unwrap(),
-                ClientName::new("who").unwrap(),
-                Vec::new(),
-            ),
-        });
+        // Fail closed: a report whose client has no VEN here belongs on nobody's topic.
+        let orphan = report("client-without-a-ven");
         let fanout = Fanout::new(Vec::new(), two_vens(), Some(Topics::new("openadr3")), now());
         let published: Vec<String> = fanout
             .deliveries(&orphan, Operation::Create)

@@ -39,6 +39,14 @@ CI exercises the HTTP API, VEN runtime, TLS providers, storage backends, MQTT br
 Definition against the citations in tests and conformance checks. All 87 sit in a cited section,
 and CI holds the number from falling.
 
+## Generated messages and fuzzing
+
+`cargo xtask check-messages` derives messages from every object schema in the OpenAPI document, each
+known to be allowed or forbidden. Every wire type must give the document's verdict and write back
+what it read; the few intended departures are listed with their reasons. Each request body is also
+posted to a VTN, which must never answer `5xx`. The same messages seed four fuzz targets (messages,
+event expansion, MQTT packets, webhooks), which CI runs on every change.
+
 ## Not included
 
 - **Certificate issuance, rate limiting, certificate-to-`clientID` mapping.** `--tls-client-ca`
@@ -52,8 +60,8 @@ and CI holds the number from falling.
 
 ## Known limitations
 
-**Interoperability is measured against one peer.** [The conformance suite](@/docs/conformance.md)
-runs weekly against its latest image; each report records the digest.
+**Interoperability is measured in one direction.** [The conformance suite](@/docs/conformance.md)
+runs weekly against three other VTNs. No other project's VEN is run against this VTN on a schedule.
 
 **Nothing is certified.** The Alliance's test tool is closed, and some behaviours it checks are
 unspecified — list ordering, whether a no-op `PUT` bumps `modificationDateTime`, `problem.title`

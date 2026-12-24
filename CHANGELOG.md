@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.15.0] — 2026-12-24
+
+Every message is judged as the OpenAPI document judges it.
+
+### Security
+
+- `serde_json` 1.0.157 is the floor (RUSTSEC-2026-0649, -0650, -0659).
+
+### Breaking
+
+- `Unit::Private` and `ReadingType::Private` hold a `PrivateString` of 1 to 128 characters. Both
+  enums parse with `FromStr`; `From<&str>` is gone.
+- `Report.client_id` is a `ClientId`, not an `Option`; `Storage::create_report` takes the owner.
+  A report without `clientID` is refused.
+- The SQL schema version is 4. A database written by an earlier release is refused; there is no
+  migration.
+- `intervalPeriod: []` and a programme description `URL` outside 2 to 8000 characters are refused.
+
+### Fixed
+
+- Length limits count characters, not bytes: a 128-character name with umlauts is accepted.
+
+### Added
+
+- `cargo xtask check-messages` generates allowed and forbidden messages from the OpenAPI document,
+  compares every wire type's verdict with the document's and posts the bodies to a VTN.
+- Four fuzz targets (`fuzz/`), seeded from the same messages, run on every change.
+- The weekly interoperability run measures three VTNs: OpenLEADR, cB-Sigma, and OpenLEADR's last
+  release for OpenADR 3.0.1.
+
+### Changed
+
+- `rust_decimal_macros` is no longer a dependency, so the default build has no second `syn`.
+
 ## [0.14.1] — 2026-12-05
 
 ### Fixed
@@ -502,6 +536,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.15.0]: https://github.com/hupe1980/openadr/releases/tag/v0.15.0
 [0.14.1]: https://github.com/hupe1980/openadr/releases/tag/v0.14.1
 [0.14.0]: https://github.com/hupe1980/openadr/releases/tag/v0.14.0
 [0.13.0]: https://github.com/hupe1980/openadr/releases/tag/v0.13.0

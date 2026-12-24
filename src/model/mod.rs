@@ -30,7 +30,8 @@ pub use auth::{
     AuthServerInfo, ClientCredentialRequest, ClientCredentialResponse, OAuthError, OAuthErrorKind,
 };
 pub use ids::{
-    ClientId, ClientName, IdentifierError, ObjectId, ProgramName, ResourceName, Target, VenName,
+    ClientId, ClientName, IdentifierError, ObjectId, PrivateString, ProgramName, ResourceName,
+    Target, VenName,
 };
 pub use notification::Notification;
 pub use notifier::{
@@ -144,6 +145,41 @@ where
         }
     }
     Ok(value)
+}
+
+/// [`bounded_string`] for a required property.
+pub(crate) fn required_string<'de, D, const MIN: usize, const MAX: usize>(
+    d: D,
+) -> Result<alloc::string::String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bounded_string::<D, MIN, MAX>(d)?.ok_or_else(|| {
+        serde::de::Error::invalid_type(serde::de::Unexpected::Unit, &LengthBound(MIN, MAX))
+    })
+}
+
+/// An optional object whose own properties are all optional. A derived struct also reads from an
+/// array, so `[]` would become an object with nothing set.
+pub(crate) fn optional_object<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(core::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an object or null")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_any(Object(core::marker::PhantomData))
 }
 
 struct LengthBound(usize, usize);

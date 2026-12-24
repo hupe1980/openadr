@@ -169,7 +169,11 @@ pub struct Interval {
     /// Client-assigned identifier correlating report intervals with event intervals; need not ascend.
     pub id: i32,
     /// Overrides the containing object's `intervalPeriod`, if present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::optional_object"
+    )]
     pub interval_period: Option<IntervalPeriod>,
     /// The payloads that apply during this interval.
     pub payloads: Vec<ValuesMap>,
@@ -280,16 +284,11 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct CurveUnits {
     /// Unit of the x axis, 1 to 128 characters.
-    #[serde(deserialize_with = "required_label")]
+    #[serde(deserialize_with = "super::required_string::<_, 1, 128>")]
     pub x_units: String,
     /// Unit of the y axis, 1 to 128 characters.
-    #[serde(deserialize_with = "required_label")]
+    #[serde(deserialize_with = "super::required_string::<_, 1, 128>")]
     pub y_units: String,
-}
-
-fn required_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    super::bounded_string::<D, 1, 128>(d)?
-        .ok_or_else(|| serde::de::Error::custom("a unit of 1 to 128 characters"))
 }
 
 /// Context needed to interpret event payload values.
@@ -713,8 +712,11 @@ impl<'de> Deserialize<'de> for Retired {
 /// A link to a human- or machine-readable description of a programme.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgramDescription {
-    /// The URL.
-    #[serde(rename = "URL")]
+    /// The URL, 2 to 8000 characters.
+    #[serde(
+        rename = "URL",
+        deserialize_with = "super::required_string::<_, 2, 8000>"
+    )]
     pub url: String,
 }
 
@@ -725,7 +727,11 @@ pub struct ProgramRequest {
     /// Short name, unique to the VTN.
     pub program_name: ProgramName,
     /// The temporal span of the programme, which may be years long.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::optional_object"
+    )]
     pub interval_period: Option<IntervalPeriod>,
     /// Links to descriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -955,7 +961,11 @@ pub struct EventRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_descriptors: Option<Vec<EventPayloadDescriptor>>,
     /// Default timing for the intervals below.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::optional_object"
+    )]
     pub interval_period: Option<IntervalPeriod>,
     /// The intervals. Absent for a "report-only" event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1114,7 +1124,11 @@ pub struct ReportResource {
     /// The resource, or [`ResourceName::AGGREGATED`] for an aggregate series.
     pub resource_name: ResourceName,
     /// Default timing for the intervals below.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::optional_object"
+    )]
     pub interval_period: Option<IntervalPeriod>,
     /// The reported intervals.
     pub intervals: Vec<Interval>,
@@ -1185,8 +1199,8 @@ pub struct Report {
     #[serde(default = "report_type")]
     pub object_type: ObjectType,
     /// Identity of the client that created the report; stamped by the VTN.
-    #[serde(rename = "clientID", default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<ClientId>,
+    #[serde(rename = "clientID")]
+    pub client_id: ClientId,
     /// The client-provided content.
     #[serde(flatten)]
     pub content: ReportRequest,
@@ -2005,7 +2019,7 @@ mod converter_tests {
         let report: Report = serde_json::from_value(serde_json::json!({
             "id": "r1", "createdDateTime": "2026-01-01T00:00:00Z",
             "modificationDateTime": "2026-01-01T00:00:00Z", "objectType": "REPORT",
-            "eventID": event.id, "clientName": "ven", "resources": []
+            "eventID": event.id, "clientID": "ven-1", "clientName": "ven", "resources": []
         }))
         .unwrap();
         let usage = report

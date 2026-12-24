@@ -976,7 +976,7 @@ async fn create_stamps_metadata(run: &Runner) -> Outcome {
                 .as_str()
                 .is_some_and(|t| t.parse::<crate::model::Timestamp>().is_ok()),
             format!(
-                "createdDateTime is not RFC 3339: {}",
+                "createdDateTime {} is not in the 1.1.0 form: Z or an offset, whole seconds",
                 created["createdDateTime"]
             ),
         )
@@ -1655,7 +1655,7 @@ async fn ven_cannot_grant_itself_targets(run: &Runner) -> Outcome {
         expect(
             response.status.as_u16() == 403,
             format!(
-                "a VEN-written ven body naming targets answered {}, not 403; only business logic                  may write targets, because a VEN that can grant itself one can read any event                  aimed at it",
+                "a VEN-written ven body naming targets answered {}, not 403; only business logic may write targets, because a VEN that can grant itself one can read any event aimed at it",
                 response.status
             ),
         )
@@ -1769,7 +1769,7 @@ async fn target_hiding_on_reads(run: &Runner) -> Outcome {
         expect(
             !text.contains(&theirs),
             format!(
-                "the response carried {theirs:?}, a target this VEN was not granted. The full                  target list on an event is a competitor's dispatch schedule, and target hiding                  exists to conceal it: {seen}"
+                "the response carried {theirs:?}, a target this VEN was not granted. The full target list on an event is a competitor's dispatch schedule, and target hiding exists to conceal it: {seen}"
             ),
         )
     })
@@ -1802,7 +1802,7 @@ async fn target_filter_cannot_probe(run: &Runner) -> Outcome {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|e| e["id"] == event_id.as_str())),
             format!(
-                "?targets={theirs} from a VEN granted only {mine:?} returned the event, which                  tells it the event is also aimed at {theirs:?}"
+                "?targets={theirs} from a VEN granted only {mine:?} returned the event, which tells it the event is also aimed at {theirs:?}"
             ),
         )
     })
@@ -1842,7 +1842,7 @@ async fn nested_targets_match_whole_lists(run: &Runner) -> Outcome {
         expect(
             !ids.contains(&partly_id.as_str()),
             format!(
-                "a VEN granted only {region:?} read an event nested-targeted                  [[{region:?}, {class:?}]]; a nested list is an AND, so every string of it must                  be granted"
+                "a VEN granted only {region:?} read an event nested-targeted [[{region:?}, {class:?}]]; a nested list is an AND, so every string of it must be granted"
             ),
         )
     })
@@ -2270,7 +2270,7 @@ async fn ven_cannot_grant_a_resource_targets(run: &Runner) -> Outcome {
         expect(
             response.status.as_u16() == 403,
             format!(
-                "a VEN-written resource body naming targets answered {}, not 403. Targets on a                  resource are a grant, so honouring them is a VEN awarding itself the right to read                  every event aimed at that group",
+                "a VEN-written resource body naming targets answered {}, not 403. Targets on a resource are a grant, so honouring them is a VEN awarding itself the right to read every event aimed at that group",
                 response.status
             ),
         )
@@ -2298,7 +2298,7 @@ async fn ven_cannot_name_its_identity(run: &Runner) -> Outcome {
         expect(
             ven.status.as_u16() == 403,
             format!(
-                "a VEN-written ven body naming a clientID answered {}, not 403; a VEN that names                  its own identity can enrol as another client",
+                "a VEN-written ven body naming a clientID answered {}, not 403; a VEN that names its own identity can enrol as another client",
                 ven.status
             ),
         )?;
@@ -2322,7 +2322,7 @@ async fn ven_cannot_name_its_identity(run: &Runner) -> Outcome {
         expect(
             resource.status.as_u16() == 403,
             format!(
-                "a VEN-written resource body naming a venID answered {}, not 403; a VEN that                  names the ven a resource hangs off can attach it to another operator's",
+                "a VEN-written resource body naming a venID answered {}, not 403; a VEN that names the ven a resource hangs off can attach it to another operator's",
                 resource.status
             ),
         )

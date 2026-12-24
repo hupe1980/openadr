@@ -47,7 +47,7 @@ jobs:
 
       - name: One crypto provider, the application's when it installs one
         run: |
-          if cargo tree --locked --workspace --all-features -e normal,build,dev -i ring 2>/dev/null | grep -q .; then
+          if [ -n "$(cargo tree --locked --workspace --all-features -e normal,build,dev -i ring 2>/dev/null)" ]; then
             echo "ring is back in the graph"; exit 1
           fi
           cargo test --locked -p own-provider
@@ -280,6 +280,11 @@ jobs:
       - name: Check the routes and scopes against the OpenAPI document
         run: cargo xtask check-paths
 
+      # Verdicts rather than keys: messages generated from the document, allowed and forbidden, must
+      # be read as it says, and none may draw a 5xx from the VTN.
+      - name: Check generated messages against the OpenAPI document
+        run: cargo xtask check-messages
+
       # The same question asked of the prose rather than of the YAML: every MUST and SHALL in the
       # Definition sits in a section something in `src/` cites. The Definition may not be
       # redistributed, so the runner traces from spec/definition-v<version>.sections — headings and
@@ -298,6 +303,48 @@ jobs:
       # remembering. This makes it a matter of failing.
       - name: Check the storage suite exercises the whole trait
         run: cargo xtask check-suite
+
+  # Coverage-guided, from the messages `check-messages` generates. The corpus is cached, so each run
+  # continues where the last one stopped. A crash fails the job and uploads its input.
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [message, event, mqtt, webhook]
+    env:
+      FUZZ_TOOLCHAIN: nightly-2026-11-14
+      # A lint new in nightly is not a finding here.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - name: Write the generated seeds
+        run: cargo xtask fuzz-seeds
+      - name: Fuzz for two minutes
+        run: >-
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run ${{ matrix.target }} --
+          -max_total_time=120 -timeout=5 -dict=fuzz/message.dict
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts
 
   deploy:
     name: A real broker

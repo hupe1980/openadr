@@ -52,9 +52,9 @@ jobs:
       - name: The package holds only the library
         run: |
           cargo package --list > /tmp/packaged.txt
-          if grep -qE '^(specs|concepts|\.specify|\.agents|\.claude|site|deploy|scripts|packaging|\.github)/' /tmp/packaged.txt; then
+          if grep -qE '^(specs|concepts|\.specify|\.agents|\.claude|site|deploy|scripts|packaging|fuzz|\.github)/' /tmp/packaged.txt; then
             echo "::error::the .crate would ship files that are not part of the library"
-            grep -E '^(specs|concepts|\.specify|\.agents|\.claude|site|deploy|scripts|packaging|\.github)/' /tmp/packaged.txt
+            grep -E '^(specs|concepts|\.specify|\.agents|\.claude|site|deploy|scripts|packaging|fuzz|\.github)/' /tmp/packaged.txt
             exit 1
           fi
           wc -l < /tmp/packaged.txt
@@ -350,4 +350,4 @@ jobs:
         run: |
           brew install hupe1980/tap/openadr
           brew test openadr
-          openadr version | grep -q "^openadr $VERSION "
+          [[ "$(openadr version)" == "openadr $VERSION "* ]]

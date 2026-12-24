@@ -7,9 +7,10 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.100"
+async-trait = "0.1.89"
 sha2 = "0.11.1"
 serde = "1.0.228"
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
 # `check-model` serialises real wire types and `check-paths` drives the real router.
 openadr = { path = "..", default-features = false, features = ["std", "vtn", "websocket"] }

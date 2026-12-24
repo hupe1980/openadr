@@ -168,6 +168,13 @@ Object privacy makes a response depend on the *reader*, so every read carries
 `Cache-Control: no-store` (RFC 6749 §5.1). `no-cache` means "revalidate", so the `ETag` still saves
 the poll.
 
+## Malformed input
+
+Every byte a peer sends is read by safe Rust (`#![forbid(unsafe_code)]`) into types that refuse what
+the specification forbids. Four fuzz targets cover messages, event expansion, MQTT packets and
+webhook verification on every change; a panic, a hang or a value changed by a round trip fails CI.
+See [Status](@/docs/status.md#generated-messages-and-fuzzing).
+
 ## Denial of service
 
 - A request body limit (8 MB by default) and a request timeout answering `504`.

@@ -192,9 +192,9 @@ reported as *not measured* and exits `2`. A connection that fails is a skip, nev
 
 {% raw %}
 ```yaml
-- uses: hupe1980/openadr@v0.14.1
+- uses: hupe1980/openadr@v0.15.0
   with:
-    version: v0.14.1
+    version: v0.15.0
     url: http://localhost:3000/openadr3/1.1.0
     bl-client: bl-1:${{ secrets.BL_SECRET }}
     ven-client: ven-1:${{ secrets.VEN_SECRET }}
@@ -231,21 +231,30 @@ println!("{}", report.to_json());
 
 `--json`, or `Report::to_json`, is what a published interoperability matrix is built from.
 
-## Against another implementation
+## Against other implementations
 
-Open the [Interop workflow](https://github.com/hupe1980/openadr/actions/workflows/interop.yml)
-and select a successful run. The summary lists results by severity. Its UTC-dated artifact contains
-`interop.html` for reading and `interop.json` for comparison; both identify the peer image by digest.
-A peer failing a protocol check is a measured result. A container startup failure, a failed database
-bootstrap, or insufficient measurements fails the job before publication.
+The [Interop workflow](https://github.com/hupe1980/openadr/actions/workflows/interop.yml) runs the
+suite every week against three VTNs:
 
-To reproduce a weekly reading, use its image digest and run the following with Docker available:
+| Report | Peer | Version |
+|---|---|---|
+| `openleadr` | OpenLEADR | its current image |
+| `cbsigma` | cB-Sigma | the [interop harness](https://github.com/otfabric/openadr-interop) release pinned in `inputs.lock` |
+| `openleadr-3.0.1` | OpenLEADR for OpenADR 3.0.1 | the same harness release |
+
+A run's summary lists the results by severity, and its artifact holds an HTML and a JSON report per
+peer, each naming the image. Expect the 3.0.1 peer to fail the checks for what 3.1 and 1.1.0 added.
+
+A failed check is a result. A peer that did not start, or was barely measured, fails the job.
+
+To run it yourself, with Docker:
 
 ```console
-$ OPENADR_PEER_IMAGE='ghcr.io/openleadr/openleadr-rs@sha256:<digest>' OPENADR_INTEROP_JSON=interop.json cargo test --locked --all-features --test interop -- --ignored --nocapture
+$ OPENADR_INTEROP_DIR=readings cargo test --locked --all-features --test interop -- --ignored --nocapture
 ```
 
-Omit `OPENADR_PEER_IMAGE` to use the default peer tag. Omit `OPENADR_INTEROP_JSON` to print the findings in the terminal.
+`OPENADR_PEER_IMAGE` replaces the OpenLEADR image, for example with the digest from a report. Without
+`OPENADR_INTEROP_DIR` the findings are only printed.
 
 Typical disagreements: a `GET /notifiers` with no `WEBHOOK` key, the `P9999Y` infinity sentinel
 returned with a different wire spelling, an `intervalPeriod` without `start` refused, a token

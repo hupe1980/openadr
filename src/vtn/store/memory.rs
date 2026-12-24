@@ -471,7 +471,7 @@ impl Storage for MemoryStorage {
     async fn create_report(
         &self,
         request: ReportRequest,
-        owner: Option<ClientId>,
+        owner: ClientId,
         now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Report, StorageError> {
@@ -532,7 +532,7 @@ impl Storage for MemoryStorage {
                         .is_some_and(|e| &e.event.content.program_id == p)
                 })
             })
-            .filter(|r| query.access.owns(r.client_id.as_ref()))
+            .filter(|r| query.access.owns(Some(&r.client_id)))
             .cloned()
             .collect();
         let mut matched = matched;

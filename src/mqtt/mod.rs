@@ -5,7 +5,11 @@
 //! OpenADR requires MQTT 3.1.1 or later and recommends MQTT 5.0
 //! (`[Def §Security > MQTT]`).
 
+#[cfg(not(fuzzing))]
 mod codec;
+/// Public to the fuzz targets only.
+#[cfg(fuzzing)]
+pub mod codec;
 mod conn;
 
 pub use codec::{CodecError, ConnAck, MAX_PACKET, QoS};

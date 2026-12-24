@@ -25,7 +25,10 @@ jobs:
         id: report
         run: |
           cargo xtask inputs --markdown | tee report.md
-          tail -1 report.md | grep -q '^0 of ' && echo "moved=false" >> "$GITHUB_OUTPUT" || echo "moved=true" >> "$GITHUB_OUTPUT"
+          case "$(tail -1 report.md)" in
+            "0 of "*) echo "moved=false" ;;
+            *) echo "moved=true" ;;
+          esac >> "$GITHUB_OUTPUT"
           cat report.md >> "$GITHUB_STEP_SUMMARY"
       - name: File it
         if: steps.report.outputs.moved == 'true'

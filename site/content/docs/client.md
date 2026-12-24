@@ -29,7 +29,7 @@ features so the crate installs none of its own:
 
 ```toml
 [dependencies]
-openadr = { version = "0.14", default-features = false, features = ["ven"] }
+openadr = { version = "0.15", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 

@@ -22,6 +22,11 @@ use crate::model::{PayloadType, Value, ValuesMap};
 
 mod table;
 
+/// A numeric bound as the schemas write it, `minimum: 0`. The values it is compared with are decimals.
+const fn bound(n: i32) -> Decimal {
+    Decimal::from_parts(n.unsigned_abs(), 0, 0, n < 0, 0)
+}
+
 /// Which family a payload type belongs to.
 ///
 /// One per `valuesMap`-shaped enumeration file the Alliance publishes. The group is what makes

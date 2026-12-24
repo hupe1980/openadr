@@ -50,7 +50,10 @@ that describes them.
 - **Interoperability is measured.** `openadr conformance` runs 62 black-box checks against any VTN,
   each citing the sentence it tests; 61 are proven able to fail against deliberately broken VTNs. It
   writes an HTML report and a badge, runs in your CI as a GitHub Action, and runs weekly here
-  against another implementation's current release.
+  against three other VTNs.
+- **Hostile input is the test input.** Messages generated from the OpenAPI document, allowed and
+  forbidden, must get the document's verdict from every wire type. The same messages seed four fuzz
+  targets that run on every change.
 - **Exact or refused.** Prices use decimal arithmetic, and a value JSON cannot carry exactly is
   refused, never rounded. So is an instant with a fraction of a second, and a programme key an
   earlier OpenADR 3 release used: nothing sent is moved, nothing received is dropped.
@@ -83,8 +86,8 @@ Features: `std` and `tls-aws-lc-rs` (default) · `jiff` · `client` · `ven` · 
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
 
 Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features the crate depends
-only on `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros` and `thiserror`. Drop
-`-F std` for `no_std`.
+only on `serde`, `serde_json`, `jiff`, `rust_decimal` and `thiserror`. Drop `-F std` for
+`no_std`.
 
 TLS runs on aws-lc-rs with the post-quantum hybrid X25519MLKEM768 first; `openadr version` shows
 what a handshake offers. To bring your own provider, see
@@ -149,11 +152,12 @@ sections containing all 87 of the Definition's tracked normative statements. See
 ```console
 $ cargo test --all-features
 $ cargo xtask spec-sync && cargo xtask check-model        # the wire model against the pinned spec
-$ cargo test --all-features --test interop -- --ignored   # the suite against another VTN
+$ cargo xtask check-messages                              # generated messages, both verdicts
+$ cargo test --all-features --test interop -- --ignored   # the suite against other VTNs
 ```
 
 The weekly [Interop workflow](https://github.com/hupe1980/openadr/actions/workflows/interop.yml)
-publishes a dated HTML report and machine-readable JSON for the exact peer image it measured.
+publishes a dated HTML report and JSON for each peer image it measured.
 
 ## Specification
 

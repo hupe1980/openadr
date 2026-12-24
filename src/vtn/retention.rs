@@ -220,7 +220,7 @@ mod tests {
                         ClientName::new("ven-1").unwrap(),
                         Vec::new(),
                     ),
-                    None,
+                    "ven-1".parse().unwrap(),
                     at,
                     &Fanout::none(),
                 )

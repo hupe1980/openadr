@@ -19,7 +19,7 @@ use serde::{
     de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
-use super::ids::IdentifierError;
+use super::ids::{IdentifierError, PrivateString};
 
 /// A `point`: a pair of coordinates, used for volt-var and volt-watt curves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -405,7 +405,7 @@ impl PayloadType {
     /// Validate and wrap.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
         let value = value.into();
-        let len = value.len();
+        let len = value.chars().count();
         if !(1..=128).contains(&len) {
             return Err(IdentifierError::Length {
                 kind: "PayloadType",
@@ -460,7 +460,7 @@ impl<'de> Deserialize<'de> for PayloadType {
 /// Unit of measure for a payload descriptor (`eventPayloadDescriptor.units`).
 ///
 /// The enumeration is closed in `units.schema.yaml` but the Definitions permit private strings, so
-/// an unrecognised value becomes [`Unit::Private`] rather than an error.
+/// an unrecognised value of 1 to 128 characters becomes [`Unit::Private`] rather than an error.
 ///
 /// The variants are spelled out here for the ergonomics of `Unit::Kwh`, and a test asserts that
 /// they are exactly [`schema::units`](crate::schema::units) — which `cargo xtask codegen` generates
@@ -488,7 +488,7 @@ pub enum Unit {
     Kva,
     Kvar,
     /// A privately agreed unit.
-    Private(String),
+    Private(PrivateString),
 }
 
 impl Unit {
@@ -508,7 +508,7 @@ impl Unit {
             Unit::Kvarh => "KVARH",
             Unit::Kva => "KVA",
             Unit::Kvar => "KVAR",
-            Unit::Private(s) => s,
+            Unit::Private(s) => s.as_str(),
         }
     }
 
@@ -519,14 +519,7 @@ impl Unit {
 
     /// Every unit the specification enumerates.
     pub fn standard() -> impl Iterator<Item = Unit> {
-        crate::schema::units().iter().map(|s| Unit::from(*s))
-    }
-}
-
-impl FromStr for Unit {
-    type Err = core::convert::Infallible;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Unit::from(s))
+        crate::schema::units().iter().filter_map(|s| s.parse().ok())
     }
 }
 
@@ -542,9 +535,10 @@ impl Serialize for Unit {
     }
 }
 
-impl From<&str> for Unit {
-    fn from(s: &str) -> Self {
-        match s {
+impl FromStr for Unit {
+    type Err = IdentifierError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
             "KWH" => Unit::Kwh,
             "THERMS" => Unit::Therms,
             "GHG" => Unit::Ghg,
@@ -558,14 +552,14 @@ impl From<&str> for Unit {
             "KVARH" => Unit::Kvarh,
             "KVA" => Unit::Kva,
             "KVAR" => Unit::Kvar,
-            other => Unit::Private(other.to_string()),
-        }
+            other => Unit::Private(PrivateString::new(other)?),
+        })
     }
 }
 
 impl<'de> Deserialize<'de> for Unit {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(Unit::from(String::deserialize(d)?.as_str()))
+        String::deserialize(d)?.parse().map_err(de::Error::custom)
     }
 }
 
@@ -573,8 +567,7 @@ impl<'de> Deserialize<'de> for Unit {
 ///
 /// Open in the same way [`Unit`] is, and for the same reason: `reading-types.schema.yaml` closes
 /// the list, the Definitions permit private strings, and a value outside the list is preserved
-/// rather than refused. Before this was a type it was a bare `String`, so `DIRECT-READ` — a hyphen
-/// where an underscore belongs — travelled to every VEN as a reading type nothing would match.
+/// rather than refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum ReadingType {
@@ -594,7 +587,7 @@ pub enum ReadingType {
     /// The resource reported an error or is unreachable.
     Error,
     /// A privately agreed reading type.
-    Private(String),
+    Private(PrivateString),
 }
 
 impl ReadingType {
@@ -610,7 +603,7 @@ impl ReadingType {
             ReadingType::Average => "AVERAGE",
             ReadingType::Normal => "NORMAL",
             ReadingType::Error => "ERROR",
-            ReadingType::Private(s) => s,
+            ReadingType::Private(s) => s.as_str(),
         }
     }
 
@@ -623,13 +616,14 @@ impl ReadingType {
     pub fn standard() -> impl Iterator<Item = ReadingType> {
         crate::schema::reading_types()
             .iter()
-            .map(|s| ReadingType::from(*s))
+            .filter_map(|s| s.parse().ok())
     }
 }
 
-impl From<&str> for ReadingType {
-    fn from(s: &str) -> Self {
-        match s {
+impl FromStr for ReadingType {
+    type Err = IdentifierError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
             "DIRECT_READ" => ReadingType::DirectRead,
             "ESTIMATED" => ReadingType::Estimated,
             "SUMMED" => ReadingType::Summed,
@@ -639,15 +633,8 @@ impl From<&str> for ReadingType {
             "AVERAGE" => ReadingType::Average,
             "NORMAL" => ReadingType::Normal,
             "ERROR" => ReadingType::Error,
-            other => ReadingType::Private(other.to_string()),
-        }
-    }
-}
-
-impl FromStr for ReadingType {
-    type Err = core::convert::Infallible;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(ReadingType::from(s))
+            other => ReadingType::Private(PrivateString::new(other)?),
+        })
     }
 }
 
@@ -665,7 +652,7 @@ impl Serialize for ReadingType {
 
 impl<'de> Deserialize<'de> for ReadingType {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(ReadingType::from(String::deserialize(d)?.as_str()))
+        String::deserialize(d)?.parse().map_err(de::Error::custom)
     }
 }
 

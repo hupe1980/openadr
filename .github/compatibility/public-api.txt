@@ -2194,6 +2194,51 @@ impl core::marker::Unpin for openadr::model::ids::ObjectId
 impl core::marker::UnsafeUnpin for openadr::model::ids::ObjectId
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::ids::ObjectId
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::ids::ObjectId
+pub struct openadr::model::ids::PrivateString(_)
+impl openadr::model::ids::PrivateString
+pub const openadr::model::ids::PrivateString::MAX_LEN: usize
+pub const openadr::model::ids::PrivateString::MIN_LEN: usize
+pub fn openadr::model::ids::PrivateString::as_str(&self) -> &str
+pub fn openadr::model::ids::PrivateString::into_string(self) -> alloc::string::String
+pub fn openadr::model::ids::PrivateString::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, openadr::model::ids::IdentifierError>
+pub fn openadr::model::ids::PrivateString::validate(&str) -> core::result::Result<(), openadr::model::ids::IdentifierError>
+impl core::clone::Clone for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::clone(&self) -> Self
+impl core::cmp::Eq for openadr::model::ids::PrivateString
+impl core::cmp::Ord for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<str> for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::as_ref(&self) -> &str
+impl core::convert::TryFrom<alloc::string::String> for openadr::model::ids::PrivateString
+pub type openadr::model::ids::PrivateString::Error = openadr::model::ids::IdentifierError
+pub fn openadr::model::ids::PrivateString::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Debug for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for openadr::model::ids::PrivateString
+impl core::str::traits::FromStr for openadr::model::ids::PrivateString
+pub type openadr::model::ids::PrivateString::Err = openadr::model::ids::IdentifierError
+pub fn openadr::model::ids::PrivateString::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+impl core::marker::Forget for openadr::model::ids::PrivateString
+impl core::marker::Freeze for openadr::model::ids::PrivateString
+impl core::marker::Move for openadr::model::ids::PrivateString
+impl core::marker::Send for openadr::model::ids::PrivateString
+impl core::marker::Sync for openadr::model::ids::PrivateString
+impl core::marker::Unpin for openadr::model::ids::PrivateString
+impl core::marker::UnsafeUnpin for openadr::model::ids::PrivateString
+impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::ids::PrivateString
+impl core::panic::unwind_safe::UnwindSafe for openadr::model::ids::PrivateString
 pub struct openadr::model::ids::ProgramName(_)
 impl openadr::model::ids::ProgramName
 pub const openadr::model::ids::ProgramName::MAX_LEN: usize
@@ -3217,7 +3262,7 @@ impl core::marker::UnsafeUnpin for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::ProgramRequest
 pub struct openadr::model::objects::Report
-pub openadr::model::objects::Report::client_id: core::option::Option<openadr::model::ids::ClientId>
+pub openadr::model::objects::Report::client_id: openadr::model::ids::ClientId
 pub openadr::model::objects::Report::content: openadr::model::objects::ReportRequest
 pub openadr::model::objects::Report::created_date_time: openadr::model::time::Timestamp
 pub openadr::model::objects::Report::id: openadr::model::ids::ObjectId
@@ -3890,7 +3935,7 @@ pub openadr::model::values::ReadingType::Forecast
 pub openadr::model::values::ReadingType::Mean
 pub openadr::model::values::ReadingType::Normal
 pub openadr::model::values::ReadingType::Peak
-pub openadr::model::values::ReadingType::Private(alloc::string::String)
+pub openadr::model::values::ReadingType::Private(openadr::model::ids::PrivateString)
 pub openadr::model::values::ReadingType::Summed
 impl openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::as_str(&self) -> &str
@@ -3901,8 +3946,6 @@ pub fn openadr::model::values::ReadingType::clone(&self) -> Self
 impl core::cmp::Eq for openadr::model::values::ReadingType
 impl core::cmp::PartialEq for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::eq(&self, &Self) -> bool
-impl core::convert::From<&str> for openadr::model::values::ReadingType
-pub fn openadr::model::values::ReadingType::from(&str) -> Self
 impl core::fmt::Debug for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::ReadingType
@@ -3911,7 +3954,7 @@ impl core::hash::Hash for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for openadr::model::values::ReadingType
 impl core::str::traits::FromStr for openadr::model::values::ReadingType
-pub type openadr::model::values::ReadingType::Err = never
+pub type openadr::model::values::ReadingType::Err = openadr::model::ids::IdentifierError
 pub fn openadr::model::values::ReadingType::from_str(&str) -> core::result::Result<Self, Self::Err>
 impl serde_core::ser::Serialize for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
@@ -3938,7 +3981,7 @@ pub openadr::model::values::Unit::Kvarh
 pub openadr::model::values::Unit::Kw
 pub openadr::model::values::Unit::Kwh
 pub openadr::model::values::Unit::Percent
-pub openadr::model::values::Unit::Private(alloc::string::String)
+pub openadr::model::values::Unit::Private(openadr::model::ids::PrivateString)
 pub openadr::model::values::Unit::Therms
 pub openadr::model::values::Unit::Volts
 impl openadr::model::values::Unit
@@ -3950,8 +3993,6 @@ pub fn openadr::model::values::Unit::clone(&self) -> Self
 impl core::cmp::Eq for openadr::model::values::Unit
 impl core::cmp::PartialEq for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::eq(&self, &Self) -> bool
-impl core::convert::From<&str> for openadr::model::values::Unit
-pub fn openadr::model::values::Unit::from(&str) -> Self
 impl core::fmt::Debug for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::Unit
@@ -3960,7 +4001,7 @@ impl core::hash::Hash for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for openadr::model::values::Unit
 impl core::str::traits::FromStr for openadr::model::values::Unit
-pub type openadr::model::values::Unit::Err = never
+pub type openadr::model::values::Unit::Err = openadr::model::ids::IdentifierError
 pub fn openadr::model::values::Unit::from_str(&str) -> core::result::Result<Self, Self::Err>
 impl serde_core::ser::Serialize for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
@@ -4410,7 +4451,7 @@ pub openadr::model::ReadingType::Forecast
 pub openadr::model::ReadingType::Mean
 pub openadr::model::ReadingType::Normal
 pub openadr::model::ReadingType::Peak
-pub openadr::model::ReadingType::Private(alloc::string::String)
+pub openadr::model::ReadingType::Private(openadr::model::ids::PrivateString)
 pub openadr::model::ReadingType::Summed
 impl openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::as_str(&self) -> &str
@@ -4421,8 +4462,6 @@ pub fn openadr::model::values::ReadingType::clone(&self) -> Self
 impl core::cmp::Eq for openadr::model::values::ReadingType
 impl core::cmp::PartialEq for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::eq(&self, &Self) -> bool
-impl core::convert::From<&str> for openadr::model::values::ReadingType
-pub fn openadr::model::values::ReadingType::from(&str) -> Self
 impl core::fmt::Debug for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::ReadingType
@@ -4431,7 +4470,7 @@ impl core::hash::Hash for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for openadr::model::values::ReadingType
 impl core::str::traits::FromStr for openadr::model::values::ReadingType
-pub type openadr::model::values::ReadingType::Err = never
+pub type openadr::model::values::ReadingType::Err = openadr::model::ids::IdentifierError
 pub fn openadr::model::values::ReadingType::from_str(&str) -> core::result::Result<Self, Self::Err>
 impl serde_core::ser::Serialize for openadr::model::values::ReadingType
 pub fn openadr::model::values::ReadingType::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
@@ -4580,7 +4619,7 @@ pub openadr::model::Unit::Kvarh
 pub openadr::model::Unit::Kw
 pub openadr::model::Unit::Kwh
 pub openadr::model::Unit::Percent
-pub openadr::model::Unit::Private(alloc::string::String)
+pub openadr::model::Unit::Private(openadr::model::ids::PrivateString)
 pub openadr::model::Unit::Therms
 pub openadr::model::Unit::Volts
 impl openadr::model::values::Unit
@@ -4592,8 +4631,6 @@ pub fn openadr::model::values::Unit::clone(&self) -> Self
 impl core::cmp::Eq for openadr::model::values::Unit
 impl core::cmp::PartialEq for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::eq(&self, &Self) -> bool
-impl core::convert::From<&str> for openadr::model::values::Unit
-pub fn openadr::model::values::Unit::from(&str) -> Self
 impl core::fmt::Debug for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::Unit
@@ -4602,7 +4639,7 @@ impl core::hash::Hash for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for openadr::model::values::Unit
 impl core::str::traits::FromStr for openadr::model::values::Unit
-pub type openadr::model::values::Unit::Err = never
+pub type openadr::model::values::Unit::Err = openadr::model::ids::IdentifierError
 pub fn openadr::model::values::Unit::from_str(&str) -> core::result::Result<Self, Self::Err>
 impl serde_core::ser::Serialize for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
@@ -5471,6 +5508,51 @@ impl core::marker::Unpin for openadr::model::objects::Priority
 impl core::marker::UnsafeUnpin for openadr::model::objects::Priority
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::Priority
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::Priority
+pub struct openadr::model::PrivateString(_)
+impl openadr::model::ids::PrivateString
+pub const openadr::model::ids::PrivateString::MAX_LEN: usize
+pub const openadr::model::ids::PrivateString::MIN_LEN: usize
+pub fn openadr::model::ids::PrivateString::as_str(&self) -> &str
+pub fn openadr::model::ids::PrivateString::into_string(self) -> alloc::string::String
+pub fn openadr::model::ids::PrivateString::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, openadr::model::ids::IdentifierError>
+pub fn openadr::model::ids::PrivateString::validate(&str) -> core::result::Result<(), openadr::model::ids::IdentifierError>
+impl core::clone::Clone for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::clone(&self) -> Self
+impl core::cmp::Eq for openadr::model::ids::PrivateString
+impl core::cmp::Ord for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<str> for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::as_ref(&self) -> &str
+impl core::convert::TryFrom<alloc::string::String> for openadr::model::ids::PrivateString
+pub type openadr::model::ids::PrivateString::Error = openadr::model::ids::IdentifierError
+pub fn openadr::model::ids::PrivateString::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Debug for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for openadr::model::ids::PrivateString
+impl core::str::traits::FromStr for openadr::model::ids::PrivateString
+pub type openadr::model::ids::PrivateString::Err = openadr::model::ids::IdentifierError
+pub fn openadr::model::ids::PrivateString::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for openadr::model::ids::PrivateString
+pub fn openadr::model::ids::PrivateString::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+impl core::marker::Forget for openadr::model::ids::PrivateString
+impl core::marker::Freeze for openadr::model::ids::PrivateString
+impl core::marker::Move for openadr::model::ids::PrivateString
+impl core::marker::Send for openadr::model::ids::PrivateString
+impl core::marker::Sync for openadr::model::ids::PrivateString
+impl core::marker::Unpin for openadr::model::ids::PrivateString
+impl core::marker::UnsafeUnpin for openadr::model::ids::PrivateString
+impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::ids::PrivateString
+impl core::panic::unwind_safe::UnwindSafe for openadr::model::ids::PrivateString
 pub struct openadr::model::Problem
 pub openadr::model::Problem::detail: core::option::Option<alloc::string::String>
 pub openadr::model::Problem::instance: core::option::Option<alloc::string::String>
@@ -5643,7 +5725,7 @@ impl core::marker::UnsafeUnpin for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::ProgramRequest
 pub struct openadr::model::Report
-pub openadr::model::Report::client_id: core::option::Option<openadr::model::ids::ClientId>
+pub openadr::model::Report::client_id: openadr::model::ids::ClientId
 pub openadr::model::Report::content: openadr::model::objects::ReportRequest
 pub openadr::model::Report::created_date_time: openadr::model::time::Timestamp
 pub openadr::model::Report::id: openadr::model::ids::ObjectId
@@ -6660,7 +6742,7 @@ pub openadr::prelude::Unit::Kvarh
 pub openadr::prelude::Unit::Kw
 pub openadr::prelude::Unit::Kwh
 pub openadr::prelude::Unit::Percent
-pub openadr::prelude::Unit::Private(alloc::string::String)
+pub openadr::prelude::Unit::Private(openadr::model::ids::PrivateString)
 pub openadr::prelude::Unit::Therms
 pub openadr::prelude::Unit::Volts
 impl openadr::model::values::Unit
@@ -6672,8 +6754,6 @@ pub fn openadr::model::values::Unit::clone(&self) -> Self
 impl core::cmp::Eq for openadr::model::values::Unit
 impl core::cmp::PartialEq for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::eq(&self, &Self) -> bool
-impl core::convert::From<&str> for openadr::model::values::Unit
-pub fn openadr::model::values::Unit::from(&str) -> Self
 impl core::fmt::Debug for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for openadr::model::values::Unit
@@ -6682,7 +6762,7 @@ impl core::hash::Hash for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for openadr::model::values::Unit
 impl core::str::traits::FromStr for openadr::model::values::Unit
-pub type openadr::model::values::Unit::Err = never
+pub type openadr::model::values::Unit::Err = openadr::model::ids::IdentifierError
 pub fn openadr::model::values::Unit::from_str(&str) -> core::result::Result<Self, Self::Err>
 impl serde_core::ser::Serialize for openadr::model::values::Unit
 pub fn openadr::model::values::Unit::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
@@ -7322,7 +7402,7 @@ impl core::marker::UnsafeUnpin for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::RefUnwindSafe for openadr::model::objects::ProgramRequest
 impl core::panic::unwind_safe::UnwindSafe for openadr::model::objects::ProgramRequest
 pub struct openadr::prelude::Report
-pub openadr::prelude::Report::client_id: core::option::Option<openadr::model::ids::ClientId>
+pub openadr::prelude::Report::client_id: openadr::model::ids::ClientId
 pub openadr::prelude::Report::content: openadr::model::objects::ReportRequest
 pub openadr::prelude::Report::created_date_time: openadr::model::time::Timestamp
 pub openadr::prelude::Report::id: openadr::model::ids::ObjectId
@@ -9871,7 +9951,7 @@ pub fn openadr::vtn::store::MemoryStorage::clear_subscriber_health<'life0, 'asyn
 pub fn openadr::vtn::store::MemoryStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::MemoryStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::MemoryStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10020,7 +10100,7 @@ pub fn openadr::vtn::store::PostgresStorage::clear_subscriber_health<'life0, 'as
 pub fn openadr::vtn::store::PostgresStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::PostgresStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::PostgresStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10215,7 +10295,7 @@ pub fn openadr::vtn::store::SqliteStorage::clear_subscriber_health<'life0, 'asyn
 pub fn openadr::vtn::store::SqliteStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::SqliteStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::SqliteStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10358,7 +10438,7 @@ pub fn openadr::vtn::store::Storage::clear_subscriber_health<'life0, 'async_trai
 pub fn openadr::vtn::store::Storage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::Storage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::Storage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::Storage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::Storage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::Storage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::Storage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::Storage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10407,7 +10487,7 @@ pub fn openadr::vtn::store::MemoryStorage::clear_subscriber_health<'life0, 'asyn
 pub fn openadr::vtn::store::MemoryStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::MemoryStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::MemoryStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::MemoryStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10456,7 +10536,7 @@ pub fn openadr::vtn::store::PostgresStorage::clear_subscriber_health<'life0, 'as
 pub fn openadr::vtn::store::PostgresStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::PostgresStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::PostgresStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::PostgresStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -10505,7 +10585,7 @@ pub fn openadr::vtn::store::SqliteStorage::clear_subscriber_health<'life0, 'asyn
 pub fn openadr::vtn::store::SqliteStorage::complete<'life0, 'async_trait>(&'life0 self, openadr::vtn::store::OutboxId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_event<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::EventRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Event, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_program<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ProgramRequest, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Program, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn openadr::vtn::store::SqliteStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, core::option::Option<openadr::model::ids::ClientId>, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn openadr::vtn::store::SqliteStorage::create_report<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::ReportRequest, openadr::model::ids::ClientId, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Report, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_resource<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Resource, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Resource, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_subscription<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::SubscriptionRequest, openadr::model::ids::ClientId, openadr::vtn::store::OwnerKind, openadr::model::time::Timestamp, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Subscription, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn openadr::vtn::store::SqliteStorage::create_ven<'life0, 'life1, 'async_trait>(&'life0 self, openadr::model::objects::Ven, &'life1 openadr::vtn::notify::Fanout) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<openadr::model::objects::Ven, openadr::vtn::store::StorageError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait

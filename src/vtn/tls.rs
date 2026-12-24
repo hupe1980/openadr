@@ -203,12 +203,14 @@ impl TlsConfig {
                 })?;
             }
             let roots = Arc::new(roots);
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                roots,
+                provider.clone(),
+            );
             let verifier = if self.require_client_certificate {
-                rustls::server::WebPkiClientVerifier::builder(roots).build()
+                verifier.build()
             } else {
-                rustls::server::WebPkiClientVerifier::builder(roots)
-                    .allow_unauthenticated()
-                    .build()
+                verifier.allow_unauthenticated().build()
             }
             .map_err(|e| TlsError::Config(format!("the client verifier was refused: {e}")))?;
             builder.with_client_cert_verifier(verifier)

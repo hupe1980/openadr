@@ -29,7 +29,7 @@ OpenADR dispatches load. The failures that matter most are the ones nothing obse
   and answers authorization callbacks for a broker; both are described in the
   [security model](https://hupe1980.github.io/openadr/docs/security/).
 
-Denial of service through unbounded work driven by request content is in scope. Rate limiting is
+Denial of service through a panic or unbounded work driven by request content is in scope. Rate limiting is
 explicitly delegated to an API gateway and is not.
 
 ## Supported versions

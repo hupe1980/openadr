@@ -105,7 +105,7 @@ pub(crate) async fn store_report(
     let fanout = fanout_owned(state, ObjectType::Report, Some(&owner)).await;
     Ok(state
         .storage
-        .create_report(request, Some(owner), state.stamp(), &fanout)
+        .create_report(request, owner, state.stamp(), &fanout)
         .await?)
 }
 
@@ -121,7 +121,7 @@ pub async fn get(
     let report = state.storage.get_report(&id).await?;
     require_owner(
         &ctx.owned_id_access(),
-        report.client_id.as_ref(),
+        Some(&report.client_id),
         ObjectType::Report,
         &id,
     )?;
@@ -140,7 +140,7 @@ pub async fn update(
     let existing = state.storage.get_report(&id).await?;
     require_owner(
         &ctx.owned_id_access(),
-        existing.client_id.as_ref(),
+        Some(&existing.client_id),
         ObjectType::Report,
         &id,
     )?;
@@ -153,7 +153,7 @@ pub async fn update(
     // The same check `create` makes. A `PUT` that skipped it was a way round `Policy::Strict`:
     // post an empty report, then replace it with the payloads the policy refuses.
     check_report_payloads(&state, &request)?;
-    let fanout = fanout_owned(&state, ObjectType::Report, existing.client_id.as_ref()).await;
+    let fanout = fanout_owned(&state, ObjectType::Report, Some(&existing.client_id)).await;
     let report = state
         .storage
         .update_report(&id, request, state.stamp(), &fanout)
@@ -172,13 +172,13 @@ pub async fn delete(
     let existing = state.storage.get_report(&id).await?;
     require_owner(
         &ctx.owned_id_access(),
-        existing.client_id.as_ref(),
+        Some(&existing.client_id),
         ObjectType::Report,
         &id,
     )?;
     // After the read, because the snapshot is keyed on the object's owner — and still before the
     // write, which is the only ordering the transactional outbox requires.
-    let fanout = fanout_owned(&state, ObjectType::Report, existing.client_id.as_ref()).await;
+    let fanout = fanout_owned(&state, ObjectType::Report, Some(&existing.client_id)).await;
     let report = state.storage.delete_report(&id, &fanout).await?;
     ok(&state, &HeaderMap::new(), &report)
 }

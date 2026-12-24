@@ -27,7 +27,7 @@
 //! #   "intervalPeriod": {"start": "2026-03-14T00:00:00Z", "duration": "PT1H"},
 //! #   "intervals": [{"id": 0, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [7.56]}]},
 //! #                 {"id": 1, "payloads": [{"type": "IMPORT_CAPACITY_LIMIT", "values": [5]}]}]}"#)?;
-//! # let report: Report = serde_json::from_str(r#"{"id": "r1", "eventID": "e1", "clientName": "ven-1",
+//! # let report: Report = serde_json::from_str(r#"{"id": "r1", "eventID": "e1", "clientID": "ven-1", "clientName": "ven-1",
 //! #   "createdDateTime": "2026-03-14T02:00:00Z", "modificationDateTime": "2026-03-14T02:00:00Z",
 //! #   "resources": [{"resourceName": "meter-1", "intervals": [
 //! #     {"id": 1, "payloads": [{"type": "USAGE", "values": [4.2]}]}]}]}"#)?;

@@ -63,7 +63,7 @@ pub use sqlite::SqliteStorage;
 /// against one database by definition.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "sqlite", feature = "postgres"))))]
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Read the stamp and decide whether this binary may use this database.
 ///
@@ -429,7 +429,7 @@ pub trait Storage: Send + Sync + 'static {
     async fn create_report(
         &self,
         request: ReportRequest,
-        owner: Option<ClientId>,
+        owner: ClientId,
         now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Report, StorageError>;

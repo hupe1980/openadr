@@ -256,8 +256,8 @@ match schema::validate(&payload, PayloadGroup::Event) {
 The other two files constrain a *descriptor field*, so they are string tables: `schema::units()`
 (`eventPayloadDescriptor.units`) and `schema::reading_types()`
 (`reportPayloadDescriptor.readingType`). `Unit` and `ReadingType` are open enums over them: a value
-outside the list is preserved as `Private`, because the Definitions permit private strings. A test
-asserts their named variants are *exactly* those tables.
+outside the list is preserved as `Private` (1 to 128 characters), because the Definitions permit
+private strings. A test asserts their named variants are *exactly* those tables.
 
 Validation is a policy, not a rule: the Definitions place content validation on the client and make
 private payload types legal. An unknown type is `Unknown`, never an error.

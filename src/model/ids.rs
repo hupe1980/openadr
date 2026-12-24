@@ -16,7 +16,7 @@ pub enum IdentifierError {
     Length {
         /// Type name, for the message.
         kind: &'static str,
-        /// Actual length in bytes.
+        /// Actual length in characters, as JSON Schema counts.
         len: usize,
         /// Schema minimum.
         min: usize,
@@ -90,7 +90,7 @@ macro_rules! constrained_string {
 
             /// Check a candidate without allocating a wrapper.
             pub fn validate(value: &str) -> Result<(), IdentifierError> {
-                let len = value.len();
+                let len = value.chars().count();
                 if !($min..=$max).contains(&len) {
                     return Err(IdentifierError::Length {
                         kind: stringify!($name),
@@ -262,6 +262,14 @@ constrained_string!(
     url_safe = false
 );
 
+constrained_string!(
+    /// A privately agreed unit or reading type `[Def §Private Strings]`.
+    PrivateString,
+    min = 1,
+    max = 128,
+    url_safe = false
+);
+
 impl ResourceName {
     /// The reserved name meaning "this report aggregates several resources".
     pub const AGGREGATED: &'static str = "AGGREGATED_REPORT";
@@ -275,6 +283,14 @@ impl ResourceName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_are_counted_in_characters() {
+        assert!(ProgramName::new("ü".repeat(128)).is_ok());
+        assert!(ProgramName::new("ü".repeat(129)).is_err());
+        assert!(PrivateString::new("ü".repeat(128)).is_ok());
+        assert!(PrivateString::new("").is_err());
+    }
 
     #[test]
     fn object_id_charset_is_enforced() {

@@ -12,7 +12,7 @@ compile without `std`.
 
 | Feature | Adds | Pulls in |
 |---|---|---|
-| *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `rust_decimal_macros`, `thiserror` |
+| *(none)* | `model`, `schema`, `core` | `serde`, `serde_json`, `jiff`, `rust_decimal`, `thiserror` |
 | `std` *(default)* | `std` implementations, `SystemClock` | — |
 | `tls-aws-lc-rs` *(default)* | installs aws-lc-rs, post-quantum hybrid first, when the application installed no provider | `rustls/aws_lc_rs` only when rustls is in use |
 | `jiff` | `Timestamp` to and from `jiff::Timestamp`, `Duration` from `jiff::SignedDuration` — `no_std`-capable | — |

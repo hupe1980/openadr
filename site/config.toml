@@ -60,3 +60,28 @@ external = true
 name = "GitHub"
 url = "https://github.com/hupe1980/openadr"
 external = true
+
+# Questions answered on the landing page, and the same text as its FAQPage structured data.
+[[extra.faq]]
+q = "Which OpenADR versions does openadr support?"
+a = "OpenADR 3 release 1.1.0 only, on the VTN and the VEN side. OpenADR 2.0b, 3.0 and 3.1.0 peers are not supported."
+
+[[extra.faq]]
+q = "What is the difference between a VTN and a VEN?"
+a = "The VTN is the server a utility, grid operator or aggregator runs: it publishes programmes and events. The VEN is the client at the flexible load: it reads events, acts and reports back."
+
+[[extra.faq]]
+q = "Can I test a VTN that is not written in Rust?"
+a = "Yes. openadr conformance runs 62 checks over HTTP against any OpenADR 3 VTN and writes an HTML and a JSON report. It is also a GitHub Action."
+
+[[extra.faq]]
+q = "Do I need a database or a message broker?"
+a = "No. openadr dev runs in memory, a single VTN runs on a SQLite file, and several instances share PostgreSQL. VENs poll by default; webhooks, WebSocket and MQTT are optional."
+
+[[extra.faq]]
+q = "Is openadr certified by the OpenADR Alliance?"
+a = "No. It is an independent open-source project, tested against the published specification and measured weekly against three other VTNs."
+
+[[extra.faq]]
+q = "Does it run on a microcontroller or in WebAssembly?"
+a = "The wire model, payload schema and domain core do: they are no_std with an allocator. The network client and the server need an operating system."

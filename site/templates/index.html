@@ -28,6 +28,18 @@
   "keywords": "OpenADR, OpenADR 3, OpenADR 3 1.1.0, demand response, smart grid, VTN server, VEN runtime, Rust, energy flexibility, grid-aware charging, object privacy, MQTT, webhooks, WebSocket, mDNS, post-quantum TLS"
 }
 </script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {%- for item in config.extra.faq %}
+    { "@type": "Question", "name": {{ item.q | json_encode | safe }},
+      "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} } }{% if not loop.last %},{% endif %}
+    {%- endfor %}
+  ]
+}
+</script>
 {% endblock structured_data %}
 
 {% block content %}
@@ -86,7 +98,7 @@
     </article>
     <article class="card">
       <h3>Conformance testing</h3>
-      <p>Run 62 checks against a VTN. Use the exit status in CI or share the HTML report with a peer.</p>
+      <p>Run 62 checks against any VTN, in CI or by hand, and share the HTML report. Measured weekly against three other VTNs.</p>
       <a href="{{ get_url(path='@/docs/conformance.md') | safe }}">Run the suite →</a>
     </article>
   </div>
@@ -138,6 +150,14 @@ loop {
     supplies the meter readings and decides how the load responds.
   </p>
   <p><a class="more" href="{{ get_url(path='@/docs/ven-runtime.md') | safe }}">The VEN runtime →</a></p>
+</section>
+
+<section class="wrap prose">
+  <h2>Common questions</h2>
+  {%- for item in config.extra.faq %}
+  <h3>{{ item.q }}</h3>
+  <p>{{ item.a }}</p>
+  {%- endfor %}
 </section>
 
 <section class="wrap prose closing">

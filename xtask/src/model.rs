@@ -309,7 +309,7 @@ fn full_event() -> EventRequest {
 
 fn full_report_descriptor() -> ReportDescriptor {
     let mut d = ReportDescriptor::new("USAGE".parse().expect("literal"));
-    d.reading_type = Some("DIRECT_READ".into());
+    d.reading_type = Some(ReadingType::DirectRead);
     d.units = Some("KWH".parse().expect("literal"));
     d.payload_label = Some("site total".into());
     d.targets = vec!["group1".parse().expect("literal")];
@@ -457,7 +457,7 @@ fn subjects() -> Vec<Subject> {
             "reportPayloadDescriptor",
             &{
                 let mut d = ReportPayloadDescriptor::new("USAGE".parse().expect("literal"));
-                d.reading_type = Some("DIRECT_READ".into());
+                d.reading_type = Some(ReadingType::DirectRead);
                 d.units = Some("KWH".parse().expect("literal"));
                 d.accuracy = Some(1.into());
                 d.confidence = Some(95);
@@ -515,7 +515,7 @@ fn subjects() -> Vec<Subject> {
                 created_date_time: now(),
                 modification_date_time: now(),
                 object_type: ObjectType::Report,
-                client_id: Some("client-1".parse().expect("literal")),
+                client_id: "client-1".parse().expect("literal"),
                 content: full_report(),
             },
             &Report {
@@ -523,7 +523,7 @@ fn subjects() -> Vec<Subject> {
                 created_date_time: now(),
                 modification_date_time: now(),
                 object_type: ObjectType::Report,
-                client_id: Some("client-1".parse().expect("literal")),
+                client_id: "client-1".parse().expect("literal"),
                 content: minimal_report.clone(),
             },
         ),

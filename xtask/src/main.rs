@@ -6,9 +6,11 @@
 //!   `spec.lock` pins, in the reference directory ([`reference_dir`]: `$OPENADR_REFERENCE`, else the
 //!   git-ignored `concepts/reference/`); `--update` moves the pin to the repository's head
 //! * `codegen`    — regenerate `src/schema/table.rs` from the enumeration schemas, and
-//!   `src/vtn/openapi.json` from the vendored OpenAPI document
-//! * `check-drift`— fail if either generated file no longer matches its input
+//!   `src/vtn/openapi.json` and `fuzz/src/messages.rs` from the vendored OpenAPI document
+//! * `check-drift`— fail if a generated file no longer matches its input
 //! * `check-model`— fail if the wire model no longer matches the OpenAPI document
+//! * `check-messages` — fail if a message generated from it is read differently than it says, or
+//!   draws a `5xx` from the VTN; `fuzz-seeds` writes the same messages as the fuzz targets' corpus
 //! * `check-paths`— fail if the VTN's routes or their scopes no longer match it
 //! * `trace`      — fail if a MUST or SHALL of the Definition sits in a section nothing cites;
 //!   `--update` rewrites the checked-in section index from a local copy of the Definition
@@ -32,6 +34,7 @@ use crate::pin::{PIN_PATH, SpecLock, read_verified};
 
 mod concepts;
 mod inputs;
+mod messages;
 mod mirror;
 mod model;
 mod paths;
@@ -64,10 +67,14 @@ fn main() -> Result<()> {
             let document = generate_openapi()?;
             fs::write(root().join(OPENAPI_PATH), &document)?;
             println!("wrote {OPENAPI_PATH}");
+            fs::write(root().join(messages::TABLE_PATH), generate_messages()?)?;
+            println!("wrote {}", messages::TABLE_PATH);
             Ok(())
         }
         "check-drift" => check_drift(),
         "check-model" => check_model(),
+        "check-messages" => messages::check(&to_json(&read_spec()?)?),
+        "fuzz-seeds" => messages::seeds(&to_json(&read_spec()?)?, &root()),
         "check-paths" => check_paths(),
         "check-problems" => check_problems(),
         "check-suite" => check_suite(),
@@ -106,6 +113,8 @@ fn main() -> Result<()> {
                  codegen         regenerate {TABLE_PATH} and {OPENAPI_PATH}\n\n\
                  check-drift     fail if {TABLE_PATH} or {OPENAPI_PATH} is out of date\n\
                  check-model     fail if the wire model no longer matches openadr3.yaml\n\
+                 check-messages  fail if a message generated from openadr3.yaml gets the wrong verdict\n\
+                 fuzz-seeds      write those messages as the corpus of the targets in fuzz/\n\
                  check-paths     fail if the VTN's routes or scopes no longer match openadr3.yaml\n\
                  check-problems  fail if a problem.type URI resolves to nothing\n\
                  check-suite     fail if a Storage method or a written behaviour goes unexercised\n\
@@ -249,8 +258,17 @@ fn check_drift() -> Result<()> {
         );
     }
 
+    let existing = fs::read_to_string(root().join(messages::TABLE_PATH)).unwrap_or_default();
+    if generate_messages()? != existing {
+        bail!(
+            "{} no longer lists the document's schemas. Run `cargo xtask codegen`.",
+            messages::TABLE_PATH
+        );
+    }
+
     println!(
-        "{TABLE_PATH} and {OPENAPI_PATH} are up to date with OpenADR {}",
+        "{TABLE_PATH}, {OPENAPI_PATH} and {} are up to date with OpenADR {}",
+        messages::TABLE_PATH,
         spec_version()?
     );
     Ok(())
@@ -594,8 +612,7 @@ fn generate_table() -> Result<String> {
          //! name the values of a descriptor field become string tables of known values.\n\
          //! The descriptions are the Alliance's text: © OpenADR Alliance, Apache License 2.0.\n\
          \n\
-         use super::{{PayloadGroup, PayloadSpec, ValueKinds}};\n\
-         use rust_decimal_macros::dec;\n\
+         use super::{{PayloadGroup, PayloadSpec, ValueKinds, bound}};\n\
          \n\
          /// Every payload type the specification enumerates, in name order within each group.\n\
          pub(super) static PAYLOAD_SPECS: &[PayloadSpec] = &["
@@ -607,8 +624,8 @@ fn generate_table() -> Result<String> {
         writeln!(out, "        kinds: {},", kinds_expr(&spec.kinds))?;
         writeln!(out, "        min_items: {},", spec.min_items)?;
         writeln!(out, "        max_items: {},", opt(&spec.max_items))?;
-        writeln!(out, "        minimum: {},", dec_opt(&spec.minimum))?;
-        writeln!(out, "        maximum: {},", dec_opt(&spec.maximum))?;
+        writeln!(out, "        minimum: {},", bound_opt(&spec.minimum)?)?;
+        writeln!(out, "        maximum: {},", bound_opt(&spec.maximum)?)?;
         writeln!(out, "        min_length: {},", opt(&spec.min_length))?;
         writeln!(out, "        max_length: {},", opt(&spec.max_length))?;
         writeln!(out, "        allowed: {},", allowed_expr(&spec.allowed))?;
@@ -631,6 +648,12 @@ fn generate_table() -> Result<String> {
     // Run the result through rustfmt. Without this, `cargo fmt` would reformat the generated file
     // and `check-drift` would then report a difference that has nothing to do with the specification.
     Ok(rustfmt(&out).unwrap_or(out))
+}
+
+/// `fuzz/src/messages.rs`, formatted as `cargo fmt` leaves it.
+fn generate_messages() -> Result<String> {
+    let table = messages::table(&to_json(&read_spec()?)?)?;
+    Ok(rustfmt(&table).unwrap_or(table))
 }
 
 /// Format Rust source, returning `None` if rustfmt is unavailable.
@@ -672,9 +695,16 @@ fn opt(v: &Option<u64>) -> String {
     v.map_or_else(|| "None".into(), |n| format!("Some({n})"))
 }
 
-fn dec_opt(v: &Option<String>) -> String {
-    v.as_ref()
-        .map_or_else(|| "None".into(), |n| format!("Some(dec!({n}))"))
+/// A numeric bound. Every one the Alliance publishes is an integer; a fractional one stops codegen
+/// rather than being rounded.
+fn bound_opt(v: &Option<String>) -> Result<String> {
+    let Some(n) = v else {
+        return Ok("None".into());
+    };
+    let n: i32 = n.parse().with_context(|| {
+        format!("bound `{n}` is not an integer: teach `schema::bound` the shape")
+    })?;
+    Ok(format!("Some(bound({n}))"))
 }
 
 fn allowed_expr(values: &[String]) -> String {
@@ -937,6 +967,14 @@ mod tests {
             kinds_expr(&["Boolean", "Integer", "Number", "Point", "String"]),
             "ValueKinds::ANY"
         );
+    }
+
+    #[test]
+    fn bounds_are_integers_or_stop_codegen() {
+        let bound = |n: &str| bound_opt(&Some(n.to_string()));
+        assert_eq!(bound("-180").unwrap(), "Some(bound(-180))");
+        assert_eq!(bound_opt(&None).unwrap(), "None");
+        assert!(bound("0.5").is_err(), "a fraction must not be rounded");
     }
 
     /// The check runs against the real files, which is the only version of it worth having.

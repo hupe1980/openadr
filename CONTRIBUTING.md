@@ -16,8 +16,8 @@ $ cargo run --features vtn,client,conformance -- conformance \
 The suite runs black-box over HTTP against any OpenADR 3 (1.1.0) VTN and cites the specification
 sentence behind every check. A failure may be your VTN's or the suite's; report both.
 
-`cargo test --all-features --test interop -- --ignored --nocapture` runs it against another
-implementation in containers it starts itself.
+`cargo test --all-features --test interop -- --ignored --nocapture` runs it against three
+other VTNs in containers it starts itself.
 
 ## Building and testing
 
@@ -27,6 +27,7 @@ $ cargo clippy --workspace --all-features --all-targets -- -D warnings
 $ cargo fmt --all
 $ cargo xtask check-drift          # fails if the Alliance's payload enumerations changed
 $ cargo xtask check-model          # fails if the wire model and openadr3.yaml disagree
+$ cargo xtask check-messages       # fails if a type judges a generated message unlike the document
 $ cargo xtask check-paths          # fails if a declared endpoint is unrouted or wrongly scoped
 $ cargo xtask check-problems       # fails if a problem.type URI would resolve to nothing
 $ cargo xtask check-suite          # fails if a Storage method or a written behaviour goes unrun
@@ -52,6 +53,14 @@ Brings up `deploy/compose.yaml` (the shipped image and `emqx.conf`, a real EMQX)
 things about what arrives on the broker, including that one VEN cannot read another's topic. Run it
 for any change to MQTT or object privacy. `OPENADR_VTN_URL` and `OPENADR_BROKER` point it at an
 existing stack.
+
+Fuzzing needs a nightly toolchain and `cargo install cargo-fuzz`. The targets are `message`, `event`,
+`mqtt` and `webhook`; a crash is written to `fuzz/artifacts/`:
+
+```console
+$ cargo xtask fuzz-seeds           # corpus and dictionary, from the OpenAPI document
+$ cargo +nightly fuzz run message -- -max_total_time=60 -dict=fuzz/message.dict
+```
 
 The specification inputs are pinned in `spec.lock`. The OpenAPI document is vendored as
 `spec/openadr3-v<version>.yaml` and verified against its digest before anything reads it.

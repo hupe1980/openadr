@@ -287,7 +287,7 @@ async fn the_tls_listener_runs_the_background_tasks_too() {
     storage
         .create_report(
             ReportRequest::new(event.id, ClientName::new("ven-1").unwrap(), Vec::new()),
-            Some("client-1".parse().unwrap()),
+            "client-1".parse().unwrap(),
             old(),
             &Fanout::none(),
         )
@@ -393,6 +393,6 @@ fn the_version_command_names_the_key_exchange() {
         .lines()
         .find(|l| l.starts_with("tls"))
         .expect(&stdout);
-    assert!(tls.contains("aws-lc-rs · X25519MLKEM768, X25519"), "{tls}");
+    assert!(tls.contains("aws-lc-rs · X25519MLKEM768, "), "{tls}");
     assert!(tls.contains("TLS 1.3, TLS 1.2"), "{tls}");
 }

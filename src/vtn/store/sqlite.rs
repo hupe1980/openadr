@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS report (
     created_at   TEXT NOT NULL,
     modified_at  TEXT NOT NULL,
     event_id     TEXT NOT NULL REFERENCES event(id) ON DELETE CASCADE,
-    client_id    TEXT,
+    client_id    TEXT NOT NULL,
     client_name  TEXT NOT NULL,
     doc          TEXT NOT NULL
 ) STRICT;
@@ -476,15 +476,13 @@ impl SqliteStorage {
         .await
         .map_err(db)?;
         for row in &reports {
-            let client: Option<String> = row.get(3);
             out.push(AnyObject::Report(Report {
                 id: id(row.get(0))?,
                 created_date_time: time(row.get(1))?,
                 modification_date_time: time(row.get(2))?,
                 object_type: ObjectType::Report,
-                client_id: client
-                    .map(|c| ClientId::new(c).map_err(|e| StorageError::Unavailable(e.to_string())))
-                    .transpose()?,
+                client_id: ClientId::new(row.get::<String, _>(3))
+                    .map_err(|e| StorageError::Unavailable(e.to_string()))?,
                 content: decode(row.get(4))?,
             }));
         }
@@ -529,17 +527,13 @@ impl SqliteStorage {
         .map_err(db)?;
         rows.iter()
             .map(|row| {
-                let client: Option<String> = row.get(3);
                 Ok(AnyObject::Report(Report {
                     id: id(row.get(0))?,
                     created_date_time: time(row.get(1))?,
                     modification_date_time: time(row.get(2))?,
                     object_type: ObjectType::Report,
-                    client_id: client
-                        .map(|c| {
-                            ClientId::new(c).map_err(|e| StorageError::Unavailable(e.to_string()))
-                        })
-                        .transpose()?,
+                    client_id: ClientId::new(row.get::<String, _>(3))
+                        .map_err(|e| StorageError::Unavailable(e.to_string()))?,
                     content: decode(row.get(4))?,
                 }))
             })
@@ -1009,7 +1003,7 @@ impl Storage for SqliteStorage {
     async fn create_report(
         &self,
         request: ReportRequest,
-        owner: Option<ClientId>,
+        owner: ClientId,
         now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Report, StorageError> {
@@ -1024,7 +1018,7 @@ impl Storage for SqliteStorage {
             .bind(stamp(now))
             .bind(stamp(now))
             .bind(request.event_id.as_str())
-            .bind(owner.as_ref().map(|c| c.as_str()))
+            .bind(owner.as_str())
             .bind(request.client_name.as_str())
             .bind(encode(&request)?)
             .execute(&mut *tx)
@@ -1066,15 +1060,13 @@ impl Storage for SqliteStorage {
         .await
         .map_err(db)?
         .ok_or_else(|| not_found(ObjectType::Report, object_id))?;
-        let client: Option<String> = row.get(3);
         Ok(Report {
             id: id(row.get(0))?,
             created_date_time: time(row.get(1))?,
             modification_date_time: time(row.get(2))?,
             object_type: ObjectType::Report,
-            client_id: client
-                .map(|c| ClientId::new(c).map_err(|e| StorageError::Unavailable(e.to_string())))
-                .transpose()?,
+            client_id: ClientId::new(row.get::<String, _>(3))
+                .map_err(|e| StorageError::Unavailable(e.to_string()))?,
             content: decode(row.get(4))?,
         })
     }
@@ -1114,17 +1106,13 @@ impl Storage for SqliteStorage {
         let rows = q.fetch_all(&self.pool).await.map_err(db)?;
         rows.iter()
             .map(|row| {
-                let client: Option<String> = row.get(3);
                 Ok(Report {
                     id: id(row.get(0))?,
                     created_date_time: time(row.get(1))?,
                     modification_date_time: time(row.get(2))?,
                     object_type: ObjectType::Report,
-                    client_id: client
-                        .map(|c| {
-                            ClientId::new(c).map_err(|e| StorageError::Unavailable(e.to_string()))
-                        })
-                        .transpose()?,
+                    client_id: ClientId::new(row.get::<String, _>(3))
+                        .map_err(|e| StorageError::Unavailable(e.to_string()))?,
                     content: decode(row.get(4))?,
                 })
             })

@@ -1,7 +1,8 @@
-# Weekly: this conformance suite against the peer VTN's current release, in containers.
+# Weekly: this conformance suite against three peer VTNs, in containers: OpenLEADR's current image,
+# and cB-Sigma and OpenLEADR for OpenADR 3.0.1 at the harness version inputs.lock names.
 #
 # A reading not on a schedule decays into a claim. This never fails on the peer's findings — those
-# are the output — only when nothing was measured. Read-only, and no secrets: the peer image runs on
+# are the output — only when nothing was measured. Read-only, and no secrets: the peer images run on
 # this runner, so the job holds nothing worth taking (interop-schedule/SR-001).
 name: Interop
 
@@ -15,7 +16,7 @@ permissions:
 
 jobs:
   peer:
-    name: Against the peer VTN
+    name: Against the peer VTNs
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -27,7 +28,7 @@ jobs:
       - name: Measure
         env:
           PEER: ghcr.io/openleadr/openleadr-rs:latest
-          OPENADR_INTEROP_JSON: ${{ runner.temp }}/interop.json
+          OPENADR_INTEROP_DIR: ${{ runner.temp }}/interop
         run: |
           docker pull --platform linux/amd64 "$PEER"
           OPENADR_PEER_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' "$PEER")
@@ -37,26 +38,28 @@ jobs:
         id: reading
         working-directory: ${{ runner.temp }}
         run: |
-          test -s interop.json && test -s interop.html || { echo "Incomplete interop reading"; exit 1; }
-          generated=$(jq -er .generated interop.json)
+          for peer in openleadr cbsigma openleadr-3.0.1; do
+            json="interop/$peer.json"
+            test -s "$json" && test -s "interop/$peer.html" || { echo "Incomplete interop reading: $peer"; exit 1; }
+            generated=$(jq -er .generated "$json")
+            {
+              echo "## $peer — $generated"
+              jq -r '"Image: `" + .target + "`"' "$json"
+              echo
+              for sev in required recommended extension; do
+                jq -r --arg s "$sev" '[.findings[] | select(.severity == $s)] | select(length > 0) |
+                  "- \($s): \(map(select(.outcome=="passed"))|length) passed, \(map(select(.outcome=="failed"))|length) failed, \(map(select(.outcome=="skipped"))|length) skipped"' "$json"
+              done
+              echo
+              jq -r '.findings[] | select(.outcome == "failed") | "- `\(.id)` (\(.severity)) — \(.title)"' "$json"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
           echo "date=${generated%%T*}" >> "$GITHUB_OUTPUT"
-          {
-            echo "## Interop — $generated"
-            jq -r '"Peer: `" + .target + "`"' interop.json
-            echo
-            for sev in required recommended extension; do
-              jq -r --arg s "$sev" '[.findings[] | select(.severity == $s)] | select(length > 0) |
-                "- \($s): \(map(select(.outcome=="passed"))|length) passed, \(map(select(.outcome=="failed"))|length) failed, \(map(select(.outcome=="skipped"))|length) skipped"' interop.json
-            done
-            echo
-            jq -r '.findings[] | select(.outcome == "failed") | "- `\(.id)` (\(.severity)) — \(.title)"' interop.json
-          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: interop-${{ steps.reading.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/interop.json
-            ${{ runner.temp }}/interop.html
+          path: ${{ runner.temp }}/interop
           if-no-files-found: error
       - name: Explain missing reading
         if: failure()

@@ -161,14 +161,18 @@ fn interop_requires_both_report_files() {
     .unwrap();
     let script = step_script(&workflow, "Summarise");
     let dir = std::env::temp_dir().join(format!("openadr-interop-summary-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("interop.json"), "{}").unwrap();
+    std::fs::create_dir_all(dir.join("interop")).unwrap();
+    std::fs::write(dir.join("interop/openleadr.json"), "{}").unwrap();
+    let summary = dir.join("summary.md");
     let output = std::process::Command::new("bash")
         .args(["-eu", "-c", &script])
         .current_dir(&dir)
+        .env("GITHUB_STEP_SUMMARY", &summary)
         .output()
         .unwrap();
+    let published = summary.exists();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(!output.status.success());
+    assert!(!published, "nothing is said about a peer without a report");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Incomplete interop reading"));
 }

@@ -3,7 +3,7 @@ members = ["xtask", "tests/own-provider"]
 resolver = "3"
 
 [workspace.package]
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -18,7 +18,7 @@ categories = ["web-programming", "network-programming", "embedded"]
 keywords = ["openadr", "energy", "demand-response", "smart-grid", "vtn"]
 readme = "README.md"
 # Keep the Alliance reference documents and local development tools out of the crate.
-exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", "site/", ".github/", "deploy/", "packaging/", "action.yml", "spec.lock", "spec/", "inputs.lock"]
+exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", "site/", ".github/", "deploy/", "packaging/", "action.yml", "spec.lock", "spec/", "inputs.lock", "fuzz/"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -110,10 +110,9 @@ mdns = ["std", "dep:mdns-sd", "dep:tracing"]
 serde = { version = "1.0.228", default-features = false, features = ["derive", "rc", "alloc"] }
 # `float_roundtrip`: the default parser can land one binary64 off, which the codec would read as
 # a different decimal.
-serde_json = { version = "1.0.149", default-features = false, features = ["alloc", "float_roundtrip"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"] }
 jiff = { version = "1", default-features = false, features = ["serde", "alloc"] }
 rust_decimal = { version = "1.43.0", default-features = false, features = ["serde"] }
-rust_decimal_macros = { version = "1.40.0", default-features = false }
 thiserror = { version = "2.0.18", default-features = false }
 
 # role dependencies (all optional)
@@ -151,7 +150,7 @@ hyper = { version = "1.11.1", optional = true, features = ["server", "http1", "h
 hyper-util = { version = "0.1.20", optional = true, features = ["server-auto", "tokio"] }
 
 [dev-dependencies]
-serde_json = { version = "1.0.149", features = ["std", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["std", "preserve_order"] }
 # Tests decode PEM fixtures to DER because use_pem is disabled.
 base64 = "0.22.1"
 tokio = { version = "1.50.0", features = ["full"] }
@@ -180,6 +179,10 @@ required-features = ["vtn"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+# Set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [profile.release]
 lto = "thin"
