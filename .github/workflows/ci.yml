@@ -336,9 +336,10 @@ jobs:
           restore-keys: fuzz-${{ matrix.target }}-
       - name: Write the generated seeds
         run: cargo xtask fuzz-seeds
+      # The prebuilt cargo-fuzz is a musl binary and would build for musl, where no sanitizer runs.
       - name: Fuzz for two minutes
         run: >-
-          cargo +"$FUZZ_TOOLCHAIN" fuzz run ${{ matrix.target }} --
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run ${{ matrix.target }} --target x86_64-unknown-linux-gnu --
           -max_total_time=120 -timeout=5 -dict=fuzz/message.dict
       - uses: actions/upload-artifact@v4
         if: failure()
