@@ -101,16 +101,15 @@ impl Drop for Advertisement {
 ///
 /// An empty result is not an error. A site with no local VTN is the ordinary case for a VEN
 /// configured with a cloud URL.
-pub fn discover(timeout: Duration) -> Result<Vec<VtnService>, DiscoveryError> {
+///
+/// The answers are unauthenticated: see [`VtnService::local_url`].
+pub async fn discover(timeout: Duration) -> Result<Vec<VtnService>, DiscoveryError> {
     let daemon = ServiceDaemon::new().map_err(unavailable)?;
     let receiver = daemon.browse(SERVICE_TYPE).map_err(unavailable)?;
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
 
     let mut found: Vec<VtnService> = Vec::new();
-    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-        let Ok(event) = receiver.recv_timeout(remaining) else {
-            break;
-        };
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, receiver.recv_async()).await {
         let ServiceEvent::ServiceResolved(info) = event else {
             continue;
         };
@@ -121,8 +120,8 @@ pub fn discover(timeout: Duration) -> Result<Vec<VtnService>, DiscoveryError> {
             .collect();
         let instance = info
             .get_fullname()
-            .split_once('.')
-            .map(|(instance, _)| instance)
+            .strip_suffix(SERVICE_TYPE)
+            .map(|instance| instance.trim_end_matches('.'))
             .unwrap_or_else(|| info.get_fullname());
         // A record this crate cannot read is a peer's problem, not a reason to abandon the browse:
         // one malformed advertisement must not hide every other VTN on the network.

@@ -17,13 +17,18 @@ use futures_util::StreamExt as _;
 use openadr::client::{BusinessLogic, Client, Notifications, VirtualEndNode};
 use openadr::model::{Notification, ObjectOperation, ObjectType, Operation, SubscriptionRequest};
 use openadr::vtn::{
-    Vtn, VtnConfig, WebSocketPolicy, auth::StaticTokenAuth, store::MemoryStorage, tls::TlsConfig,
+    Vtn, VtnConfig, WebSocketPolicy,
+    auth::{Scope, Scopes, StaticTokenAuth},
+    store::MemoryStorage,
+    tls::TlsConfig,
 };
 use serde_json::{Value, json};
 
 const BL: &str = "bl-secret";
 const VEN_A: &str = "ven-a-secret";
 const VEN_B: &str = "ven-b-secret";
+/// The business-logic client `bl`, with a token narrowed to its own objects.
+const BL_NARROW: &str = "bl-narrow-secret";
 
 /// A self-signed authority and one `localhost` leaf, generated per test so nothing expires.
 fn certificates() -> (String, TlsConfig) {
@@ -54,7 +59,12 @@ fn vtn(policy: WebSocketPolicy) -> Vtn {
             StaticTokenAuth::new("https://vtn.test/auth/token")
                 .with_business_logic(BL, "bl".parse().unwrap())
                 .with_ven(VEN_A, "client-a".parse().unwrap())
-                .with_ven(VEN_B, "client-b".parse().unwrap()),
+                .with_ven(VEN_B, "client-b".parse().unwrap())
+                .with_token(
+                    BL_NARROW,
+                    "bl".parse().unwrap(),
+                    Scopes::new([Scope::ReadVenObjects]),
+                ),
         ))
         .config(VtnConfig {
             base_path: "/openadr3/1.1.0".into(),
@@ -276,7 +286,7 @@ async fn an_upgrade_over_plain_http_is_refused() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("wss"));
-    assert_eq!(vtn.state().websockets.as_ref().unwrap().connected(), 0);
+    assert_eq!(vtn.state().websockets.as_ref().unwrap().connected(), []);
 
     // And the client will not send its token over `ws://` unless told it may.
     let plain = Client::<VirtualEndNode>::builder("http://localhost:1/openadr3/1.1.0")
@@ -323,7 +333,184 @@ async fn a_ven_runtime_wakes_on_a_websocket_frame() {
     assert_eq!(subscriptions[0].id, push.subscription().id);
 
     vtn.event(&program_id, "wake", &["group1"]).await;
-    tokio::time::timeout(Duration::from_secs(5), ven.wait_for_work())
+    tokio::time::timeout(Duration::from_secs(5), ven.waker().woken())
         .await
         .expect("the frame wakes the runtime long before its 60 s poll");
+}
+
+/// A socket carries what its own token may read, not what the subscription's creator could.
+#[tokio::test]
+async fn a_narrow_token_does_not_hear_what_a_wider_one_subscribed_to() {
+    let vtn = serve(WebSocketPolicy::default()).await;
+    let program_id = vtn.seed().await;
+    let subscription = SubscriptionRequest {
+        client_name: "utility".parse().unwrap(),
+        program_id: None,
+        object_operations: vec![ObjectOperation::websocket(
+            vec![ObjectType::Event, ObjectType::Ven],
+            vec![Operation::Create],
+        )],
+        targets: Vec::new(),
+        nested_targets: Vec::new(),
+    };
+    // `Client<VirtualEndNode>` for its typed `create`; the token is what counts.
+    vtn.ven(BL)
+        .subscriptions()
+        .create(&subscription)
+        .await
+        .unwrap();
+
+    let mut narrow = vtn.ven(BL_NARROW).notifications().await.unwrap();
+    vtn.event(&program_id, "targeted", &["group1"]).await;
+    let _: Value = vtn
+        .bl()
+        .send_json(
+            "POST",
+            "vens",
+            Some(&json!({ "clientID": "client-c", "venName": "ven-c" })),
+        )
+        .await
+        .unwrap();
+    vtn.event(&program_id, "open", &[]).await;
+    // The untargeted event was queued last, so hearing it first means the others were withheld.
+    let heard = next(&mut narrow, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(heard.object.object_type(), ObjectType::Event);
+    assert!(targets(&heard).is_empty(), "{heard:?}");
+
+    // The full token hears a targeted event, with its targets.
+    let mut wide = vtn.ven(BL).notifications().await.unwrap();
+    vtn.event(&program_id, "targeted again", &["group1"]).await;
+    let heard = next(&mut wide, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(targets(&heard), ["group1"]);
+}
+
+/// A raw upgrade over plain HTTP, for a client that behaves as ours would not.
+async fn raw_socket(policy: WebSocketPolicy) -> (Vtn, tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let vtn = vtn(WebSocketPolicy {
+        require_tls: false,
+        ..policy
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = vtn.clone();
+    tokio::spawn(async move { served.serve_on(listener).await });
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /notifiers/ws HTTP/1.1\r\nhost: vtn\r\nauthorization: Bearer {VEN_A}\r\n\
+         connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "{head:?}");
+    let hub = vtn.state().websockets.clone().unwrap();
+    assert_eq!(hub.connected(), ["client-a".parse().unwrap()]);
+    (vtn, stream)
+}
+
+/// Wait until the hub holds nobody.
+async fn wait_until_gone(vtn: &Vtn) {
+    let hub = vtn.state().websockets.clone().unwrap();
+    for _ in 0..1000 {
+        if hub.connected().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the connection outlived its reason to close");
+}
+
+/// A client that stops reading is closed at its maximum age, not when its buffers drain.
+#[tokio::test]
+async fn a_client_that_does_not_read_is_still_closed_on_time() {
+    use openadr::vtn::notify::{Delivery, Notifier as _, Route};
+    let (vtn, _unread) = raw_socket(WebSocketPolicy {
+        max_age: Duration::from_secs(1),
+        queue: 512,
+        ..WebSocketPolicy::default()
+    })
+    .await;
+    // Far more than the socket buffers of either side hold.
+    let program: openadr::model::Program = serde_json::from_value(json!({
+        "id": "p1", "objectType": "PROGRAM",
+        "createdDateTime": "2026-02-11T06:00:00Z", "modificationDateTime": "2026-02-11T06:00:00Z",
+        "programName": "p",
+        "programDescriptions": vec![json!({ "URL": format!("https://x.example/{}", "x".repeat(7000)) }); 30]
+    }))
+    .unwrap();
+    let hub = vtn.state().websockets.clone().unwrap();
+    for _ in 0..200 {
+        hub.deliver(
+            &Delivery {
+                subscription_id: None,
+                route: Route::Socket {
+                    client_id: "client-a".parse().unwrap(),
+                },
+                notification: Notification::new(
+                    Operation::Create,
+                    openadr::model::notification::AnyObject::Program(program.clone()),
+                ),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    }
+    wait_until_gone(&vtn).await;
+}
+
+/// A client that vanished without a close is noticed by its silence.
+#[tokio::test]
+async fn a_silent_client_is_closed() {
+    let (vtn, _silent) = raw_socket(WebSocketPolicy {
+        ping_interval: Duration::from_millis(50),
+        ..WebSocketPolicy::default()
+    })
+    .await;
+    wait_until_gone(&vtn).await;
+}
+
+/// Nothing a client may say is longer than a control frame, so a large message ends it.
+#[tokio::test]
+async fn a_large_message_ends_the_connection() {
+    use tokio::io::AsyncWriteExt as _;
+    let (vtn, mut stream) = raw_socket(WebSocketPolicy::default()).await;
+    // A masked binary frame announcing 5 KB, over the 4 KiB bound; its payload never comes.
+    let mut frame = vec![0x82, 0xFF];
+    frame.extend(5000u64.to_be_bytes());
+    frame.extend([0; 4]);
+    stream.write_all(&frame).await.unwrap();
+    wait_until_gone(&vtn).await;
+}
+
+/// A router restarts, and the other end is gone without a word.
+#[tokio::test]
+async fn a_vtn_that_vanished_is_noticed() {
+    openadr::install_crypto_provider().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/openadr3/1.1.0", listener.local_addr().unwrap());
+    let vtn = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(stream).await.unwrap()
+    });
+    let client = Client::<VirtualEndNode>::builder(&base)
+        .unwrap()
+        .bearer_token("t")
+        .allow_insecure_websocket()
+        .build()
+        .unwrap();
+    let mut stream = client.notifications().await.unwrap();
+    // Held open, and never read from.
+    let _vanished = vtn.await.unwrap();
+
+    tokio::time::pause();
+    let silent = tokio::time::Instant::now();
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("no longer answers"), "{error}");
+    assert!(silent.elapsed() >= Duration::from_secs(90));
+    assert!(stream.next().await.is_none());
 }

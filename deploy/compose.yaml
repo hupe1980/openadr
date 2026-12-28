@@ -24,6 +24,8 @@ services:
       - --ven-token=ven-secret
       - --mqtt-broker=mqtt://broker:1883
       - --mqtt-advertise=mqtt://localhost:1883
+      # What `emqx.conf` presents on every callback. Without it they are not served.
+      - --mqtt-callback-secret=demo-callback-secret
       - --mqtt-bl-client=business-logic
       # The broker authenticates through the VTN, so the VTN is a client of its own broker: it
       # presents a business-logic token as the MQTT password, and `--mqtt-publisher-client` is what

@@ -2,10 +2,14 @@
 title = "What OpenADR is"
 description = "What OpenADR 3 is and how it works: VTN and VEN, the six objects, targets, intervals and reports, and what changed from OpenADR 2.0b and 3.0."
 weight = 20
+
+[extra]
+seo_title = "What is OpenADR 3? VTN, VEN, events and reports explained"
 +++
 
-Enough of the protocol to read the rest of this documentation, or a packet capture. No Rust in this
-page.
+**OpenADR 3 is an open standard for demand response**: a utility, grid operator or aggregator publishes
+prices and limits as JSON over HTTP, and flexible loads such as chargers, batteries and heat pumps read
+them, act, and report back. This page explains the protocol; it needs no Rust.
 
 ## The problem it solves
 
@@ -54,7 +58,8 @@ Every object carries VTN-assigned metadata: `id`, `createdDateTime`, `modificati
 `objectType`. A client never sets those, so this crate models requests and responses as different
 types.
 
-Pagination is `?skip=` and `?limit=`, with `limit` capped at 50. Filters are additive.
+A collection comes in pages: `?limit=` defaults to 50, and a `Link` header names the next page. Filters
+are additive.
 
 ## An event, in detail
 
@@ -93,8 +98,8 @@ Five rules turn that into absolute time:
   interval are three hourly sub-intervals. The Alliance publishes an enumeration file stating which
   payload types are scalar.
 
-`priority` resolves overlaps — **lower wins** — and the loser is split *around* the winner rather
-than replaced, so a long price curve resumes after a short curtailment ends.
+`priority` resolves overlaps for each payload type: **lower wins**, and the loser resumes when the
+winner ends. A short curtailment interrupts a long price curve only where it sets a price itself.
 
 ## Targets, and why they are a privacy feature
 
@@ -137,7 +142,8 @@ This crate resolves a descriptor into due times and covered intervals (`ReportSc
 
 ## Push, when polling is not enough
 
-Three mechanisms, all optional; all only *announce*, and the VEN still fetches.
+Three mechanisms. Every VTN supports webhooks; MQTT and WebSocket are optional. All only *announce*, and
+the VEN still fetches.
 
 **Webhooks.** A VEN creates a `subscription` naming a callback URL and the object types and
 operations it cares about. The VTN `POST`s a `notification` there. Because the server fetches a

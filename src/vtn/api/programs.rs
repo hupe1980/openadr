@@ -11,7 +11,7 @@ use crate::model::{ProgramName, ProgramRequest};
 use super::super::{ApiError, AppState, auth::Scope, store::ProgramQuery};
 use super::{
     Ctx, JsonBody, check_attributes, created, fanout, hide_targets, ok, ok_page, params, parse_id,
-    require_visible,
+    require_visible, written,
 };
 use crate::model::ObjectType;
 use crate::schema::PayloadGroup;
@@ -52,18 +52,18 @@ pub async fn create(
     body: JsonBody,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WritePrograms)?;
-    let request: ProgramRequest = body.parse()?;
+    let request: ProgramRequest = body.parse(&ctx)?;
     check_attributes(
         &state,
         request.attributes.as_ref(),
         PayloadGroup::ProgramAttribute,
     )?;
-    let fanout = fanout(&state, ObjectType::Program).await;
+    let fanout = fanout(&state);
     let program = state
         .storage
         .create_program(request, state.stamp(), &fanout)
         .await?;
-    created(&program)
+    created(&state, ObjectType::Program, &program.id, &program)
 }
 
 /// `GET /programs/{id}`
@@ -89,18 +89,18 @@ pub async fn update(
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WritePrograms)?;
     let id = parse_id(&id)?;
-    let request: ProgramRequest = body.parse()?;
+    let request: ProgramRequest = body.parse(&ctx)?;
     check_attributes(
         &state,
         request.attributes.as_ref(),
         PayloadGroup::ProgramAttribute,
     )?;
-    let fanout = fanout(&state, ObjectType::Program).await;
+    let fanout = fanout(&state);
     let program = state
         .storage
         .update_program(&id, request, state.stamp(), &fanout)
         .await?;
-    ok(&state, &HeaderMap::new(), &program)
+    Ok(written(&program))
 }
 
 /// `DELETE /programs/{id}`
@@ -110,8 +110,8 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WritePrograms)?;
-    let fanout = fanout(&state, ObjectType::Program).await;
+    let fanout = fanout(&state);
     let id = parse_id(&id)?;
     let program = state.storage.delete_program(&id, &fanout).await?;
-    ok(&state, &HeaderMap::new(), &program)
+    Ok(written(&program))
 }

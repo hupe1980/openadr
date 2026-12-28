@@ -12,7 +12,7 @@ VTN for authentication and authorization.
 | File | |
 |---|---|
 | `emqx.conf` | EMQX 5, HTTP authentication and authorization pointed at the VTN |
-| `mosquitto.conf` | Mosquitto with `mosquitto-go-auth`, the same two callbacks |
+| `mosquitto.conf` | Mosquitto with `mosquitto-go-auth`, pointed at the VTN the same way |
 | `Dockerfile` | the VTN as one binary in a distroless image |
 | `compose.yaml` | both, wired together — a demonstration, not a production template |
 
@@ -30,27 +30,41 @@ A VTN with known clients, for an interoperability harness:
 
 ```console
 $ docker run --rm -p 127.0.0.1:3000:3000 ghcr.io/hupe1980/openadr vtn --listen 0.0.0.0:3000 --ephemeral \
-      --client bl-1:bl-secret:bl --client ven-1:ven-secret:ven
+      --client bl-1:bl-secret:bl --client ven-1:ven-secret:ven --client ven-2:ven2-secret:ven \
+      --webhook-key a-shared-secret
 $ openadr conformance --url http://localhost:3000/openadr3/1.1.0 \
-      --bl-client bl-1:bl-secret --ven-client ven-1:ven-secret --ven-client-id ven-1
+      --bl-client bl-1:bl-secret --ven-client ven-1:ven-secret --ven2-client ven-2:ven2-secret
 ```
 
 ## What the broker asks the VTN, and why it has to
 
 The broker must refuse one VEN a subscription to another's topics. The specification requires the
-VTN to arrange that without saying how `[Notifiers §9.4]`; only the VTN knows which VEN a
+VTN to arrange that without saying how `[Def §Security > MQTT]`; only the VTN knows which VEN a
 `clientID` belongs to.
 
-**Authentication** — `POST /internal/mqtt/auth`. The OpenADR access token is the MQTT *password*
-`[Notifiers §12.2]`, and the *username* must be the caller's own `clientID`. It uses the same
+Every call carries the VTN's `--mqtt-callback-secret`, as a `Bearer` token from EMQX and as an HTTP
+Basic password from Mosquitto. Without that option the callbacks are not served at all. Replace the
+demonstration secret in both files with your own: `openssl rand -hex 32`.
+
+EMQX and Mosquitto read a refusal differently, so each has its own pair of paths:
+
+| | Paths | Allowed | Refused |
+|---|---|---|---|
+| EMQX | `/internal/mqtt/{auth,acl}` | `200 {"result":"allow"}` | `200 {"result":"deny"}` |
+| Mosquitto | `/internal/mosquitto/{auth,acl}` | `200` | `403` |
+
+A refusal never says why; the VTN logs the reason.
+
+**Authentication** — `auth`. The OpenADR access token is the MQTT *password*
+`[Def §Notifier Constants]`, and the *username* must be the caller's own `clientID`. It uses the same
 authenticator as the REST API, so a revoked credential stops working on both at once.
 
-**Authorization** — `POST /internal/mqtt/acl`. The broker sends a username and a topic, no token.
-`…/vens/{venID}/…` is allowed if that VEN's `clientID` is the username; a collection-wide topic is
-business logic's.
+**Authorization** — `acl`. The broker sends a username and a topic, no token. Business logic's
+clients, named with `--mqtt-bl-client`, read every topic under the prefix; a VEN reads
+`…/vens/{venID}/…` if that VEN's `clientID` is its username.
 
-Expose these two to the broker only. They are not part of the OpenADR API, so they are mounted at
-the root rather than under the base path.
+The callbacks are not part of the OpenADR API, so they are mounted at the root and never under the
+base path. Expose them to the broker only.
 
 ## The VTN is a client of its own broker
 
@@ -62,7 +76,7 @@ these two flags the publisher reconnects indefinitely against `NotAuthorized`:
 --mqtt-publisher-client=business-logic                     # the one identity /acl lets publish
 ```
 
-`/internal/mqtt/acl` refuses every publish except from `--mqtt-publisher-client`, and that client
+`acl` refuses every publish except from `--mqtt-publisher-client`, and that client
 may publish only under this VTN's `--mqtt-topic-prefix`, so it cannot reach another deployment's
 topics on a shared broker.
 
@@ -75,13 +89,14 @@ flag and all publishes are refused.
 $ cargo test --all-features --test broker -- --ignored --nocapture
 ```
 
-The test checks private delivery, cross-VEN subscription denial, publish denial and rejection of
-invalid credentials. Keep `authorization.no_match = deny` in `emqx.conf` so unmatched requests
-are denied even when the VTN is unreachable.
+The tests run both configurations against the real brokers and check private delivery, cross-VEN
+subscription denial, publish denial and rejection of invalid credentials. Keep
+`authorization.no_match = deny` in `emqx.conf`, so that a request is denied also when the VTN is
+unreachable.
 
 ## Not a production template
 
 Pre-shared tokens, no TLS, storage in a volume. For a real deployment: `--client-hashed` or an
-external authorization server, `--tls-cert`/`--tls-key` (the image is built with the `tls` feature,
-so no reverse proxy is required), `mqtts://` with certificates the broker trusts, PostgreSQL, and
+external authorization server, `--tls-cert`/`--tls-key` (no reverse proxy is
+required), `mqtts://` with certificates the broker trusts, PostgreSQL, and
 `/internal/*` reachable only from the broker.

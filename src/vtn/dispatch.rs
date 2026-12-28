@@ -4,37 +4,41 @@
 //! [`Notifier`]. Keeping the two apart is what moves the network off
 //! the request path, and it is what lets a notification survive a crash.
 //!
+//! Nobody waits for somebody else's endpoint. Each channel has its own slots and each client a
+//! share of them, and a slot is refilled when it frees, not when a batch does: a receiver that
+//! answers in fifteen seconds has its own notifications late and no others.
+//!
 //! A dispatcher claims entries under a lease, so running more than one is safe: two dispatchers
 //! never take the same entry, and one that dies mid-delivery only costs the lease's worth of delay
 //! before another picks the entry up.
 
-use futures_util::StreamExt as _;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use tokio::task::{Id, JoinSet};
+
 use crate::core::Clock;
-use crate::vtn::notify::Notifier;
-use crate::vtn::store::{BreakerPolicy, OutboxStats, RetryPolicy, SharedStorage};
+use crate::model::Timestamp;
+use crate::vtn::notify::{Channel, Notifier};
+use crate::vtn::store::{
+    BreakerPolicy, Claim, FailureOutcome, OutboxStats, Queued, RetryPolicy, SharedStorage,
+};
 
 /// How the dispatcher runs.
 #[derive(Debug, Clone)]
 pub struct DispatchConfig {
-    /// How long to wait when the queue is empty before looking again.
+    /// How long to wait when nothing is due before looking again.
     ///
-    /// Only the *idle* interval: after a non-empty batch the dispatcher loops immediately, so a
-    /// backlog drains at full speed rather than one batch per tick. On a backend that can announce
-    /// a write — Postgres, through `LISTEN`/`NOTIFY` — this is an upper bound rather than the
-    /// actual wait, so it can be generous without costing latency.
+    /// On a backend that can announce a write — PostgreSQL, through `LISTEN`/`NOTIFY` — this is an
+    /// upper bound rather than the actual wait, so it can be generous without costing latency.
     pub idle_interval: StdDuration,
-    /// Entries to claim per pass.
-    pub batch: usize,
-    /// How many deliveries in a batch may be in flight at once.
-    ///
-    /// Deliveries are independent: they go to different subscribers over different sockets, and one
-    /// slow receiver has nothing to do with the next. Attempting them one after another makes the
-    /// time to clear a batch the *sum* of its timeouts, which is how a batch outlives its own lease
-    /// and gets redelivered by a second dispatcher while the first is still working through it.
+    /// How many deliveries may be in flight at once **on each channel**.
     pub concurrency: usize,
+    /// How many of those may be for one client, counting every dispatcher on the same database.
+    ///
+    /// Not applied to the broker, which is one endpoint however many subscribers are behind it.
+    pub per_client: usize,
     /// How long one delivery attempt may take before it is given up on as a retriable failure.
     ///
     /// Enforced here rather than left to the transport, because it is the number the **lease** is
@@ -42,6 +46,11 @@ pub struct DispatchConfig {
     /// timeout is still the first to fire when it is shorter; this is the backstop that makes
     /// [`DispatchConfig::lease`] a bound rather than a hope.
     pub attempt_timeout: StdDuration,
+    /// How long a WebSocket frame waits for its client to have a connection.
+    ///
+    /// Long enough for a reconnect to pick up what was sent meanwhile, and no replay buffer: a
+    /// client away for longer re-reads over REST.
+    pub socket_ttl: StdDuration,
     /// When to retry and when to give up on one notification.
     pub retry: RetryPolicy,
     /// When to give up on a *subscriber*.
@@ -56,9 +65,10 @@ impl Default for DispatchConfig {
     fn default() -> Self {
         Self {
             idle_interval: StdDuration::from_millis(250),
-            batch: 32,
-            concurrency: 8,
+            concurrency: 64,
+            per_client: 4,
             attempt_timeout: StdDuration::from_secs(15),
+            socket_ttl: StdDuration::from_secs(10),
             retry: RetryPolicy::default(),
             breaker: BreakerPolicy::default(),
         }
@@ -66,24 +76,14 @@ impl Default for DispatchConfig {
 }
 
 impl DispatchConfig {
-    /// Rounds of concurrent attempts one batch takes.
-    fn waves(&self) -> u32 {
-        u32::try_from(self.batch.div_ceil(self.concurrency.max(1))).unwrap_or(u32::MAX)
-    }
-
     /// How long a claim is held before another dispatcher may take the entry.
     ///
-    /// **Derived, not configured.** The lease and the time a batch takes are two bounds on one
-    /// quantity, and two configurable bounds on one quantity eventually disagree — at which point a
-    /// second dispatcher claims entries the first is still delivering. Redelivery is not a
-    /// correctness failure (every notification is idempotent by design), but it doubles the traffic
-    /// to an endpoint that is already not answering, and nothing reports it.
-    ///
-    /// So there is one number: the worst case a batch can take, plus one wave of slack for the
-    /// claim and for recording what happened (D-134).
+    /// **Derived, not configured.** An entry is claimed when a slot is free and attempted at once,
+    /// so it is held for one attempt and the recording of it: twice the attempt's own bound is the
+    /// worst case with room to spare. Two settings for one quantity would eventually disagree, and
+    /// a second dispatcher would deliver what the first is still delivering.
     pub fn lease(&self) -> StdDuration {
-        self.attempt_timeout
-            .saturating_mul(self.waves().saturating_add(1))
+        self.attempt_timeout.saturating_mul(2)
     }
 }
 
@@ -144,33 +144,35 @@ impl Dispatcher {
         self
     }
 
-    /// Deliver one batch, returning how many entries were attempted.
-    ///
-    /// Public because tests want to drain deterministically rather than race a background task.
-    pub async fn dispatch_once(&self) -> usize {
-        let now = self.clock.now();
-        let claimed = match self
-            .storage
-            .claim_due(now, self.config.batch, self.config.lease(), &self.owner)
-            .await
-        {
-            Ok(claimed) => claimed,
-            Err(e) => {
-                tracing::error!(error = %e, "could not claim outbox entries");
-                return 0;
-            }
+    /// Take up to `free` entries of one channel.
+    async fn claim(&self, channel: Channel, free: usize) -> Vec<Queued> {
+        let sockets = match channel {
+            Channel::WebSocket => self.notifier.sockets(),
+            _ => None,
         };
-
-        let attempted = claimed.len();
-        let concurrency = self.config.concurrency.max(1);
-        futures_util::stream::iter(claimed)
-            .for_each_concurrent(concurrency, |entry| self.attempt(entry))
-            .await;
-        attempted
+        if sockets.as_ref().is_some_and(Vec::is_empty) {
+            return Vec::new();
+        }
+        let claim = Claim {
+            channel,
+            now: self.clock.now(),
+            lease: self.config.lease(),
+            owner: &self.owner,
+            limit: free,
+            per_client: match channel {
+                Channel::Mqtt => self.config.concurrency.max(1),
+                _ => self.config.per_client.max(1),
+            },
+            sockets: sockets.as_deref(),
+        };
+        self.storage.claim_due(&claim).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, %channel, "could not claim outbox entries");
+            Vec::new()
+        })
     }
 
     /// One entry: deliver it, then record what happened.
-    async fn attempt(&self, entry: crate::vtn::store::Queued) {
+    async fn attempt(&self, entry: Queued) {
         // The attempt the transport announces is the durable count plus this try, so a receiver
         // reading `X-OpenADR-Attempt` sees 1 on the first delivery and 2 on the first retry.
         let attempt = entry.attempts + 1;
@@ -194,10 +196,16 @@ impl Dispatcher {
         match outcome {
             Ok(()) => {
                 self.metrics.record_delivery(&channel, "delivered");
-                if let Err(e) = self.storage.complete(entry.id).await {
+                match self.storage.complete(entry.id, &self.owner).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(entry = %entry.id, "delivered after its lease had passed on");
+                    }
                     // The delivery happened; only the record of it failed. The entry will be
                     // redelivered when its lease expires, which is why delivery is at-least-once.
-                    tracing::error!(entry = %entry.id, error = %e, "delivered but not recorded");
+                    Err(e) => {
+                        tracing::error!(entry = %entry.id, error = %e, "delivered but not recorded");
+                    }
                 }
                 // A subscriber that answers is a subscriber that works: this is what closes a
                 // half-open breaker, and it is why a merely flaky endpoint is never cut off.
@@ -206,10 +214,10 @@ impl Dispatcher {
             Err(failure) => {
                 match self
                     .storage
-                    .record_failure(entry.id, &failure, now, &self.config.retry)
+                    .record_failure(entry.id, &self.owner, &failure, now, &self.config.retry)
                     .await
                 {
-                    Ok(true) => {
+                    Ok(FailureOutcome::Abandoned) => {
                         self.metrics.record_delivery(&channel, "abandoned");
                         tracing::warn!(
                         entry = %entry.id,
@@ -224,7 +232,10 @@ impl Dispatcher {
                         self.note(&entry, true, now, Some(failure.message.as_str()))
                             .await;
                     }
-                    Ok(false) => {
+                    Ok(FailureOutcome::LeaseLost) => {
+                        tracing::debug!(entry = %entry.id, "failed after its lease had passed on");
+                    }
+                    Ok(FailureOutcome::Retrying) => {
                         self.metrics.record_delivery(&channel, "retrying");
                         tracing::debug!(
                         entry = %entry.id,
@@ -245,13 +256,7 @@ impl Dispatcher {
     ///
     /// Broker deliveries have no subscription — a topic is not a subscriber the VTN can cut off,
     /// and a broker that is down is one endpoint rather than a thousand — so they are exempt.
-    async fn note(
-        &self,
-        entry: &crate::vtn::store::Queued,
-        abandoned: bool,
-        now: crate::model::Timestamp,
-        error: Option<&str>,
-    ) {
+    async fn note(&self, entry: &Queued, abandoned: bool, now: Timestamp, error: Option<&str>) {
         let Some(subscription) = entry.delivery.subscription_id.as_ref() else {
             return;
         };
@@ -278,15 +283,14 @@ impl Dispatcher {
 
     /// Drain until nothing is due, returning how many entries were attempted.
     ///
-    /// For tests and for a shutdown that wants to flush. In production the loop in [`Dispatcher::run`]
-    /// does this continuously.
+    /// For tests and for a shutdown that wants to flush. [`Dispatcher::run`] does the same work
+    /// and then waits for more.
     pub async fn drain(&self) -> usize {
-        let mut total = 0;
+        let mut pump = Pump::new(self);
         loop {
-            let attempted = self.dispatch_once().await;
-            total += attempted;
-            if attempted == 0 {
-                return total;
+            pump.fill().await;
+            if !pump.settle().await {
+                return pump.attempted;
             }
         }
     }
@@ -298,13 +302,18 @@ impl Dispatcher {
             owner = %self.owner,
             "outbox dispatcher started"
         );
+        let mut pump = Pump::new(&self);
+        // Kept across deliveries that finish meanwhile: a wait restarted on each of them would, on
+        // a busy VTN, never come to its end.
+        let mut wake = self.storage.await_outbox(self.config.idle_interval);
         loop {
-            // A non-empty batch means there may be more waiting, so loop straight round; only an
-            // empty one waits. A backlog therefore drains at full speed.
-            if self.dispatch_once().await == 0 {
-                // Not a sleep: a backend that can tell us a write happened does, and the interval
-                // becomes an upper bound on the wait rather than the wait itself.
-                self.storage.await_outbox(self.config.idle_interval).await;
+            pump.fill().await;
+            tokio::select! {
+                true = pump.settle() => {}
+                () = &mut wake => {
+                    pump.wake();
+                    wake = self.storage.await_outbox(self.config.idle_interval);
+                }
             }
         }
     }
@@ -323,68 +332,159 @@ impl Dispatcher {
     }
 }
 
+/// What is in flight, and where there may be more to take.
+struct Pump<'a> {
+    dispatcher: &'a Dispatcher,
+    /// Tasks rather than futures polled here: a claim waits for a database connection that a
+    /// finished delivery may be holding, so the deliveries have to run while it waits.
+    running: JoinSet<()>,
+    /// Which channel each task is on.
+    slots: HashMap<Id, Channel>,
+    /// Channels whose last claim found nothing.
+    dry: Vec<Channel>,
+    /// When frames for absent clients were last dropped.
+    expired_at: Option<Timestamp>,
+    attempted: usize,
+}
+
+impl<'a> Pump<'a> {
+    fn new(dispatcher: &'a Dispatcher) -> Self {
+        Self {
+            dispatcher,
+            running: JoinSet::new(),
+            slots: HashMap::new(),
+            dry: Vec::new(),
+            expired_at: None,
+            attempted: 0,
+        }
+    }
+
+    /// Something may have been queued, or come due.
+    fn wake(&mut self) {
+        self.dry.clear();
+    }
+
+    /// Claim until every channel is full or has nothing to give.
+    async fn fill(&mut self) {
+        self.expire_frames().await;
+        for channel in Channel::ALL {
+            while !self.dry.contains(&channel) {
+                let busy = self.slots.values().filter(|c| **c == channel).count();
+                let free = self
+                    .dispatcher
+                    .config
+                    .concurrency
+                    .max(1)
+                    .saturating_sub(busy);
+                if free == 0 {
+                    break;
+                }
+                let claimed = self.dispatcher.claim(channel, free).await;
+                if claimed.is_empty() {
+                    self.dry.push(channel);
+                }
+                for entry in claimed {
+                    self.attempted += 1;
+                    let dispatcher = self.dispatcher.clone();
+                    let task = self
+                        .running
+                        .spawn(async move { dispatcher.attempt(entry).await });
+                    self.slots.insert(task.id(), channel);
+                }
+            }
+        }
+    }
+
+    /// Wait for a delivery to finish and free its slot, and those of any others that have. `false`
+    /// if none is in flight.
+    async fn settle(&mut self) -> bool {
+        let Some(mut finished) = self.running.join_next_with_id().await else {
+            return false;
+        };
+        loop {
+            let id = match finished {
+                Ok((id, ())) => id,
+                Err(e) => {
+                    // Its lease brings the entry back.
+                    tracing::error!(error = %e, "a delivery panicked");
+                    e.id()
+                }
+            };
+            // A finished delivery frees more than its slot: its client's share, and the next entry
+            // for the same object.
+            if let Some(channel) = self.slots.remove(&id) {
+                self.dry.retain(|c| *c != channel);
+            }
+            match self.running.try_join_next_with_id() {
+                Some(next) => finished = next,
+                None => return true,
+            }
+        }
+    }
+
+    async fn expire_frames(&mut self) {
+        let dispatcher = self.dispatcher;
+        // `None`: this transport can put any frame on a wire, so none is waiting for a client.
+        if dispatcher.notifier.sockets().is_none() {
+            return;
+        }
+        let ttl = dispatcher.config.socket_ttl;
+        let now = dispatcher.clock.now();
+        let recently = self
+            .expired_at
+            .is_some_and(|at| at.checked_add(ttl / 2).is_ok_and(|next| now < next));
+        let Ok(before) = now.checked_sub(StdDuration::from_secs(ttl.as_secs())) else {
+            return;
+        };
+        if recently {
+            return;
+        }
+        self.expired_at = Some(now);
+        match dispatcher.storage.expire_frames(before).await {
+            Ok(0) => {}
+            Ok(frames) => tracing::debug!(frames, "dropped frames for clients not connected"),
+            Err(e) => tracing::error!(error = %e, "could not drop frames for absent clients"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::FixedClock;
     use crate::model::{
-        Operation, Program, ProgramRequest,
+        ClientId, Operation, Program, ProgramRequest,
         notification::{AnyObject, Notification},
     };
-    use crate::vtn::notify::{Delivery, DeliveryFailure};
+    use crate::vtn::notify::{Delivery, DeliveryFailure, Route};
     use crate::vtn::store::MemoryStorage;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn now() -> crate::model::Timestamp {
+    fn now() -> Timestamp {
         "2026-01-01T00:00:00Z".parse().unwrap()
     }
 
     fn delivery() -> Delivery {
+        delivery_to("https://example.com/hook", 1)
+    }
+
+    fn delivery_to(callback_url: &str, object: usize) -> Delivery {
         Delivery {
             subscription_id: None,
-            route: crate::vtn::notify::Route::Webhook {
-                callback_url: "https://example.com/hook".into(),
+            route: Route::Webhook {
+                callback_url: callback_url.into(),
                 bearer_token: None,
             },
             notification: Notification::new(
                 Operation::Create,
                 AnyObject::Program(Program {
-                    id: "prg-1".parse().unwrap(),
+                    id: format!("prg-{object}").parse().unwrap(),
                     created_date_time: now(),
                     modification_date_time: now(),
                     object_type: crate::model::ObjectType::Program,
                     content: ProgramRequest::new("p".parse().unwrap()),
                 }),
             ),
-        }
-    }
-
-    #[test]
-    fn the_lease_covers_the_worst_case_a_batch_can_take() {
-        // Whatever the batch, the concurrency and the attempt budget, a batch of attempts that all
-        // run to the budget must finish inside the lease — or a second dispatcher claims entries
-        // the first is still delivering.
-        for (batch, concurrency, seconds) in [
-            (32, 8, 15),
-            (1, 1, 30),
-            (100, 4, 5),
-            (7, 3, 1),
-            (64, 64, 60),
-        ] {
-            let config = DispatchConfig {
-                batch,
-                concurrency,
-                attempt_timeout: StdDuration::from_secs(seconds),
-                ..DispatchConfig::default()
-            };
-            let waves = batch.div_ceil(concurrency) as u32;
-            let worst_case = config.attempt_timeout * waves;
-            assert!(
-                config.lease() > worst_case,
-                "batch {batch}/concurrency {concurrency}: a batch takes up to {worst_case:?} \
-                 and the lease is {:?}",
-                config.lease()
-            );
         }
     }
 
@@ -397,7 +497,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl Notifier for NeverAnswers {
-            fn handles(&self, _channel: crate::vtn::notify::Channel) -> bool {
+            fn handles(&self, _channel: Channel) -> bool {
                 true
             }
             async fn deliver(
@@ -414,7 +514,6 @@ mod tests {
 
         let storage = MemoryStorage::shared();
         let config = DispatchConfig {
-            batch: 1,
             concurrency: 1,
             attempt_timeout: StdDuration::from_millis(200),
             ..DispatchConfig::default()
@@ -429,13 +528,17 @@ mod tests {
 
         let started = std::time::Instant::now();
         // The ceiling is the assertion: without a bound in the dispatcher this never returns.
-        let attempted = tokio::time::timeout(StdDuration::from_secs(5), dispatcher.dispatch_once())
+        let attempted = tokio::time::timeout(StdDuration::from_secs(5), dispatcher.drain())
             .await
             .expect("the dispatcher never gave up on a transport that never answers");
         assert_eq!(attempted, 1);
         assert!(
             started.elapsed() >= config.attempt_timeout,
             "the attempt was cut short of its own budget"
+        );
+        assert!(
+            config.lease() > config.attempt_timeout,
+            "the claim must outlast the attempt"
         );
 
         // Recorded as a retriable failure, not as a delivery.
@@ -465,7 +568,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Notifier for Flaky {
-        fn handles(&self, _channel: crate::vtn::notify::Channel) -> bool {
+        fn handles(&self, _channel: Channel) -> bool {
             true
         }
 
@@ -499,6 +602,7 @@ mod tests {
                     max_attempts,
                     base_delay: StdDuration::ZERO,
                     max_delay: StdDuration::ZERO,
+                    seed: 0,
                 },
                 ..Default::default()
             },
@@ -559,29 +663,130 @@ mod tests {
         assert_eq!(d.stats().await.dead, 1);
     }
 
+    /// Holds deliveries to one URL until told otherwise, and says how many it has at once.
+    struct Gate {
+        slow: &'static str,
+        open: tokio::sync::Semaphore,
+        held: AtomicUsize,
+        most_held: AtomicUsize,
+        delivered: AtomicUsize,
+        progress: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn closed(slow: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                slow,
+                open: tokio::sync::Semaphore::new(0),
+                held: AtomicUsize::new(0),
+                most_held: AtomicUsize::new(0),
+                delivered: AtomicUsize::new(0),
+                progress: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Notifier for Gate {
+        fn handles(&self, _channel: Channel) -> bool {
+            true
+        }
+        async fn deliver(&self, delivery: &Delivery, _: u32) -> Result<(), DeliveryFailure> {
+            if delivery.route.callback_url() == Some(self.slow) {
+                let held = self.held.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_held.fetch_max(held, Ordering::SeqCst);
+                self.open.acquire().await.expect("never closed").forget();
+                self.held.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                self.delivered.fetch_add(1, Ordering::SeqCst);
+                self.progress.notify_one();
+            }
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            "gate"
+        }
+    }
+
     #[tokio::test]
-    async fn a_batch_is_a_ceiling_on_one_pass_not_on_the_drain() {
-        let notifier = Arc::new(Flaky::new(0, true));
-        let storage = MemoryStorage::shared();
-        let d = Dispatcher::new(
-            storage.clone(),
-            notifier.clone(),
-            Arc::new(FixedClock::new(now())),
-            DispatchConfig {
-                batch: 2,
-                ..Default::default()
-            },
-        );
+    async fn a_receiver_that_hangs_holds_up_nobody_else() {
+        const SLOW: &str = "https://slow.example/hook";
+        let notifier = Gate::closed(SLOW);
+        let (d, storage) = dispatcher(notifier.clone(), 8);
+        // Its backlog is first in the queue and larger than every slot there is.
+        let slow = (0..200).map(|n| delivery_to(SLOW, n));
+        let quick = (0..100).map(|n| delivery_to(&format!("https://{n}.example/hook"), n));
         storage
-            .enqueue(
-                vec![delivery(), delivery(), delivery(), delivery(), delivery()],
-                now(),
-            )
+            .enqueue(slow.chain(quick).collect(), now())
             .await
             .unwrap();
 
-        assert_eq!(d.dispatch_once().await, 2, "one pass takes one batch");
-        assert_eq!(d.drain().await, 3, "the rest still drains");
-        assert!(d.stats().await.is_idle());
+        let running = d.clone().spawn();
+        // A hang is the failure, so the ceiling is the assertion.
+        tokio::time::timeout(StdDuration::from_secs(20), async {
+            while notifier.delivered.load(Ordering::SeqCst) < 100 {
+                notifier.progress.notified().await;
+            }
+        })
+        .await
+        .expect("a slow receiver stalled the others");
+        assert_eq!(
+            notifier.most_held.load(Ordering::SeqCst),
+            DispatchConfig::default().per_client,
+            "one client has its share of the slots and no more"
+        );
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn frames_are_left_for_the_instance_that_holds_the_socket() {
+        /// An instance with these clients connected.
+        struct Sockets(Vec<ClientId>, AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Notifier for Sockets {
+            fn handles(&self, _channel: Channel) -> bool {
+                true
+            }
+            async fn deliver(&self, d: &Delivery, _: u32) -> Result<(), DeliveryFailure> {
+                assert!(self.0.contains(d.route.socket_client().unwrap()));
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn sockets(&self) -> Option<Vec<ClientId>> {
+                Some(self.0.clone())
+            }
+            fn name(&self) -> &'static str {
+                "sockets"
+            }
+        }
+
+        let frame = |client: &str| Delivery {
+            route: Route::Socket {
+                client_id: client.parse().unwrap(),
+            },
+            ..delivery()
+        };
+        let here = Arc::new(Sockets(vec!["a".parse().unwrap()], AtomicUsize::new(0)));
+        let (d, storage) = dispatcher(here.clone(), 8);
+        let frames = vec![frame("a"), frame("b")];
+        storage.enqueue(frames, now()).await.unwrap();
+        assert_eq!(d.drain().await, 1);
+        assert_eq!(
+            d.stats().await.pending,
+            1,
+            "b's frame waits for b's instance"
+        );
+
+        // Nobody came: it is dropped, not kept for replay and not counted as a failure.
+        let later = now().checked_add(StdDuration::from_secs(60)).unwrap();
+        let there = Dispatcher::new(
+            storage,
+            Arc::new(Sockets(Vec::new(), AtomicUsize::new(0))),
+            Arc::new(FixedClock::new(later)),
+            DispatchConfig::default(),
+        );
+        assert_eq!(there.drain().await, 0);
+        assert!(there.stats().await.is_idle());
     }
 }

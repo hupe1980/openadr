@@ -88,8 +88,9 @@ impl ValueKinds {
     /// Whether a value is of an accepted kind.
     pub fn accepts(self, value: &Value) -> bool {
         let bit = match value {
-            // An integer satisfies a `number` constraint; JSON does not distinguish `1` from `1.0`.
+            // JSON does not distinguish `1` from `1.0`.
             Value::Integer(_) => Self::INTEGER.0 | Self::NUMBER.0,
+            Value::Number(d) if d.fract().is_zero() => Self::INTEGER.0 | Self::NUMBER.0,
             Value::Number(_) => Self::NUMBER.0,
             Value::String(_) => Self::STRING.0,
             Value::Boolean(_) => Self::BOOLEAN.0,
@@ -572,9 +573,7 @@ mod tests {
 
     #[test]
     fn a_program_attribute_is_not_an_event_payload() {
-        // The whole point of reading the other two files: `RETAILER_NAME` used to be an unknown
-        // private string wherever it appeared, so putting it in an event interval was silently
-        // fine and misspelling it in a programme was silently fine too.
+        // Known, but in the wrong place: that is a violation, not a private string.
         assert_eq!(
             validate(
                 &vm("RETAILER_NAME", vec![Value::from("Acme Energy")]),
@@ -658,6 +657,20 @@ mod tests {
                 .first(),
             Some(PayloadViolation::Cardinality { .. })
         ));
+    }
+
+    #[test]
+    fn a_whole_number_is_an_integer_however_it_is_written() {
+        let simple = |d: &str| vm("SIMPLE", vec![Value::Number(d.parse().unwrap())]);
+        assert_eq!(
+            validate(&simple("1.0"), PayloadGroup::Event),
+            Validity::Valid
+        );
+        assert!(
+            !validate(&simple("1.5"), PayloadGroup::Event)
+                .violations()
+                .is_empty()
+        );
     }
 
     #[test]

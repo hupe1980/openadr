@@ -10,9 +10,8 @@
 {#- One place decides the title, description, canonical URL and page kind, because a page that
     gets them from four places gets one of them wrong.
 
-    The suffix carries the keywords, because several page titles legitimately do not: "Running a
-    VTN" and "The VEN runtime" are the right headings for a reader who is already here, and say
-    nothing to a search engine about which protocol they are about. -#}
+    A heading such as "The client" is right for a reader who is already here and says nothing to a
+    search engine, so a page may give an `extra.seo_title` of its own. -#}
 {%- set suffix = "OpenADR 3 in Rust" -%}
 {%- if page is defined -%}
   {%- set page_title = page.title -%}
@@ -31,7 +30,9 @@
   {%- set og_type = "website" -%}
 {%- endif -%}
 {#- Kept under about sixty characters, which is where a search result stops rendering one. -#}
-{%- if page_title -%}
+{%- if page is defined and page.extra.seo_title -%}
+  {%- set full_title = page.extra.seo_title -%}
+{%- elif page_title -%}
   {%- set full_title = page_title ~ " · " ~ suffix -%}
 {%- else -%}
   {%- set full_title = suffix ~ " — VTN server, VEN runtime and client" -%}
@@ -39,6 +40,7 @@
 
 <title>{{ full_title }}</title>
 <meta name="description" content="{{ page_desc }}">
+<meta name="robots" content="{% block robots %}index, follow, max-snippet:-1, max-image-preview:large{% endblock robots %}">
 <link rel="canonical" href="{{ canonical | safe }}">
 
 <meta property="og:type" content="{{ og_type }}">
@@ -50,7 +52,7 @@
 <meta property="og:image:width" content="{{ config.extra.og_image_width }}">
 <meta property="og:image:height" content="{{ config.extra.og_image_height }}">
 <meta property="og:image:alt" content="{{ config.extra.og_image_alt }}">
-<meta property="og:locale" content="{{ config.default_language }}">
+<meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ full_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">

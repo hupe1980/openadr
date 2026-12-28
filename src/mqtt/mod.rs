@@ -13,7 +13,9 @@ pub mod codec;
 mod conn;
 
 pub use codec::{CodecError, ConnAck, MAX_PACKET, QoS};
-pub use conn::{Connection, ConnectionConfig, Incoming};
+pub use conn::{
+    BrokerCredentials, Connection, ConnectionConfig, Incoming, Login, LoginFuture, Receipt,
+};
 
 use crate::std_shim::{String, ToString, format};
 
@@ -38,6 +40,9 @@ pub enum MqttError {
     /// The broker sent something that is not MQTT 3.1.1.
     #[error("the broker spoke badly: {0}")]
     Protocol(#[from] CodecError),
+    /// The access token to log in with could not be obtained.
+    #[error("no broker login: {0}")]
+    Login(String),
     /// The broker did not answer in time.
     #[error("the broker did not answer within {0:?}")]
     Timeout(core::time::Duration),
@@ -64,6 +69,7 @@ impl MqttError {
 /// scheme means plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerAddress {
+    /// Without brackets, as a socket and a TLS server name want an IPv6 address.
     host: String,
     port: u16,
     tls: bool,
@@ -72,7 +78,11 @@ pub struct BrokerAddress {
 impl core::fmt::Display for BrokerAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let scheme = if self.tls { "mqtts" } else { "mqtt" };
-        write!(f, "{scheme}://{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            write!(f, "{scheme}://[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{scheme}://{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -88,6 +98,8 @@ impl BrokerAddress {
         let host = parsed
             .host_str()
             .ok_or_else(|| MqttError::Url("broker URL has no host".to_string()))?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let (default_port, tls) = match parsed.scheme() {
             "mqtt" | "tcp" => (1883, false),
@@ -120,33 +132,39 @@ impl BrokerAddress {
         self.tls
     }
 
-    /// Open a socket to it.
-    pub(crate) async fn connect(&self) -> Result<conn::Stream, MqttError> {
+    /// Open a socket to it. TLS trusts the platform's roots and `extra_roots`.
+    pub(crate) async fn connect(
+        &self,
+        extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+    ) -> Result<conn::Stream, MqttError> {
         let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| MqttError::Disconnected(format!("{self}: {e}")))?;
-        // Notifications are small and latency matters more than packet count: a 40-byte PUBACK
-        // waiting on Nagle is a round trip added to every QoS 1 publish.
+        // A 4-byte PUBACK must not wait for Nagle.
         let _ = tcp.set_nodelay(true);
-
         if !self.tls {
             return Ok(Box::new(tcp));
         }
 
+        let config = |e: rustls::Error| MqttError::TlsConfig(e.to_string());
         let provider = crate::crypto::install_crypto_provider()?;
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+            extra_roots.iter().cloned(),
+            provider.clone(),
+        )
+        .map_err(config)?;
+        let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .map_err(|e| MqttError::TlsConfig(e.to_string()))?
-            .with_root_certificates(roots)
+            .map_err(config)?
+            // `dangerous` is rustls's name for any custom verifier. This one is the platform's.
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
             .with_no_client_auth();
         let server_name =
             rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|e| {
                 MqttError::Url(format!("{} is not a valid TLS server name: {e}", self.host))
             })?;
-        let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
             .connect(server_name, tcp)
             .await
             .map_err(|e| MqttError::Disconnected(format!("TLS handshake with {self}: {e}")))?;
@@ -203,11 +221,9 @@ mod tests {
 
     #[test]
     fn an_ipv6_literal_keeps_its_brackets_off_the_host() {
-        // `url` returns `[::1]` from `host_str`, which is D-036 in a different crate. The host is
-        // handed to `TcpStream::connect`, which wants the address without them.
-        let a = BrokerAddress::parse("mqtt://[::1]:1883").unwrap();
-        assert_eq!(a.port(), 1883);
-        assert!(a.host().contains("::1"));
+        let a = BrokerAddress::parse("mqtt://[::1]:1884").unwrap();
+        assert_eq!((a.host(), a.port()), ("::1", 1884));
+        assert_eq!(a.to_string(), "mqtt://[::1]:1884");
     }
 
     #[test]

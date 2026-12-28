@@ -42,6 +42,7 @@ pub mod metrics;
 pub mod notify;
 pub mod openapi;
 pub mod retention;
+mod server;
 pub mod store;
 
 #[cfg(feature = "tls")]
@@ -51,7 +52,8 @@ pub mod tls;
 pub use dispatch::{DispatchConfig, Dispatcher};
 pub use error::ApiError;
 pub use metrics::Metrics;
-pub use retention::{Retention, RetentionConfig};
+pub use retention::{Retention, RetentionConfig, Swept};
+pub use server::ListenerPolicy;
 
 use auth::SharedAuthenticator;
 use store::SharedStorage;
@@ -73,6 +75,10 @@ pub struct VtnConfig {
     /// topics carry every object, so they need an explicit list. Empty (the default) is the safe
     /// choice. Stated here because the broker's ACL callback carries a username, not a token.
     pub mqtt_business_logic_clients: Vec<crate::model::ClientId>,
+    /// The secret the broker presents on its callbacks. `None`, the default, serves no callbacks.
+    ///
+    /// Without it anyone who reaches the VTN could ask which client owns which VEN.
+    pub mqtt_callback_secret: Option<api::broker::CallbackSecret>,
     /// The `clientID` the VTN's own publisher connects to the broker as.
     ///
     /// `POST /internal/mqtt/acl` refuses every publish so no client can forge a dispatch. When the
@@ -95,14 +101,19 @@ pub struct VtnConfig {
     pub callback_policy: notify::CallbackPolicy,
     /// How the notification queue is drained.
     pub dispatch: DispatchConfig,
+    /// How many subscriptions one client may hold, and how much one of them may have queued.
+    pub subscriber_limits: notify::SubscriberLimits,
     /// What is aged out, and how often.
     ///
-    /// Off by default: reports are settlement data, so deleting them is the operator's call.
+    /// Reports are kept for ever by default: they are settlement data, so deleting them is the
+    /// operator's call. Notifications that were given up on go after 30 days.
     pub retention: RetentionConfig,
     /// WebSocket notifications at `GET /notifiers/ws` `[Def §Notifications > WebSocket]`. `None`,
     /// the default, is off: `GET /notifiers` reports `WEBSOCKET: false` and such subscriptions are
     /// refused.
     pub websocket: Option<WebSocketPolicy>,
+    /// The limits of the VTN's own listener.
+    pub listener: ListenerPolicy,
 }
 
 /// How the VTN serves WebSocket notifications `[Def §Notifications > WebSocket]`.
@@ -119,6 +130,9 @@ pub struct WebSocketPolicy {
     pub max_age: std::time::Duration,
     /// Notifications queued per connection before the client counts as too slow and is dropped.
     pub queue: usize,
+    /// How often an open connection is pinged. A client silent for two of these, or one that does
+    /// not take a frame within one, is gone and its connection is closed.
+    pub ping_interval: std::time::Duration,
 }
 
 impl Default for WebSocketPolicy {
@@ -127,6 +141,7 @@ impl Default for WebSocketPolicy {
             require_tls: true,
             max_age: std::time::Duration::from_secs(60 * 60),
             queue: 64,
+            ping_interval: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -149,6 +164,7 @@ impl Default for VtnConfig {
             mqtt: None,
             mqtt_topic_prefix: String::new(),
             mqtt_business_logic_clients: Vec::new(),
+            mqtt_callback_secret: None,
             mqtt_publisher_client: None,
             http_caching: true,
             inspector: false,
@@ -156,8 +172,10 @@ impl Default for VtnConfig {
             request_timeout: std::time::Duration::from_secs(30),
             callback_policy: notify::CallbackPolicy::default(),
             dispatch: DispatchConfig::default(),
+            subscriber_limits: notify::SubscriberLimits::default(),
             retention: RetentionConfig::default(),
             websocket: None,
+            listener: ListenerPolicy::default(),
         }
     }
 }
@@ -274,6 +292,7 @@ struct Overrides {
     payload_policy: Option<Policy>,
     mqtt: Option<MqttNotifierBinding>,
     mqtt_business_logic_clients: Option<Vec<crate::model::ClientId>>,
+    mqtt_callback_secret: Option<api::broker::CallbackSecret>,
     mqtt_publisher_client: Option<crate::model::ClientId>,
     callback_policy: Option<notify::CallbackPolicy>,
     dispatch: Option<DispatchConfig>,
@@ -294,6 +313,9 @@ impl Overrides {
         }
         if let Some(v) = self.mqtt_business_logic_clients {
             config.mqtt_business_logic_clients = v;
+        }
+        if let Some(v) = self.mqtt_callback_secret {
+            config.mqtt_callback_secret = Some(v);
         }
         if let Some(v) = self.mqtt_publisher_client {
             config.mqtt_publisher_client = Some(v);
@@ -405,6 +427,14 @@ impl<S> VtnBuilder<S> {
         self
     }
 
+    /// Serve the broker's authorization callbacks to whoever presents this secret.
+    ///
+    /// See [`api::broker`].
+    pub fn mqtt_callback_secret(mut self, secret: api::broker::CallbackSecret) -> Self {
+        self.overrides.mqtt_callback_secret = Some(secret);
+        self
+    }
+
     /// Name the `clientID` the VTN's own publisher connects to the broker as.
     ///
     /// See [`VtnConfig::mqtt_publisher_client`].
@@ -485,10 +515,10 @@ impl VtnBuilder<Ready> {
         // The hub claims only the WebSocket channel, so it goes in front of the embedder's
         // transports.
         #[cfg(feature = "websocket")]
-        let websockets = config
-            .websocket
-            .as_ref()
-            .map(|policy| Arc::new(notify::WebSocketHub::new(policy.queue)));
+        let websockets = config.websocket.as_ref().map(|policy| {
+            let storage = self.storage.clone().expect("a ready builder has storage");
+            Arc::new(notify::WebSocketHub::new(policy.queue, storage))
+        });
         let notifier = self.notifier;
         #[cfg(feature = "websocket")]
         let notifier = match &websockets {
@@ -627,6 +657,10 @@ impl Vtn {
             .route("/admin/subscribers", get(api::admin_subscribers))
             .route("/metrics", get(metrics::scrape))
             .merge(api.clone());
+        // Private to the VTN and its broker, so root only, and only with a secret to check.
+        if self.state.config.mqtt_callback_secret.is_some() {
+            router = router.merge(api::broker::routes());
+        }
         if self.state.config.inspector {
             router = router.merge(inspector::routes(&base));
         }
@@ -643,6 +677,8 @@ impl Vtn {
         // * metrics outside `problem_responses`, so it counts the status the client saw.
         router
             .fallback(api::not_found)
+            // `max_body_bytes` is the one limit; axum's own 2 MB default would undercut it.
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
                 config.max_body_bytes,
             ))
@@ -695,7 +731,10 @@ impl Vtn {
         router
             // Under the base path too, so a proxy exposing only the base path still serves it.
             // Unauthenticated: clients read it before they have a credential.
-            .route("/openapi.json", get(openapi::describe))
+            .route(
+                "/openapi.json",
+                get(openapi::Served::new(&self.state.config)),
+            )
             .route(
                 "/programs",
                 get(api::programs::list).post(api::programs::create),
@@ -750,9 +789,6 @@ impl Vtn {
                     .put(api::resources::update)
                     .delete(api::resources::delete),
             )
-            // Private to the VTN and its broker, not an OpenADR endpoint — see `api::broker`.
-            .route("/internal/mqtt/auth", post(api::broker::authenticate))
-            .route("/internal/mqtt/acl", post(api::broker::authorize))
             .route("/auth/server", get(api::auth_server))
             .route("/auth/token", post(api::auth_token))
             .route("/notifiers", get(api::notifiers::describe))
@@ -815,19 +851,20 @@ impl Vtn {
 
     /// Bind and serve until shut down.
     pub async fn serve(&self, addr: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        self.serve_on(tokio::net::TcpListener::bind(addr).await?)
+            .await
+    }
+
+    /// Serve plain HTTP on a listener already bound by the application, so it can learn the port,
+    /// or that the port is taken, before it does anything else.
+    pub async fn serve_on(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         tracing::info!(
             addr = ?listener.local_addr()?,
             base_path = %self.state.config.base_path,
             scheme = "http",
             "VTN listening"
         );
-        let background = self.spawn_background();
-        let result = axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
-        background.abort();
-        result
+        self.run(listener, server::Transport::Plain).await
     }
 
     /// The same, over TLS.
@@ -852,6 +889,7 @@ impl Vtn {
     /// Serve HTTPS on a listener already bound by the application.
     /// Prepare the server configuration with [`tls::TlsConfig::server_config`].
     #[cfg(feature = "tls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
     pub async fn serve_tls_on(
         &self,
         listener: tokio::net::TcpListener,
@@ -864,8 +902,25 @@ impl Vtn {
             key_exchange = ?server_config.crypto_provider().kx_groups.first().map(|g| g.name()),
             "VTN listening"
         );
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        self.run(listener, server::Transport::Tls(acceptor)).await
+    }
+
+    /// The background tasks and the accept loop, for every `serve*`.
+    async fn run(
+        &self,
+        listener: tokio::net::TcpListener,
+        transport: server::Transport,
+    ) -> std::io::Result<()> {
         let background = self.spawn_background();
-        let result = tls::serve(listener, self.router(), server_config, shutdown_signal()).await;
+        let result = server::serve(
+            listener,
+            self.router(),
+            transport,
+            self.state.config.listener.clone(),
+            shutdown_signal(),
+        )
+        .await;
         background.abort();
         result
     }

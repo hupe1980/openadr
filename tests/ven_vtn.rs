@@ -14,10 +14,10 @@ use openadr::{
     client::{Client, VirtualEndNode},
     core::{Clock, FixedClock},
     model::{
-        ClientId, Interval, ObjectId, ProgramName, ProgramRequest, ReportResource, ResourceName,
-        Timestamp, Value, ValuesMap,
+        ClientId, Interval, ObjectId, ProgramName, ReportResource, ResourceName, Timestamp, Value,
+        ValuesMap,
     },
-    ven::{DueReport, Meter, VenConfig, VenError, VenRuntime},
+    ven::{DueReport, Meter, StateStore, VenConfig, VenError, VenRuntime, VenState},
     vtn::{Vtn, VtnConfig, auth::StaticTokenAuth, store::MemoryStorage},
 };
 use serde_json::{Value as Json, json};
@@ -50,6 +50,27 @@ impl MovableClock {
 impl Clock for MovableClock {
     fn now(&self) -> Timestamp {
         *self.0.lock().unwrap()
+    }
+}
+
+/// State a test can look into, and hand to a second runtime.
+#[derive(Debug, Default, Clone)]
+struct Saved(Arc<Mutex<Option<VenState>>>);
+
+impl Saved {
+    fn state(&self) -> VenState {
+        self.0.lock().unwrap().clone().expect("nothing was saved")
+    }
+}
+
+impl StateStore for Saved {
+    fn load(&self) -> std::io::Result<Option<VenState>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn save(&self, state: &VenState) -> std::io::Result<()> {
+        *self.0.lock().unwrap() = Some(state.clone());
+        Ok(())
     }
 }
 
@@ -307,10 +328,7 @@ async fn registering_twice_produces_one_ven_and_one_set_of_resources() {
 
 #[tokio::test]
 async fn a_gateway_that_discovers_an_appliance_registers_it_without_restarting() {
-    // `sync_resources` was public, documented for exactly this, and had no caller and no test —
-    // and the case it described was unreachable, because the wanted set lived in a configuration
-    // consumed at construction (D-144). Both halves are covered here: the method now has a caller,
-    // and the caller can express the case.
+    // D-144: the wanted set can grow after construction.
     let fixture = Fixture::start().await;
     let ven = fixture.ven(
         VenConfig::new("gateway-7".parse().unwrap())
@@ -382,7 +400,7 @@ async fn a_ven_sees_only_what_it_was_granted_and_notices_a_cancellation() {
     // A quiet cycle is a 304 and no work.
     let quiet = ven.sync().await.unwrap();
     assert!(
-        quiet.is_quiet(),
+        !quiet.changed(),
         "nothing changed, so nothing should be: {quiet:?}"
     );
 
@@ -391,8 +409,8 @@ async fn a_ven_sees_only_what_it_was_granted_and_notices_a_cancellation() {
     let segment = ven
         .active_at(during)
         .expect("the event is in force at 07:30");
-    assert_eq!(segment.event_id, mine);
-    assert_eq!(segment.interval_id, 0);
+    assert_eq!(segment.payloads[0].event_id, mine);
+    assert_eq!(segment.payloads[0].interval_id, 0);
     assert_eq!(
         ven.next_change(during),
         Some("2026-02-11T08:00:00Z".parse().unwrap())
@@ -409,7 +427,7 @@ async fn a_ven_sees_only_what_it_was_granted_and_notices_a_cancellation() {
 /// A meter that answers every request with one reading per interval, and counts the asking.
 #[derive(Debug, Default)]
 struct CountingMeter {
-    reads: std::sync::Mutex<Vec<(ObjectId, u64)>>,
+    reads: std::sync::Mutex<Vec<(ObjectId, Timestamp)>>,
 }
 
 #[async_trait]
@@ -418,7 +436,7 @@ impl Meter for CountingMeter {
         self.reads
             .lock()
             .unwrap()
-            .push((due.event_id.clone(), due.sequence));
+            .push((due.event_id.clone(), due.covers_from));
         Ok(vec![ReportResource {
             resource_name: ResourceName::new(ResourceName::AGGREGATED).unwrap(),
             interval_period: None,
@@ -512,7 +530,15 @@ async fn a_descriptor_asking_to_aggregate_gets_one_summed_series() {
     assert_eq!(due.len(), 1, "{due:?}");
     assert!(due[0].aggregate, "the descriptor asked for an aggregate");
 
-    assert_eq!(runtime.submit_due_reports().await.unwrap().len(), 1);
+    assert_eq!(
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let reports = fixture.bl("GET", "/reports", None).await;
 
@@ -559,16 +585,20 @@ async fn a_due_report_is_filed_once_and_not_again() {
     // accept both — nothing on that side deduplicates. Remembering what has been sent is the VEN's
     // job, and it is the one piece of its state that a restart must not lose.
     let fixture = Fixture::start().await;
+    let saved = Saved::default();
     let program = fixture.program("compliance").await;
 
     let meter = Arc::new(CountingMeter::default());
     // Both report windows have closed by 09:00: the descriptor asks for one report per interval,
     // and the event's two intervals run 07:00–09:00.
-    let runtime = fixture.metered(
-        VenConfig::new("meter-1".parse().unwrap()),
-        MeterHandle(meter.clone()),
-        "2026-02-11T09:00:00Z",
-    );
+    let runtime = fixture
+        .metered(
+            VenConfig::new("meter-1".parse().unwrap()),
+            MeterHandle(meter.clone()),
+            "2026-02-11T09:00:00Z",
+        )
+        .with_state(saved.clone())
+        .unwrap();
 
     runtime.register().await.unwrap();
     let event = fixture.event(&program, "compliance", &[]).await;
@@ -580,12 +610,12 @@ async fn a_due_report_is_filed_once_and_not_again() {
     assert_eq!(due[0].interval_ids, vec![0]);
     assert_eq!(due[1].interval_ids, vec![1]);
 
-    let filed = runtime.submit_due_reports().await.unwrap();
+    let filed = runtime.submit_due_reports().await.into_result().unwrap();
     assert_eq!(filed.len(), 2);
     assert_eq!(meter.reads.lock().unwrap().len(), 2);
 
     // Asked again on the next cycle: nothing more is due, and the meter is not disturbed.
-    let filed_again = runtime.submit_due_reports().await.unwrap();
+    let filed_again = runtime.submit_due_reports().await.into_result().unwrap();
     assert!(filed_again.is_empty(), "the same report was filed twice");
     assert_eq!(meter.reads.lock().unwrap().len(), 2);
 
@@ -596,20 +626,27 @@ async fn a_due_report_is_filed_once_and_not_again() {
     assert_eq!(reports[0]["resources"][0]["intervals"][0]["id"], 0);
 
     // And the state a restart would need is exactly what was sent.
-    let state = runtime.exported_state();
+    let state = saved.state();
     assert_eq!(state.reported.len(), 2);
     assert!(state.ven_id.is_some());
 
     // A fresh runtime that restores it does not re-file.
-    let restarted = fixture.metered(
-        VenConfig::new("meter-1".parse().unwrap()),
-        MeterHandle(meter.clone()),
-        "2026-02-11T09:00:00Z",
-    );
-    restarted.restore(state);
+    let restarted = fixture
+        .metered(
+            VenConfig::new("meter-1".parse().unwrap()),
+            MeterHandle(meter.clone()),
+            "2026-02-11T09:00:00Z",
+        )
+        .with_state(saved.clone())
+        .unwrap();
     restarted.sync().await.unwrap();
     assert!(
-        restarted.submit_due_reports().await.unwrap().is_empty(),
+        restarted
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .is_empty(),
         "a restart re-filed reports the previous process had already sent"
     );
 }
@@ -621,6 +658,7 @@ async fn a_looping_tariff_keeps_owing_reports_after_the_first_day() {
     // the failure is silent at both ends — the VEN believes it is up to date and the VTN has no
     // way to say a report never arrived.
     let fixture = Fixture::start().await;
+    let saved = Saved::default();
     let program = fixture.program("tariff").await;
     let intervals: Vec<Json> = (0..24)
         .map(|i| json!({ "id": i, "payloads": [{ "type": "PRICE", "values": [0.21] }] }))
@@ -642,11 +680,14 @@ async fn a_looping_tariff_keeps_owing_reports_after_the_first_day() {
 
     let meter = Arc::new(CountingMeter::default());
     // The eleventh day of a tariff that started on the first.
-    let runtime = fixture.metered(
-        VenConfig::new("meter-loop".parse().unwrap()),
-        MeterHandle(meter.clone()),
-        "2026-02-11T06:00:00Z",
-    );
+    let runtime = fixture
+        .metered(
+            VenConfig::new("meter-loop".parse().unwrap()),
+            MeterHandle(meter.clone()),
+            "2026-02-11T06:00:00Z",
+        )
+        .with_state(saved.clone())
+        .unwrap();
     runtime.register().await.unwrap();
     runtime.sync().await.unwrap();
 
@@ -657,32 +698,48 @@ async fn a_looping_tariff_keeps_owing_reports_after_the_first_day() {
         1,
         "a repeating tariff stopped owing reports: {due:?}"
     );
-    // Report 9 covers 10 February and fell due at midnight on the eleventh. The number counts from
-    // the event's first interval, which is what makes the memory of what was filed durable.
-    assert_eq!(due[0].sequence, 9);
+    // It covers 10 February and fell due at midnight on the eleventh.
     assert_eq!(
         due[0].covers_from,
         "2026-02-10T00:00:00Z".parse::<Timestamp>().unwrap()
     );
     assert_eq!(due[0].interval_ids.len(), 24);
 
-    assert_eq!(runtime.submit_due_reports().await.unwrap().len(), 1);
+    assert_eq!(
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
-        runtime.submit_due_reports().await.unwrap().is_empty(),
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .is_empty(),
         "the same day's report was filed twice"
     );
 
-    // The next day owes the next one, with the next sequence number.
-    let tomorrow = fixture.metered(
-        VenConfig::new("meter-loop".parse().unwrap()),
-        MeterHandle(meter.clone()),
-        "2026-02-12T06:00:00Z",
-    );
-    tomorrow.restore(runtime.exported_state());
+    // The next day owes the next one.
+    let tomorrow = fixture
+        .metered(
+            VenConfig::new("meter-loop".parse().unwrap()),
+            MeterHandle(meter.clone()),
+            "2026-02-12T06:00:00Z",
+        )
+        .with_state(saved.clone())
+        .unwrap();
     tomorrow.sync().await.unwrap();
     let due = tomorrow.due_reports("2026-02-12T06:00:00Z".parse().unwrap());
     assert_eq!(due.len(), 1, "the tariff stopped again on day two: {due:?}");
-    assert_eq!(due[0].sequence, 10);
+    assert_eq!(
+        due[0].covers_from,
+        "2026-02-11T00:00:00Z".parse::<Timestamp>().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -740,8 +797,23 @@ async fn a_capability_forecast_is_owed_against_intervals_the_event_never_lists()
     // The specification leaves the ids of implied intervals to the VEN.
     assert!(due[0].interval_ids.is_empty());
 
-    assert_eq!(runtime.submit_due_reports().await.unwrap().len(), 7);
-    assert!(runtime.submit_due_reports().await.unwrap().is_empty());
+    assert_eq!(
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert!(
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .is_empty()
+    );
 
     // And the event places nothing on the timeline: it carries no payloads, so there is no
     // instruction to follow and it must not mask one.
@@ -776,17 +848,28 @@ async fn a_meter_that_cannot_answer_leaves_the_report_due() {
     }
 
     let fixture = Fixture::start().await;
+    let saved = Saved::default();
     let program = fixture.program("compliance").await;
-    let runtime = fixture.metered(
-        VenConfig::new("meter-2".parse().unwrap()),
-        Silent,
-        "2026-02-11T09:00:00Z",
-    );
+    let runtime = fixture
+        .metered(
+            VenConfig::new("meter-2".parse().unwrap()),
+            Silent,
+            "2026-02-11T09:00:00Z",
+        )
+        .with_state(saved.clone())
+        .unwrap();
     runtime.register().await.unwrap();
     fixture.event(&program, "compliance", &[]).await;
     runtime.sync().await.unwrap();
 
-    assert!(runtime.submit_due_reports().await.unwrap().is_empty());
+    assert!(
+        runtime
+            .submit_due_reports()
+            .await
+            .into_result()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         runtime
             .due_reports("2026-02-11T09:00:00Z".parse().unwrap())
@@ -794,7 +877,7 @@ async fn a_meter_that_cannot_answer_leaves_the_report_due() {
         2,
         "a report the meter could not answer must stay due"
     );
-    assert!(runtime.exported_state().reported.is_empty());
+    assert!(saved.state().reported.is_empty());
 }
 
 #[tokio::test]
@@ -835,7 +918,6 @@ async fn a_program_filter_narrows_what_the_ven_follows() {
             .with_programs([ProgramName::new("followed").unwrap()]),
     );
     ven.register().await.unwrap();
-    ven.sync_programs().await.unwrap();
 
     let wanted = fixture.event(&followed, "wanted", &[]).await;
     fixture.event(&ignored, "unwanted", &[]).await;
@@ -853,12 +935,14 @@ async fn a_program_the_ven_follows_is_readable_by_name() {
     let ven = fixture.ven(
         VenConfig::new("reader".parse().unwrap()).with_programs([ProgramName::new("tou").unwrap()]),
     );
-    let programs = ven.sync_programs().await.unwrap();
-    assert_eq!(programs.len(), 1);
-    assert_eq!(
-        programs[0].content.program_name,
-        ProgramRequest::new(ProgramName::new("tou").unwrap()).program_name
-    );
+    ven.sync().await.unwrap();
+    let mut names: Vec<_> = ven
+        .programs()
+        .iter()
+        .map(|p| p.content.program_name.to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["critical-peak", "tou"]);
 }
 
 #[tokio::test]
@@ -901,7 +985,7 @@ async fn a_schedule_that_never_changes_is_still_in_force_two_days_later() {
         clock.advance(core::time::Duration::from_hours(24));
         let outcome = runtime.sync().await.unwrap();
         assert!(
-            outcome.is_quiet(),
+            !outcome.changed(),
             "nothing changed, so nothing should have"
         );
         assert!(
@@ -990,9 +1074,7 @@ async fn a_do_it_now_event_does_not_slide_forward_on_every_rebuild() {
 
 #[tokio::test]
 async fn the_interval_helper_quotes_the_events_own_ids() {
-    // `VenRuntime::intervals_for` is documented as the convenience most meters want, and until this
-    // test it had no caller anywhere — including its own tests. The thing it exists to get right is
-    // the part a hand-written meter gets wrong: a report interval quotes the *event's* interval id
+    // The part a hand-written meter gets wrong: a report interval quotes the *event's* interval id
     // so the VTN can correlate the reading with the price it answers [UG §7.5]. An id the VEN
     // invented correlates with nothing, and nothing anywhere says so.
     let fixture = Fixture::start().await;
@@ -1010,7 +1092,7 @@ async fn the_interval_helper_quotes_the_events_own_ids() {
     let due = runtime.due_reports("2026-02-11T09:00:00Z".parse().unwrap());
     assert_eq!(due.len(), 2, "{due:?}");
 
-    let intervals = runtime.intervals_for(&due[1], |id| vec![Value::Integer(i64::from(id) * 10)]);
+    let intervals = due[1].intervals(|id| vec![Value::Integer(i64::from(id) * 10)]);
     let ids: Vec<i32> = intervals.iter().map(|i| i.id).collect();
     assert_eq!(
         ids, due[1].interval_ids,
@@ -1096,7 +1178,7 @@ async fn a_ven_reports_by_exception_against_the_last_reported_value() {
     let mut filed = 0;
     for (i, (reading, expected)) in steps.into_iter().enumerate() {
         *meter.0.lock().unwrap() = reading;
-        let got = runtime.submit_due_reports().await.unwrap();
+        let got = runtime.submit_due_reports().await.into_result().unwrap();
         assert_eq!(got.len(), usize::from(expected), "step {i} ({reading})");
         filed += got.len();
         clock.advance(std::time::Duration::from_secs(15 * 60));

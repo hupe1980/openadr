@@ -2,6 +2,9 @@
 title = "Running a VTN"
 description = "Configuration, the endpoint surface, HTTP caching, error bodies, health checks and deployment shapes for an OpenADR 3 VTN."
 weight = 30
+
+[extra]
+seo_title = "How to run an OpenADR 3 VTN server"
 +++
 
 Run a VTN with the `openadr` binary or with `Vtn::builder()` inside your own service. The binary is
@@ -23,15 +26,17 @@ $ openadr vtn [OPTIONS]
 | `--no-cache` | Turn off `ETag` / `If-None-Match`. |
 | `--ephemeral` | Acknowledge in-memory storage on a public address. |
 | `--inspector` | Serve the read-only inspector at `/_inspect`. Loopback only, unless `--ephemeral`. |
-| `--webhooks`, `--webhook-key <SECRET>` | Deliver notifications to subscriber callbacks, HMAC-signed. |
+| `--webhook-key <SECRET>` | Sign the notifications sent to subscriber callbacks with HMAC. |
+| `--no-webhooks` | Refuse webhook subscriptions. The specification requires every VTN to support them. |
 | `--mqtt-broker <URL>` | Publish notifications to a broker. `mqtt://` or `mqtts://`. |
 | `--mqtt-advertise <URL>` | What clients are told to connect to, when the VTN reaches the broker privately. |
 | `--mqtt-username`, `--mqtt-password` | The VTN's own broker credentials. |
 | `--mqtt-topic-prefix <P>` | So one broker can serve several VTNs. Default `openadr3/<version>`. |
 | `--mqtt-retain` | Publish with the retain flag. Off by default. |
-| `--mqtt-bl-client <ID>` | A `clientID` allowed to subscribe to collection-wide topics. Repeatable, empty by default. |
-| `--mqtt-publisher-client <ID>` | The `clientID` the VTN's own publisher connects as, when the broker authenticates it through `/internal/mqtt/auth`. |
-| `--breaker-threshold <N>`, `--breaker-cooldown <SECS>` | Cut a subscriber off after N abandoned notifications in a row (default 3, `0` disables), for SECS (default 900). |
+| `--mqtt-callback-secret <SECRET>` | Answer the broker's authorization callbacks, to a broker that presents this secret (16 or more letters and digits). Without it they are not served. |
+| `--mqtt-bl-client <ID>` | A `clientID` allowed to subscribe to every topic under the prefix. Repeatable, empty by default. |
+| `--mqtt-publisher-client <ID>` | The `clientID` the VTN's own publisher connects as, when the broker authenticates it through the callbacks. |
+| `--breaker-threshold <N>`, `--breaker-cooldown <FOR>` | Cut a subscriber off after N abandoned notifications in a row (default 3, `0` disables), for this long (default `15m`). |
 | `--mqtt-uploads` | Let VENs file reports through the broker; the binding then says `upstreamSupported`. Needs `--mqtt-publisher-client`. |
 | `--websocket` | Serve notifications at `GET /notifiers/ws`. Over `wss` only: needs `--tls-cert`, or the next flag. |
 | `--websocket-without-tls` | TLS ends at a proxy in front of the VTN; accept upgrades over plain HTTP. |
@@ -42,7 +47,8 @@ $ openadr vtn [OPTIONS]
 | `--mdns`, `--mdns-name`, `--mdns-host`, `--mdns-program` | Advertise on the local network. See [Discovery](@/docs/discovery.md). |
 
 Authentication options are on their [own page](@/docs/authentication.md); storage on
-[another](@/docs/storage.md).
+[another](@/docs/storage.md). Secrets are better given
+[in the environment](@/docs/cli.md#secrets).
 
 `--listen` is a *bind* address; `--public-url` is what `/auth/server` advertises. Without
 `--public-url` the binary advertises `localhost`, which is only right for development. With
@@ -68,6 +74,9 @@ let vtn = Vtn::builder()
 
 vtn.serve("0.0.0.0:3000").await?;
 ```
+
+`serve_on(listener)` takes a listener you bound yourself, for example to learn the port. To serve
+`vtn.router()` with your own server, bring your own connection limits.
 
 The builder is a typestate: `build()` exists only after `storage()` has been called, so a VTN
 without a backing store is a compile error.
@@ -140,7 +149,7 @@ A local VTN's mDNS record names it in `openapi_url`.
 $ curl -s localhost:3000/openadr3/1.1.0/openapi.json | jq '.servers, (.paths | keys | length)'
 ```
 
-**Off the OpenADR surface.** Six operational endpoints, mounted at the root only so they are easy to
+**Off the OpenADR surface.** Operational endpoints, mounted at the root only so they are easy to
 keep off a public listener:
 
 | | |
@@ -150,7 +159,7 @@ keep off a public listener:
 | `GET /admin/outbox` | The notifications that were given up on. Business logic's. |
 | `GET /admin/subscribers` | The subscriptions whose deliveries are failing. Business logic's. |
 | `POST /admin/outbox/retry` | Make them due again, and close every circuit breaker. Business logic's. |
-| `POST /internal/mqtt/{auth,acl}` | The broker's authorization callbacks. Expose to the broker and nothing else. |
+| `POST /internal/mqtt/{auth,acl}`, `/internal/mosquitto/{auth,acl}` | The authorization callbacks for EMQX and Mosquitto. Present only with `--mqtt-callback-secret`. |
 
 ## Report retention
 
@@ -172,6 +181,8 @@ $ openadr vtn --database ./openadr.sqlite --report-retention 90d
 `GET /health` and `GET /metrics` report how many reports are stored and the age of the oldest, which
 shows whether the sweeper is running.
 
+Notifications that were given up on are deleted after 30 days (`RetentionConfig::dead_letters`).
+
 ## Filtering, ordering, pagination — in that order
 
 Every list request applies its filters, including object privacy, *inside* the storage query, then
@@ -180,12 +191,17 @@ could mistake for the end of the list.
 
 `limit` defaults to 50, and a larger one is capped rather than refused; a negative one is `400`
 `[CL API-16]`. Every collection page that has more after it carries
-`Link: </openadr3/1.1.0/events?…&skip=50>; rel="next"` `[CL API-15]` — relative, and built from the
+`Link: </openadr3/1.1.0/events?…&cursor=…>; rel="next"` `[CL API-15]` — relative, and built from the
 configured base path rather than the request's `Host` header. The absence of that header, not a
 short page, is the end of a collection.
 
+**Follow the link.** Its cursor names the last object of the page, so what is deleted or created
+during a walk moves nothing past the reader, and `?active=true` keeps the instant the walk began
+with. The cursor is this VTN's own; do not build one. `?skip=` works as the document describes, and
+counts from the start each time: with it, a deletion during a walk makes the next page skip an object.
+
 Collections are ordered oldest-first with the object id as a tie-breaker, so pages are repeatable and
-an append-only collection never reshuffles pages already walked. Objects created within the same
+new objects come last. Objects created within the same
 second are ordered by id, which the VTN assigns in sequence.
 
 ## HTTP caching
@@ -240,6 +256,13 @@ RFC 6749 §5.2 `authError` bodies (`{"error": "invalid_client", …}`).
 `application/x-www-form-urlencoded`, so add `-H 'content-type: application/json'`, or use the
 `openadr` CLI. `POST /auth/token` reads both form encoding and JSON.
 
+## The listener
+
+One accept loop serves HTTP and HTTPS. It survives running out of file descriptors, and no peer can
+hold it: `VtnConfig::listener` caps the connections served at once (1024; keep it below the open-file
+limit) and sets deadlines for the TLS handshake (10 s), for a connection that starts no request
+(60 s), and for requests in flight at shutdown (10 s).
+
 ## Middleware
 
 Attached to the router:
@@ -267,7 +290,7 @@ $ curl -s localhost:3000/health
 - `reports.oldestSeconds` — just under your retention period means the sweeper is working; climbing
   past it means it is not running.
 
-A `500` from this endpoint means storage is unreachable.
+A `503` from this endpoint means storage is unreachable.
 
 ## Metrics
 
@@ -321,41 +344,15 @@ fragment, which the browser never sends) and reads the same API any client reads
 Content-Security-Policy forbids inline script, foreign origins and framing, and it inserts what the
 VTN returns as text only. Its only write is the retry below.
 
-## The dead-letter view
+## Undelivered notifications
 
-`GET /health` says `dead: 4`. `GET /admin/outbox` says which four:
+`GET /admin/outbox` lists the notifications that were given up on, `GET /admin/subscribers` the
+subscriptions whose deliveries fail, and `POST /admin/outbox/retry` makes everything due again. See
+[retry and abandonment](@/docs/notifications.md#retry-and-abandonment).
 
-```console
-$ curl -s localhost:3000/admin/outbox -H "Authorization: Bearer $BL_TOKEN"
-[{"id":41,"enqueuedAt":"2026-02-11T12:00:03.914Z","attempts":8,
-  "lastError":"callback returned 502","subscriptionId":"sub-00000003",
-  "objectType":"EVENT","objectId":"evt-00000117",
-  "destination":"https://cpo-a.example.com/openadr/hook"}]
-
-$ curl -sX POST localhost:3000/admin/outbox/retry -H "Authorization: Bearer $BL_TOKEN"
-{"revived":4,"subscribersRestored":1}
-```
-
-Neither returns the notification body or the subscriber's `bearerToken`. Reviving resets the entries'
-attempt counters and closes every **circuit breaker**. See
-[Notifications](@/docs/notifications.md#retry-and-abandonment).
-
-## When a subscriber stops answering
-
-Three notifications abandoned **in a row** (`--breaker-threshold`) cut that subscription off:
-nothing more is queued for it until `--breaker-cooldown` has passed and one probe is let through. A
-successful delivery clears the record, so a merely flaky subscriber is never cut off.
-
-```console
-$ curl -s localhost:3000/admin/subscribers -H "Authorization: Bearer $BL_TOKEN" | jq '.[0]'
-{"subscriptionId":"sub-00000003","consecutiveFailures":3,
- "cutOffSince":"2026-02-11T09:14:02.000000000Z","retryAt":"2026-02-11T09:29:02.000000000Z",
- "lastError":"callback returned 503"}
-```
-
-A cut-off subscriber queues nothing; watch `GET /health`'s `subscribersCutOff` and
-`openadr_subscribers_cut_off`. `--breaker-threshold 0` switches the breaker off. Broker deliveries are
-exempt.
+A client may hold 100 subscriptions, and each may have 1,000 undelivered notifications. Past that, new
+ones are dropped and counted in `dropped` of `GET /admin/subscribers`
+(`VtnConfig::subscriber_limits`).
 
 ## Payload validation
 

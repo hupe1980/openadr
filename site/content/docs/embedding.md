@@ -2,6 +2,9 @@
 title = "Embedding and no_std"
 description = "Using the wire model and domain core without the server, building for a microcontroller or WebAssembly, and the Cargo feature matrix."
 weight = 100
+
+[extra]
+seo_title = "OpenADR 3 on a microcontroller: no_std Rust and WebAssembly"
 +++
 
 The crate is one library sliced with Cargo features. The three lower layers — the wire model, the
@@ -26,17 +29,19 @@ compile without `std`.
 | `external-auth` | JWT validation against a JWKS | `jsonwebtoken`, `reqwest`, `rustls` |
 | `webhook` | webhook delivery | `reqwest`, `rustls`, `rand`, `hmac`, `sha2` |
 | `webhook-signature` | verifying a delivery's signature — **`no_std`-capable**, builds for `thumbv7em-none-eabihf` | `hmac`, `sha2` |
-| `mqtt` | standalone MQTT client; publisher and upload ingest with `vtn`; subscriber and uploader with `ven` | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
+| `mqtt` | standalone MQTT client; publisher and upload ingest with `vtn`; subscriber and uploader with `ven` | `tokio`, `rustls`, `tokio-rustls`, `rustls-platform-verifier` |
 | `mdns` | advertising a local VTN (with `vtn`) and browsing for one (with `ven`) | `mdns-sd` |
 | `websocket` | WebSocket notifications: `/notifiers/ws` with `vtn`, a stream with `client`, push with `ven` | `tokio-tungstenite`, `futures-util` |
 | `tls` | the VTN's own TLS listener, and an optional client-certificate gate | `rustls`, `tokio-rustls`, `hyper`, `hyper-util` |
+| `cli` | the `openadr` binary, with all of the above that it serves; no library needs it | `clap`, `clap_complete` |
 
 Every flag is read by a `cfg`. CI builds each feature separately as well as all features together.
 
 Notable combinations:
 
 - `ven` is the whole VEN side and pulls in no server.
-- `vtn,client` is the command-line binary: `openadr get` uses the same client library.
+- `cli` is the binary: `cargo install openadr --features cli`. Its `openadr get` uses the same client
+  library.
 - `conformance` depends on `client` and on nothing in `vtn`, so the suite cannot reach into the
   server it measures.
 
@@ -114,7 +119,7 @@ resolves concurrent events into a timeline, computes report schedules, and evalu
 enumerations. It has no HTTP and no `SystemClock` — supply the time yourself.
 
 ```rust
-use openadr::core::{Clock, IntervalExpander};
+use openadr::core::{Clock, IntervalExpander, Timeline};
 use openadr::model::Timestamp;
 
 #[derive(Debug)]
@@ -126,7 +131,7 @@ impl Clock for RtcClock {
     }
 }
 
-let timeline = Timeline::build(events, &IntervalExpander::new(&RtcClock), from, to);
+let timeline = Timeline::build(events, &IntervalExpander::at(RtcClock.now()), from, to);
 ```
 
 ## Embedding the VTN
@@ -149,14 +154,15 @@ vtn.dispatcher().clone().spawn();
 ```
 
 Calling a `Storage` method directly rather than through the API means supplying a
-[`Fanout`](@/docs/notifications.md) — the snapshot of who should be told:
+[`Fanout`](@/docs/notifications.md) — how the write announces itself:
 
 ```rust
 storage.create_program(request, now, &Fanout::none()).await?;
 ```
 
 Use `Fanout::none()` when you do not want notifications. Every mutating method takes a `Fanout`
-because the notification is queued in the *same transaction* as the change.
+because the notification is queued in the *same transaction* as the change. Recipients are read in it
+too, so a subscriber confirmed before the write is told about it.
 
 ## Deterministic tests
 
@@ -175,12 +181,3 @@ let vtn = Vtn::builder()
 vtn.dispatcher().drain().await;
 assert_eq!(notifier.delivered().len(), 1);
 ```
-
-## Versioning
-
-Pre-1.0: breaking changes are possible on any release. There are no SQL migrations — a schema
-change means recreating the database.
-
-The crate implements OpenADR 3 release **1.1.0** (`openadr::SPEC_VERSION`) only; see
-[Status](@/docs/status.md) for what that excludes. Profile deviations are handled by adapters at the
-edge (`model::adapt`).

@@ -33,6 +33,9 @@ use super::{AuthError, Authenticator, Principal, Scopes, TokenError};
 /// HS256 keys shorter than the hash output are weak (RFC 7518 §3.2).
 const MIN_SIGNING_KEY: usize = 32;
 
+/// How far the clocks of instances sharing a signing key may differ.
+const PEER_CLOCK_SKEW: Duration = Duration::from_secs(60);
+
 /// A token signing key shorter than 32 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a token signing key must be at least 32 bytes (RFC 7518 §3.2); got {0}")]
@@ -153,11 +156,7 @@ impl InternalAuth {
     ///
     /// The result is a PHC string; feed it back to [`InternalAuthBuilder::client_hashed`].
     pub fn hash_secret(secret: &str) -> Result<String, AuthError> {
-        // `password_hash` 0.6 generates the salt itself, from `getrandom`. The previous version of
-        // this function drew sixteen bytes from `rand` and encoded them by hand, because the older
-        // crate's own re-export pinned an incompatible `rand_core` — a workaround for a dependency
-        // conflict that no longer exists, and one that put the salt's length and encoding in this
-        // file rather than in the crate whose format it is.
+        // The salt is the crate's own, from `getrandom`.
         Argon2::default()
             .hash_password(secret.as_bytes())
             .map(|h| h.to_string())
@@ -310,6 +309,8 @@ impl Authenticator for InternalAuth {
         };
 
         let mut validation = Validation::new(Algorithm::HS256);
+        // Checked below, against this VTN's clock.
+        validation.validate_exp = false;
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.issuer]);
         // `jsonwebtoken` checks `iss` and `aud` only when the token carries them, so a token that
@@ -320,11 +321,13 @@ impl Authenticator for InternalAuth {
         validation
             .required_spec_claims
             .extend(["iss".to_string(), "aud".to_string()]);
-        let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, &validation).map_err(
-            |e| match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
-                _ => AuthError::Invalid,
-            },
+        let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, &validation)
+            .map_err(|_| AuthError::Invalid)?;
+        super::check_validity(
+            Some(data.claims.exp as f64),
+            None,
+            self.clock.now(),
+            PEER_CLOCK_SKEW,
         )?;
 
         Ok(Principal {
@@ -583,25 +586,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_token_says_so_rather_than_merely_failing() {
-        use crate::core::FixedClock;
-        let past: crate::model::Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+    async fn a_token_is_judged_by_the_injected_clock() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        #[derive(Debug, Default)]
+        struct Moving(AtomicI64);
+        impl crate::core::Clock for Moving {
+            fn now(&self) -> crate::model::Timestamp {
+                crate::model::Timestamp::from_second(self.0.load(Ordering::SeqCst)).unwrap()
+            }
+        }
+        // 2020: by the host's clock the token is long dead.
+        let clock = std::sync::Arc::new(Moving(AtomicI64::new(1_577_836_800)));
         let auth = InternalAuth::builder("https://vtn.test/auth/token")
             .client("ven-7", "hunter2", Scopes::new(Scope::VEN))
             .unwrap()
-            .clock(std::sync::Arc::new(FixedClock::new(past)))
+            .clock(clock.clone())
             .build();
         let issued = auth
             .issue_token(&request("ven-7", "hunter2", None))
             .await
             .unwrap();
-        // The token was minted in 2020 with a one-hour life; the validator uses the real clock.
-        assert_eq!(
-            auth.authenticate(Some(&issued.access_token))
-                .await
-                .unwrap_err(),
-            AuthError::Expired
-        );
+        let ask = || auth.authenticate(Some(&issued.access_token));
+        assert!(ask().await.is_ok());
+        clock.0.fetch_add(3600 + 61, Ordering::SeqCst);
+        assert_eq!(ask().await.unwrap_err(), AuthError::Expired);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 title = "Storage"
 description = "Choosing between in-memory, SQLite and PostgreSQL for an OpenADR VTN, the schema shape, and the conformance suite that keeps the three interchangeable."
 weight = 60
+
+[extra]
+seo_title = "OpenADR 3 VTN storage: SQLite, PostgreSQL or in-memory"
 +++
 
 Three backends behind one trait. Pick by deployment.
@@ -11,7 +14,7 @@ Three backends behind one trait. Pick by deployment.
 | **For** | tests, development, a feed rebuilt on start | a site controller, a single-tenant pilot, a home gateway | multi-tenant, utility-scale, more than one server instance |
 | **Survives a restart** | no | yes | yes |
 | **Concurrent writers** | one process | one writer, database-wide | many |
-| **Notification queue** | in process | lease columns, poll interval | `FOR UPDATE SKIP LOCKED`, `LISTEN`/`NOTIFY` |
+| **Notification queue** | in process | polled | woken by `LISTEN`/`NOTIFY` |
 | **Costs** | nothing | nothing — one file | a database to run |
 | **Feature** | `vtn` | `sqlite` | `postgres` |
 
@@ -28,15 +31,11 @@ Anything that is not a `postgres://` or `postgresql://` URL is a SQLite file pat
 network can find it without being told a URL — see [Finding a local VTN](@/docs/discovery.md).
 
 **PostgreSQL** is for utility scale. SQLite takes a database-wide write lock: one `POST /events` to
-a thousand subscribers is one transaction with a thousand rows, then roughly two thousand more write
-transactions as the dispatcher claims and completes them. Add VENs posting reports on a schedule and
-that lock is the ceiling well before the HTTP layer is. PostgreSQL uses two primitives SQLite lacks:
-
-- **`SELECT … FOR UPDATE SKIP LOCKED`** claims outbox entries, so N dispatchers take N disjoint
-  batches. On SQLite the lease columns are the claiming mechanism and dispatchers contend on one
-  write lock.
-- **`LISTEN`/`NOTIFY`** wakes a dispatcher when a write commits, so notification latency is a commit
-  rather than a poll interval.
+a thousand subscribers is one transaction with a thousand rows, then a write for each delivery that
+is claimed or completed. Add VENs posting reports on a schedule and that lock is the ceiling well
+before the HTTP layer is. PostgreSQL takes reports from many VENs at once, and `LISTEN`/`NOTIFY`
+wakes a dispatcher when a write commits, so a notification waits for a commit rather than for a poll
+interval.
 
 **In-memory** passes the same conformance suite but loses everything on restart, and a VEN cannot
 tell: it reads an empty collection and stands down. The binary refuses to bind a non-loopback
@@ -68,8 +67,12 @@ request.
 
 **Timestamps are stored in their wire form**: whole seconds, UTC, always 20 characters
 (`2026-01-20T01:01:00Z`), so text order is time order. The VTN's clock ticks in whole seconds, so
-what it stores is what it serves. Collections are ordered by `(created_at, id)` for repeatable
-offset pagination.
+what it stores is what it serves. Collections are ordered by `(created_at, id)`, which each has an
+index for; a `next` link continues after such a pair.
+
+**The two databases run the same SQL**, written once in `src/vtn/store/relational.rs`. What differs is
+how each opens a write: PostgreSQL holds an advisory lock while a write and a change of subscriptions
+or grants could miss each other, and SQLite has one writer.
 
 ## Referential integrity
 
@@ -82,17 +85,13 @@ a subscribed VEN is not left holding an event that no longer exists.
 
 **One table the cascade cannot reach.** Targets for every kind of object live in a single
 `object_target` table, which makes the object-privacy predicate one join. That table can hold no
-foreign key, so each cascade clears its target rows explicitly. Both SQL backends assert that no
-target row outlives its object; this is unobservable through the storage API, so it is not a
-conformance behaviour.
+foreign key, so each cascade clears its target rows explicitly.
 
 Uniqueness constraints: programme name per VTN, VEN name per VTN, resource name per VEN, and one
 `ven` object per `clientID`.
 
-The last is not in the specification. `VEN_VEN_REQUEST` carries no identity, so the VTN infers the
-VEN from the token; two `ven` objects for one client would make `PUT /vens/{id}` and VEN-written
-resource creation ambiguous. An aggregator uses one VEN with many resources, or one credential per
-VEN.
+The specification requires all four `[Def §Object Names]` `[CL DEF-05]`. An aggregator uses one VEN
+with many resources, or one credential per VEN.
 
 Conflicts are classified by SQLSTATE, not message text, so `409` does not depend on the database's
 `lc_messages` locale.
@@ -106,7 +105,7 @@ The database records which schema version wrote it. A binary that writes a diffe
 start:
 
 ```text
-this database was written with schema version 2 and this binary writes 1. There are no
+this database was written with schema version 4 and this binary writes 5. There are no
 migrations: the schema is authoritative rather than historical. Point --database at a fresh
 one, or run the release that wrote it.
 ```
@@ -122,50 +121,18 @@ two sessions can both decide to create a table and the loser fails.
 One field: a subscription's `bearerToken`, which belongs to the subscriber rather than to the VTN.
 `--storage-key` seals it with AES-256-GCM in both places it reaches disk — the `subscription` row's
 document and the `outbox` row derived from it. Everything else is stored as written; object privacy
-is enforced on the read path.
-
-See [Security](@/docs/security.md#credentials-the-vtn-holds-for-somebody-else).
+is enforced on the read path. How to set and change keys is in
+[Security](@/docs/security.md#credentials-the-vtn-holds-for-somebody-else).
 
 ## One suite, three backends
 
-Backend behaviour is stated once — 61 behaviours over `&dyn Storage` — and every backend runs all of
-them. The list is explicit, so adding a behaviour fails to compile until every backend runs it.
-`cargo xtask check-suite` fails if a trait method has no behaviour, or if a behaviour is missing
-from the list.
+Every backend runs the same list of behaviours, against a real database. How to run it is in
+[CONTRIBUTING](https://github.com/hupe1980/openadr/blob/main/CONTRIBUTING.md).
 
-Three of them cover methods the OpenADR API never calls: `subscribers()`, the fan-out's query,
-which returns each subscription with the kind of client that created it; and the two behind the
-[subscriber circuit breaker](@/docs/notifications.md) — the failure counter and the reset behind
-`POST /admin/outbox/retry`.
+## Another backend
 
-The PostgreSQL run starts its own container when no server is configured, so `cargo test` exercises
-all three backends. `OPENADR_TEST_POSTGRES` points it at an existing server, as CI does. Each test
-creates its own database:
-
-```console
-$ docker run -d --rm --name pg -e POSTGRES_PASSWORD=openadr -e POSTGRES_USER=openadr \
-      -e POSTGRES_DB=openadr -p 5432:5432 postgres:17-alpine
-$ OPENADR_TEST_POSTGRES=postgres://openadr:openadr@localhost:5432/openadr \
-      cargo test --all-features
-```
-
-Queries are runtime-checked rather than macro-checked, so a clean checkout builds with no database
-and no offline cache. The suite runs every query against a real database instead.
-
-## Writing your own backend
-
-Implement `Storage`: typed CRUD per object, two privacy queries (`grant_for`, `all_grants`), and the
-outbox operations. Every object is a document with a few indexed attributes.
-
-The conformance suite enforces three rules:
-
-1. **Filter, order, paginate — in that order.** Every list method takes the caller's `Access` and
-   must apply it as part of the predicate. Filtering after the page is cut drops records.
-2. **Queue notifications in the write's own transaction.** Every mutating method takes a `Fanout`;
-   call `fanout.deliveries(&object, operation)` — pure and synchronous, so it works inside a
-   transaction — and insert the rows before committing. Pass `Fanout::none()` to skip
-   notifications when calling storage directly.
-3. **Order by `(created_at, id)`.** Every `now` a backend is handed is whole seconds, so objects
-   created in the same second are ordered by `id`.
-
-Then run the suite against it.
+`Storage` is public so that you can call it, and wrap one of the three to count or trace calls. A
+backend for another database belongs in this crate: who hears about a write is decided inside its
+transaction by code that is not public, and the suite that proves a backend runs only here. A
+relational database is mostly a dialect of `src/vtn/store/relational.rs`;
+[open an issue](https://github.com/hupe1980/openadr/issues) first.

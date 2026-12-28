@@ -20,7 +20,7 @@
 //! This module is only the wire, because [`crate::mqtt`] owns the correlation. A transport that
 //! could not name the identifier it had just written would need a lock across the broker round
 //! trip, which makes the time to clear a batch the *sum* of its publish timeouts — the failure
-//! [`DispatchConfig`](crate::vtn::DispatchConfig)'s concurrency exists to prevent (D-133, D-134).
+//! [`DispatchConfig`](crate::vtn::DispatchConfig)'s concurrency exists to prevent (D-133).
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -28,13 +28,19 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 
 use super::{Channel, Delivery, DeliveryFailure, Notifier};
-use crate::mqtt::{BrokerAddress, Connection, ConnectionConfig, Incoming, QoS};
+use crate::mqtt::{
+    BrokerAddress, BrokerCredentials, Connection, ConnectionConfig, Incoming, Login, QoS,
+};
+
+/// Longest pause before the VTN tries its broker again. Shorter than a VEN's: it is one client, not a
+/// fleet, and until it is back nothing is delivered and uploads may find no reader.
+pub(super) const RECONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Re-exported so a caller handling a delivery failure need not reach into [`crate::mqtt`].
 pub use crate::mqtt::MqttError;
 
-/// How the publisher behaves.
-#[derive(Debug, Clone)]
+/// How the publisher behaves. `Debug` does not print the password.
+#[derive(Clone)]
 pub struct MqttConfig {
     /// Broker URL: `mqtt://host:1883` or `mqtts://host:8883`.
     ///
@@ -48,6 +54,8 @@ pub struct MqttConfig {
     pub username: Option<String>,
     /// Password, or an OAuth2 access token where the broker takes one there.
     pub password: Option<String>,
+    /// CA certificates to trust besides the platform's, for a broker behind a private authority.
+    pub trusted_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     /// Keep-alive interval.
     pub keep_alive: StdDuration,
     /// Publish with the retain flag.
@@ -67,6 +75,20 @@ pub struct MqttConfig {
     pub publish_timeout: StdDuration,
 }
 
+impl std::fmt::Debug for MqttConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConfig")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .field("login", &self.credentials())
+            .field("keep_alive", &self.keep_alive)
+            .field("retain", &self.retain)
+            .field("qos", &self.qos)
+            .field("publish_timeout", &self.publish_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for MqttConfig {
     fn default() -> Self {
         Self {
@@ -74,6 +96,7 @@ impl Default for MqttConfig {
             client_id: format!("openadr-vtn-{}", std::process::id()),
             username: None,
             password: None,
+            trusted_roots: Vec::new(),
             keep_alive: StdDuration::from_secs(30),
             retain: false,
             qos: QoS::AtLeastOnce,
@@ -100,6 +123,28 @@ impl MqttConfig {
         self.username = Some(username.into());
         self.password = Some(password.into());
         self
+    }
+
+    /// Trust these CA certificates too.
+    pub fn with_trusted_root_pem(mut self, pem: &[u8]) -> Result<Self, MqttError> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let roots = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| MqttError::TlsConfig(format!("broker CA bundle: {e}")))?;
+        if roots.is_empty() {
+            return Err(MqttError::TlsConfig(
+                "broker CA bundle: no certificate in it".into(),
+            ));
+        }
+        self.trusted_roots.extend(roots);
+        Ok(self)
+    }
+
+    pub(crate) fn credentials(&self) -> BrokerCredentials {
+        BrokerCredentials::Fixed(Login {
+            username: self.username.clone(),
+            password: self.password.clone(),
+        })
     }
 
     /// Publish with the retain flag set.
@@ -140,11 +185,11 @@ impl MqttNotifier {
             address,
             ConnectionConfig {
                 client_id: config.client_id.clone(),
-                username: config.username.clone(),
-                password: config.password.clone(),
+                credentials: config.credentials(),
+                trusted_roots: config.trusted_roots.clone(),
                 keep_alive: config.keep_alive,
                 ack_timeout: config.publish_timeout,
-                ..Default::default()
+                max_backoff: RECONNECT_WITHIN,
             },
             Vec::new(),
             events,
@@ -158,6 +203,8 @@ impl MqttNotifier {
                         session_present = ack.session_present,
                         "connected to the MQTT broker"
                     ),
+                    // It subscribes to nothing.
+                    Incoming::Subscribed => {}
                     Incoming::Disconnected(why) => {
                         tracing::warn!(reason = %why, "MQTT connection lost")
                     }

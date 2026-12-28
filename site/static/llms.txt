@@ -18,11 +18,11 @@ Install with `brew install hupe1980/tap/openadr`, or add the crate with `cargo a
 - [Finding a local VTN](https://hupe1980.github.io/openadr/docs/discovery/): mDNS/DNS-SD discovery: a VTN on a customer site advertises _openadr3._tcp, and a VEN on the same network finds it without being told a URL.
 - [The domain core](https://hupe1980.github.io/openadr/docs/domain-core/): Interval expansion, timelines and report scheduling: the deterministic, I/O-free layer that turns OpenADR's declarative timing into absolute windows.
 - [The client](https://hupe1980.github.io/openadr/docs/client/): A typed OpenADR 3 client whose role is a type parameter: token handling, conditional reads, pagination and profile adapters.
-- [The VEN runtime](https://hupe1980.github.io/openadr/docs/ven-runtime/): Registration, conditional event sync, a maintained timeline, report scheduling and MQTT or WebSocket push hints — the VEN loop, with only the meter left to write.
+- [The VEN runtime](https://hupe1980.github.io/openadr/docs/ven-runtime/): Write an OpenADR 3 VEN in Rust: registration, polling, a schedule that survives outages, and reports. You supply the meter and the reaction.
 - [Embedding and no_std](https://hupe1980.github.io/openadr/docs/embedding/): Using the wire model and domain core without the server, building for a microcontroller or WebAssembly, and the Cargo feature matrix.
 - [Measuring a VTN](https://hupe1980.github.io/openadr/docs/conformance/): A black-box conformance suite that runs against any OpenADR 3 VTN, cites the clause behind every check, and never counts a skip as a pass.
-- [Status](https://hupe1980.github.io/openadr/docs/status/): What is built and tested in openadr, what it does not do, and where the specification is ambiguous.
-- [Compatibility](https://hupe1980.github.io/openadr/docs/compatibility/): How to assess an openadr upgrade for a Rust application, a VEN appliance or a scripted VTN deployment.
+- [Status](https://hupe1980.github.io/openadr/docs/status/): What openadr implements of OpenADR 3, how it is tested, what is not included, and the known limitations.
+- [Compatibility](https://hupe1980.github.io/openadr/docs/compatibility/): What an openadr upgrade can change for a Rust application, a VEN appliance or a scripted VTN, and what 1.0 will promise.
 - [Specification coverage](https://hupe1980.github.io/openadr/docs/spec-coverage/): Each item of the OpenADR 3 1.1.0 Changelog, mapped to the code, tests and conformance checks that cover it.
 - [Reading the specification](https://hupe1980.github.io/openadr/docs/spec-notes/): Where the OpenADR 3 specification is ambiguous or self-contradictory, what this implementation chose, and its optional additions.
 - [Problem types](https://hupe1980.github.io/openadr/docs/problems/): Every problem.type this implementation mints, what it means, and what a client should do about it.

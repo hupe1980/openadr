@@ -20,7 +20,7 @@
 
 use std::{
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration as StdDuration, Instant},
 };
 
@@ -64,6 +64,8 @@ pub enum ClientError {
         status: StatusCode,
         /// The problem body.
         problem: Box<Problem>,
+        /// How long the VTN asked to be left alone (`Retry-After`), if it said.
+        retry_after: Option<StdDuration>,
     },
     /// The request body could not be written, such as a decimal JSON cannot carry exactly.
     /// Nothing was sent; retrying sends nothing either.
@@ -84,8 +86,8 @@ pub enum ClientError {
         /// The RFC 6749 error body.
         error: Box<crate::model::OAuthError>,
     },
-    /// Obtaining an access token failed some other way: a body that is not an `authError`, or a
-    /// token response that cannot be read.
+    /// The token server answered with something that is not a token, or is one this client must not
+    /// send its secret to.
     #[error("authentication failed: {0}")]
     Auth(String),
     /// A WebSocket was refused before it opened, or failed after: a `ws://` URL without
@@ -107,6 +109,34 @@ impl ClientError {
             ClientError::Api { status, .. } | ClientError::TokenRefused { status, .. } => {
                 Some(status.as_u16())
             }
+            _ => None,
+        }
+    }
+
+    /// Whether the same request may succeed later without anyone changing anything.
+    ///
+    /// True for a VTN that cannot be reached, is overloaded (`408`, `429`) or failing (`5xx`).
+    /// False for everything a person has to look at: a refused credential, a refused body.
+    pub fn is_retriable(&self) -> bool {
+        match self {
+            ClientError::Transport(e) => !e.is_builder(),
+            ClientError::Api { status, .. } | ClientError::TokenRefused { status, .. } => {
+                status.is_server_error()
+                    || matches!(
+                        *status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+            #[cfg(feature = "websocket")]
+            ClientError::WebSocket(_) => true,
+            _ => false,
+        }
+    }
+
+    /// How long the VTN asked to be left alone (`Retry-After`), if it said.
+    pub fn retry_after(&self) -> Option<StdDuration> {
+        match self {
+            ClientError::Api { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
@@ -189,6 +219,10 @@ pub struct ClientBuilder<R> {
     timeout: StdDuration,
     user_agent: String,
     trusted_roots: Vec<reqwest::Certificate>,
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    broker_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    allow_insecure_broker: bool,
     adapters: AdapterChain,
     #[cfg(feature = "websocket")]
     allow_insecure_websocket: bool,
@@ -234,13 +268,21 @@ impl<R: Role> ClientBuilder<R> {
     }
 
     /// Trust additional PEM-encoded CA certificates for a private VTN.
-    /// Platform roots and server name verification remain enabled.
+    /// Platform roots and server name verification remain enabled. MQTT push and upload trust them
+    /// too.
     pub fn trust_root_pem(mut self, pem: &[u8]) -> Result<Self, ClientError> {
         let roots = reqwest::Certificate::from_pem_bundle(pem)?;
         if roots.is_empty() {
             return Err(ClientError::EmptyCaBundle);
         }
         self.trusted_roots.extend(roots);
+        #[cfg(all(feature = "ven", feature = "mqtt"))]
+        {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            // Unreadable entries were refused above.
+            self.broker_roots
+                .extend(CertificateDer::pem_slice_iter(pem).flatten());
+        }
         Ok(self)
     }
 
@@ -278,6 +320,17 @@ impl<R: Role> ClientBuilder<R> {
         self
     }
 
+    /// Let the VEN runtime send its access token to a broker the VTN names with `mqtt://`.
+    ///
+    /// Off by default, because the token is the broker password and would cross the network in the
+    /// clear. For tests on loopback.
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "ven", feature = "mqtt"))))]
+    pub fn allow_insecure_broker(mut self) -> Self {
+        self.allow_insecure_broker = true;
+        self
+    }
+
     /// Finish.
     pub fn build(self) -> Result<Client<R>, ClientError> {
         // `reqwest` is built without a crypto provider of its own, so the process default has to
@@ -293,6 +346,7 @@ impl<R: Role> ClientBuilder<R> {
                 .tls_certs_merge(self.trusted_roots.clone())
                 .connect_timeout(self.timeout)
                 .user_agent(self.user_agent.clone())
+                .redirect(reqwest::redirect::Policy::none())
                 .http1_only()
                 .build()?,
             allow_insecure: self.allow_insecure_websocket,
@@ -303,6 +357,9 @@ impl<R: Role> ClientBuilder<R> {
             .tls_certs_merge(self.trusted_roots)
             .timeout(self.timeout)
             .user_agent(self.user_agent)
+            // A redirect would carry the token request's body, and so the secret, elsewhere. No
+            // OpenADR endpoint redirects.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Client {
             inner: Arc::new(Inner {
@@ -310,7 +367,11 @@ impl<R: Role> ClientBuilder<R> {
                 http,
                 credentials: self.credentials,
                 bearer_token: self.bearer_token,
-                token: Mutex::new(None),
+                token: tokio::sync::Mutex::new(None),
+                #[cfg(all(feature = "ven", feature = "mqtt"))]
+                broker_roots: self.broker_roots,
+                #[cfg(all(feature = "ven", feature = "mqtt"))]
+                allow_insecure_broker: self.allow_insecure_broker,
                 adapters: self.adapters,
                 #[cfg(feature = "websocket")]
                 websocket,
@@ -325,7 +386,12 @@ struct Inner {
     http: reqwest::Client,
     credentials: Option<Credentials>,
     bearer_token: Option<String>,
-    token: Mutex<Option<CachedToken>>,
+    /// Held while a token is fetched, so requests that need one at once share it.
+    token: tokio::sync::Mutex<Option<CachedToken>>,
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    broker_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    allow_insecure_broker: bool,
     adapters: AdapterChain,
     #[cfg(feature = "websocket")]
     websocket: ws::Settings,
@@ -372,6 +438,10 @@ impl<R: Role> Client<R> {
             timeout: StdDuration::from_secs(30),
             user_agent: concat!("openadr-rs/", env!("CARGO_PKG_VERSION")).to_string(),
             trusted_roots: Vec::new(),
+            #[cfg(all(feature = "ven", feature = "mqtt"))]
+            broker_roots: Vec::new(),
+            #[cfg(all(feature = "ven", feature = "mqtt"))]
+            allow_insecure_broker: false,
             adapters: AdapterChain::new(),
             #[cfg(feature = "websocket")]
             allow_insecure_websocket: false,
@@ -392,6 +462,18 @@ impl<R: Role> Client<R> {
     /// explicitly rather than guessed.
     pub fn client_id(&self) -> Option<&str> {
         self.inner.credentials.as_ref().map(Credentials::client_id)
+    }
+
+    /// The CA certificates added with [`ClientBuilder::trust_root_pem`].
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    pub(crate) fn broker_roots(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        &self.inner.broker_roots
+    }
+
+    /// Whether [`ClientBuilder::allow_insecure_broker`] was said.
+    #[cfg(all(feature = "ven", feature = "mqtt"))]
+    pub(crate) fn allows_insecure_broker(&self) -> bool {
+        self.inner.allow_insecure_broker
     }
 
     /// Where this VTN says tokens come from.
@@ -440,6 +522,8 @@ impl<R: Role> Client<R> {
 
     /// A `GET` against an arbitrary path under the base URL, decoded as JSON.
     ///
+    /// A path that names another origin is refused: the request carries the token.
+    ///
     /// The escape hatch under the typed collections. It exists for the two things a typed API
     /// cannot serve: a VTN extension this crate does not model, and a tool that wants the VTN's
     /// bytes rather than this crate's reading of them — which is what makes `openadr get` usable
@@ -458,40 +542,44 @@ impl<R: Role> Client<R> {
     ///
     /// The end of a collection is the absence of a `Link: rel="next"`, never a short page
     /// `[CL API-15]`: a VTN may serve fewer than asked for. Pages are fetched sequentially, each
-    /// from the link the previous one named, resolved against the URL it came with (RFC 8288). A
-    /// link is followed only to the VTN's own origin — it carries the bearer token — and only if it
-    /// moves on, so a misbehaving peer can neither redirect the credential nor hold the walk in a
-    /// loop.
+    /// from the link the previous one named, resolved against the URL it came with (RFC 8288).
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed request, [`ClientError::Decode`] when the walk cannot be completed: a link
+    /// that cannot be read, leads to another origin, returns to a page already read, or follows
+    /// more than [`MAX_PAGES`] others. A partial collection is never returned as a whole one.
     pub async fn get_all_json<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &Query,
     ) -> Result<Vec<T>, ClientError> {
         let mut url = self.url_for(path, &query.with_page(0, crate::model::MAX_PAGE_LIMIT))?;
+        let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        loop {
-            let token = self.access_token().await?;
+        while seen.insert(url.clone()) {
+            if seen.len() > MAX_PAGES {
+                return Err(ClientError::Decode(format!(
+                    "the collection has more than {MAX_PAGES} pages"
+                )));
+            }
             let (_, headers, bytes) = self
-                .send_to(Method::GET, url.clone(), None::<&()>, token, None)
+                .authorized(Method::GET, &url, None::<&()>, None)
                 .await?;
             let page: Vec<T> = self.decode(&bytes)?;
             out.extend(page);
-            let Some(next) = next_link(&headers).and_then(|target| url.join(&target).ok()) else {
+            let Some(target) = next_link(&headers)? else {
                 return Ok(out);
             };
-            if next.origin() != self.inner.base.origin() {
-                return Err(ClientError::Decode(format!(
-                    "the VTN's next link points at another origin ({next}); not following it with \
-                     the credential"
-                )));
-            }
-            if next == url {
-                return Err(ClientError::Decode(format!(
-                    "the VTN's next link does not advance ({next})"
-                )));
-            }
+            let next = url
+                .join(&target)
+                .map_err(|e| ClientError::Decode(format!("the VTN's next link {target:?}: {e}")))?;
+            self.require_own_origin(&next)?;
             url = next;
         }
+        Err(ClientError::Decode(format!(
+            "the VTN's next links lead back to {url}"
+        )))
     }
 
     /// A `POST`, `PUT` or `DELETE` against an arbitrary path, with an optional JSON body.
@@ -527,14 +615,7 @@ impl<R: Role> Client<R> {
             .map_err(|e| ClientError::Decode(format!("invalid HTTP method: {e}")))?;
         let token = self.access_token().await?;
 
-        let mut url = self.inner.base.join(path)?;
-        if !query.pairs.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in &query.pairs {
-                pairs.append_pair(k, v);
-            }
-        }
-
+        let url = self.url_for(path, &query.pairs)?;
         let mut request = self.inner.http.request(method, url);
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -549,7 +630,7 @@ impl<R: Role> Client<R> {
         let response = request.send().await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response.bytes().await?.to_vec();
+        let body = read_body(response).await?;
         Ok(RawResponse {
             status,
             headers,
@@ -617,27 +698,32 @@ impl<R: Role> Client<R> {
         let Some(credentials) = self.inner.credentials.as_ref() else {
             return Ok(None);
         };
-
-        if let Some(cached) = self
-            .inner
-            .token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            && Instant::now() < cached.refresh_at
-        {
-            return Ok(Some(cached.value.clone()));
+        let mut cached = self.inner.token.lock().await;
+        if let Some(token) = cached.as_ref().filter(|t| Instant::now() < t.refresh_at) {
+            return Ok(Some(token.value.clone()));
         }
+        let token = self.mint(credentials).await?;
+        let value = token.value.clone();
+        *cached = Some(token);
+        Ok(Some(value))
+    }
 
-        // Discover the token endpoint if it was not pinned.
+    /// Stop using a token somebody refused. The next request fetches another.
+    ///
+    /// Does nothing to a token already replaced, or to a pre-shared one: there is no other to get.
+    pub async fn discard_token(&self, refused: &str) {
+        let mut cached = self.inner.token.lock().await;
+        if cached.as_ref().is_some_and(|t| t.value == refused) {
+            *cached = None;
+        }
+    }
+
+    /// Exchange the credentials for a token `[RFC 6749 §4.4]`.
+    async fn mint(&self, credentials: &Credentials) -> Result<CachedToken, ClientError> {
         let token_url = match &credentials.token_url {
-            Some(u) => u.clone(),
-            None => {
-                let info = self.auth_server().await?;
-                Url::parse(&info.token_url)?
-            }
+            Some(pinned) => pinned.clone(),
+            None => discovered_token_url(&self.inner.base, &self.auth_server().await?.token_url)?,
         };
-
         let mut form = vec![
             ("grant_type", "client_credentials"),
             ("client_id", credentials.client_id.as_str()),
@@ -646,38 +732,29 @@ impl<R: Role> Client<R> {
         if let Some(scopes) = &credentials.scopes {
             form.push(("scope", scopes.as_str()));
         }
-
         let response = self.inner.http.post(token_url).form(&form).send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.bytes().await.unwrap_or_default();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_body(response).await?;
+        if !status.is_success() {
             return Err(match serde_json::from_slice(&body) {
                 Ok(error) => ClientError::TokenRefused {
                     status,
                     error: Box::new(error),
                 },
-                Err(_) => ClientError::Auth(format!(
-                    "{status}: {}",
-                    String::from_utf8_lossy(&body[..body.len().min(512)])
-                )),
+                Err(_) => api_error(status, &headers, &body),
             });
         }
-
-        let token: ClientCredentialResponse = response
-            .json()
-            .await
-            .map_err(|e| ClientError::Auth(e.to_string()))?;
-
-        // Refresh at 90% of the lifetime, and never trust a lifetime of zero.
-        let lifetime = token.expires_in.unwrap_or(3600).max(1);
-        let refresh_in = StdDuration::from_secs(lifetime * 9 / 10).max(StdDuration::from_secs(1));
-
-        *self.inner.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedToken {
-            value: token.access_token.clone(),
-            refresh_at: Instant::now() + refresh_in,
-        });
-        Ok(Some(token.access_token))
+        let token: ClientCredentialResponse =
+            serde_json::from_slice(&body).map_err(|e| ClientError::Auth(e.to_string()))?;
+        // Refresh at 90% of the lifetime. Capped at a day: a longer one gains nothing, and a
+        // lifetime is a number a server chose.
+        let lifetime = token.expires_in.unwrap_or(3600).clamp(1, 24 * 60 * 60);
+        Ok(CachedToken {
+            value: token.access_token,
+            refresh_at: Instant::now()
+                + StdDuration::from_secs(lifetime * 9 / 10).max(StdDuration::from_secs(1)),
+        })
     }
 
     /// Issue an authenticated request and decode the response.
@@ -688,8 +765,41 @@ impl<R: Role> Client<R> {
         body: Option<&B>,
         query: &[(String, String)],
     ) -> Result<T, ClientError> {
+        let url = self.url_for(path, query)?;
+        let (_, _, bytes) = self.authorized(method, &url, body, None).await?;
+        self.decode(&bytes)
+    }
+
+    /// Send with the access token. If the VTN refuses the token, fetch another and repeat once: a
+    /// `401` means nothing was done `[RFC 9110 §15.5.2]`.
+    async fn authorized<B: Serialize>(
+        &self,
+        method: Method,
+        url: &Url,
+        body: Option<&B>,
+        if_none_match: Option<&str>,
+    ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), ClientError> {
         let token = self.access_token().await?;
-        self.send(method, path, body, query, token).await
+        let first = self
+            .send_to(
+                method.clone(),
+                url.clone(),
+                body,
+                token.clone(),
+                if_none_match,
+            )
+            .await;
+        match (first, token) {
+            (Err(e), Some(token))
+                if e.status() == Some(401) && self.inner.bearer_token.is_none() =>
+            {
+                self.discard_token(&token).await;
+                let token = self.access_token().await?;
+                self.send_to(method, url.clone(), body, token, if_none_match)
+                    .await
+            }
+            (result, _) => result,
+        }
     }
 
     /// Decode a response body, running the inbound adapter chain first.
@@ -709,9 +819,9 @@ impl<R: Role> Client<R> {
         query: &[(String, String)],
         since: Option<&str>,
     ) -> Result<Option<Tagged<T>>, ClientError> {
-        let token = self.access_token().await?;
+        let url = self.url_for(path, query)?;
         let (status, headers, bytes) = self
-            .send_raw(Method::GET, path, None::<&()>, query, token, since)
+            .authorized(Method::GET, &url, None::<&()>, since)
             .await?;
         if status == StatusCode::NOT_MODIFIED {
             return Ok(None);
@@ -720,7 +830,7 @@ impl<R: Role> Client<R> {
             .get(header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let more = next_link(&headers).is_some();
+        let more = next_link(&headers)?.is_some();
         let value = self.decode(&bytes)?;
         Ok(Some(Tagged { value, etag, more }))
     }
@@ -759,6 +869,7 @@ impl<R: Role> Client<R> {
     /// The endpoint URL for a path relative to the base, with a query.
     fn url_for(&self, path: &str, query: &[(String, String)]) -> Result<Url, ClientError> {
         let mut url = self.inner.base.join(path)?;
+        self.require_own_origin(&url)?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in query {
@@ -766,6 +877,16 @@ impl<R: Role> Client<R> {
             }
         }
         Ok(url)
+    }
+
+    /// Refuse a URL that would take the credential to another origin.
+    fn require_own_origin(&self, url: &Url) -> Result<(), ClientError> {
+        if url.origin() == self.inner.base.origin() {
+            return Ok(());
+        }
+        Err(ClientError::Decode(format!(
+            "{url} is at another origin than the VTN; not sending the credential there"
+        )))
     }
 
     /// Send to a resolved URL.
@@ -805,17 +926,24 @@ impl<R: Role> Client<R> {
         let response = request.send().await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await?.to_vec();
+        let bytes = read_body(response).await?;
 
         if status == StatusCode::NOT_MODIFIED {
             return Ok((status, headers, bytes));
         }
         if !status.is_success() {
-            return Err(api_error(status, &bytes));
+            return Err(api_error(status, &headers, &bytes));
         }
         Ok((status, headers, bytes))
     }
 }
+
+/// The largest response body read: a full page of the largest objects 1.1.0 allows, several times
+/// over.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+/// The most pages one collection walk reads.
+pub const MAX_PAGES: usize = 10_000;
 
 /// Decode a body, running a peer's inbound adapters first. See [`Client::decode`].
 fn decode_with<T: DeserializeOwned>(
@@ -831,8 +959,37 @@ fn decode_with<T: DeserializeOwned>(
     serde_json::from_value(json).map_err(|e| ClientError::Decode(e.to_string()))
 }
 
-/// A refusal, from its status and body.
-fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
+/// Read a body, refusing one larger than [`MAX_BODY`] while it arrives.
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, ClientError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(ClientError::Decode(format!(
+                "the response is larger than {MAX_BODY} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// `Retry-After` in either of its forms `[RFC 9110 §10.2.3]`. A date is measured from the
+/// response's own `Date`, so neither clock has to be right.
+fn retry_after(headers: &header::HeaderMap) -> Option<StdDuration> {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let value = text(header::RETRY_AFTER)?.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(StdDuration::from_secs(seconds));
+    }
+    let until = parse_http_date(value)?.as_second();
+    let now = parse_http_date(text(header::DATE)?)?.as_second();
+    Some(StdDuration::from_secs(
+        u64::try_from(until - now).unwrap_or(0),
+    ))
+}
+
+/// A refusal, from its status, headers and body.
+fn api_error(status: StatusCode, headers: &header::HeaderMap, bytes: &[u8]) -> ClientError {
     // Every error carries a problem body; fall back to a synthetic one if this peer does not.
     let problem = serde_json::from_slice::<Problem>(bytes).unwrap_or_else(|_| {
         Problem::new(
@@ -845,30 +1002,62 @@ fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
     ClientError::Api {
         status,
         problem: Box::new(problem),
+        retry_after: retry_after(headers),
     }
 }
 
-/// The target of the `rel="next"` link in a `Link` header (RFC 8288), unresolved.
-pub(crate) fn next_link(headers: &header::HeaderMap) -> Option<String> {
-    headers
-        .get_all(header::LINK)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .find_map(|link| {
-            let (target, params) = link.split_once(';')?;
-            let next = params.split(';').any(|param| {
-                let param = param.trim();
-                let Some(rel) = param.strip_prefix("rel=") else {
-                    return false;
-                };
-                rel.trim_matches('"')
-                    .split_ascii_whitespace()
-                    .any(|r| r.eq_ignore_ascii_case("next"))
-            });
-            let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
-            next.then(|| target.to_string())
+/// The target of the `rel="next"` link in a `Link` header `[RFC 8288 §3]`, unresolved.
+///
+/// An unreadable header is an error rather than "no next page", which would pass one page off as
+/// the whole collection.
+pub(crate) fn next_link(headers: &header::HeaderMap) -> Result<Option<String>, ClientError> {
+    for value in headers.get_all(header::LINK) {
+        let unreadable = || ClientError::Decode(format!("unreadable Link header: {value:?}"));
+        let mut rest = value.to_str().map_err(|_| unreadable())?.trim_start();
+        while !rest.is_empty() {
+            // The target ends at `>`: a comma or semicolon before it is part of the URL.
+            let (target, after) = rest
+                .strip_prefix('<')
+                .and_then(|r| r.split_once('>'))
+                .ok_or_else(unreadable)?;
+            let (params, after) = after.split_at(link_end(after));
+            if link_params(params).any(is_rel_next) {
+                return Ok(Some(target.to_string()));
+            }
+            rest = after.trim_start_matches([',', ' ', '\t']);
+        }
+    }
+    Ok(None)
+}
+
+/// Where a link's parameters end: the first comma outside quotes.
+fn link_end(params: &str) -> usize {
+    let mut quoted = false;
+    params
+        .find(|c| {
+            quoted ^= c == '"';
+            c == ',' && !quoted
         })
+        .unwrap_or(params.len())
+}
+
+fn link_params(params: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    params.split(move |c| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    })
+}
+
+fn is_rel_next(param: &str) -> bool {
+    param.split_once('=').is_some_and(|(name, value)| {
+        name.trim().eq_ignore_ascii_case("rel")
+            && value
+                .trim()
+                .trim_matches('"')
+                .split_ascii_whitespace()
+                .any(|rel| rel.eq_ignore_ascii_case("next"))
+    })
 }
 
 /// Parse an RFC 9110 `Date` header — `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -907,6 +1096,15 @@ impl RawResponse {
     /// The body as a `problem`, or `None` if it is not one.
     pub fn problem(&self) -> Option<Problem> {
         serde_json::from_slice(&self.body).ok()
+    }
+
+    /// The target of the `rel="next"` link, unresolved. [`Client::get_all_json`] follows them all.
+    ///
+    /// # Errors
+    ///
+    /// When the `Link` header cannot be read.
+    pub fn next_link(&self) -> Result<Option<String>, ClientError> {
+        next_link(&self.headers)
     }
 
     /// One header, as a string.
@@ -1225,7 +1423,7 @@ macro_rules! bl_writes {
 bl_writes!(Program, ProgramRequest);
 bl_writes!(Event, EventRequest);
 
-/// Reports and subscriptions are the VEN's to write.
+/// Reports are the VEN's to write.
 macro_rules! ven_writes {
     ($t:ty, $q:ty) => {
         impl Collection<'_, VirtualEndNode, $t, $q> {
@@ -1246,9 +1444,9 @@ macro_rules! ven_writes {
 }
 
 ven_writes!(Report, ReportRequest);
-ven_writes!(Subscription, SubscriptionRequest);
 
-/// VENs and resources are writable by both roles, with different request bodies.
+/// Subscriptions, VENs and resources are writable by both roles: "VENs and BL can write to
+/// subscriptions" `[API write_subscriptions]`.
 macro_rules! both_writes {
     ($t:ty, $q:ty) => {
         impl<R: Role> Collection<'_, R, $t, $q> {
@@ -1268,6 +1466,7 @@ macro_rules! both_writes {
     };
 }
 
+both_writes!(Subscription, SubscriptionRequest);
 both_writes!(Ven, VenRequest);
 both_writes!(Resource, ResourceRequest);
 
@@ -1279,9 +1478,36 @@ impl Collection<'_, BusinessLogic, Report, ReportRequest> {
     }
 }
 
+/// The token server a VTN names. An encrypted VTN may not send the client secret out unencrypted.
+fn discovered_token_url(vtn: &Url, named: &str) -> Result<Url, ClientError> {
+    let url = Url::parse(named)?;
+    if vtn.scheme() == "https" && url.scheme() != "https" {
+        return Err(ClientError::Auth(format!(
+            "the VTN is reached over https but names an unencrypted token server ({}); not \
+             sending the client secret there. If that is intended, name it with \
+             Credentials::with_token_url",
+            url.origin().ascii_serialization()
+        )));
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encrypted_vtn_cannot_name_an_unencrypted_token_server() {
+        let vtn = |scheme| Url::parse(&format!("{scheme}://vtn.example.com/")).unwrap();
+        let named = "http://id.example.com/token";
+        let refused = discovered_token_url(&vtn("https"), named).unwrap_err();
+        assert!(
+            refused.to_string().contains("http://id.example.com"),
+            "{refused}"
+        );
+        assert!(discovered_token_url(&vtn("http"), named).is_ok());
+        assert!(discovered_token_url(&vtn("https"), "https://id.example.com/token").is_ok());
+    }
 
     #[test]
     fn debug_output_omits_credentials_and_cached_tokens() {
@@ -1292,7 +1518,7 @@ mod tests {
             .credentials(Credentials::new("id", "client-secret"));
         let before = format!("{builder:?}");
         let client = builder.build().unwrap();
-        *client.inner.token.lock().unwrap() = Some(CachedToken {
+        *client.inner.token.try_lock().unwrap() = Some(CachedToken {
             value: "cache-secret".into(),
             refresh_at: Instant::now(),
         });

@@ -653,3 +653,201 @@ async fn every_admitted_algorithm_accepts_its_key_and_refuses_another() {
         );
     }
 }
+
+/// A key server whose key set, delay and health a test can change, counting its fetches.
+#[derive(Clone)]
+struct Scripted {
+    url: String,
+    fetches: Arc<AtomicUsize>,
+    /// The `kid` published, or `None` for a `500`.
+    kid: Arc<std::sync::Mutex<Option<String>>>,
+    delay: Duration,
+}
+
+impl Scripted {
+    async fn serve(delay: Duration) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scripted = Self {
+            url: format!("http://{}/certs", listener.local_addr().unwrap()),
+            fetches: Arc::default(),
+            kid: Arc::new(std::sync::Mutex::new(Some(KID.to_string()))),
+            delay,
+        };
+        let state = scripted.clone();
+        let app = Router::new().route(
+            "/certs",
+            get(move || async move {
+                state.fetches.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(state.delay).await;
+                let kid = state.kid.lock().unwrap().clone();
+                kid.map(|kid| Json(json!({ "keys": [jwk(&kid, json!({}))] })))
+                    .ok_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        scripted
+    }
+
+    fn publish(&self, kid: Option<&str>) {
+        *self.kid.lock().unwrap() = kid.map(str::to_string);
+    }
+
+    fn config(&self) -> JwtConfig {
+        let mut config = JwtConfig::new(&self.url, "https://sso.test/token")
+            .with_issuer(ISSUER)
+            .with_audiences([AUDIENCE]);
+        config.min_refresh_interval = Duration::ZERO;
+        config
+    }
+
+    fn fetched(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_fetch(&self, n: usize) {
+        for _ in 0..400 {
+            if self.fetched() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("fetch {n} never came");
+    }
+}
+
+/// A clock a test moves.
+#[derive(Debug)]
+struct Moving(std::sync::atomic::AtomicI64);
+
+impl Moving {
+    fn starting_now() -> Arc<Self> {
+        Arc::new(Self(now().into()))
+    }
+
+    fn advance(&self, by: Duration) {
+        self.0.fetch_add(by.as_secs() as i64, Ordering::SeqCst);
+    }
+}
+
+impl openadr::core::Clock for Moving {
+    fn now(&self) -> openadr::model::Timestamp {
+        openadr::model::Timestamp::from_second(self.0.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+fn token_for(kid: &str, claims: &Value) -> String {
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(kid.to_string());
+    let key = EncodingKey::from_ec_der(&der(PRIVATE_KEY));
+    jsonwebtoken::encode(&header, claims, &key).unwrap()
+}
+
+/// Valid for a day, so a test may move its clock.
+fn day_token(kid: &str) -> String {
+    let mut claims = valid_claims();
+    claims["exp"] = json!(now() + 24 * 3600);
+    token_for(kid, &claims)
+}
+
+/// Twenty requests that need one key set wait for one fetch, cold and after a rotation.
+#[tokio::test]
+async fn concurrent_tokens_share_one_fetch() {
+    let server = Scripted::serve(Duration::from_millis(300)).await;
+    // The default interval: a waiter must not mistake the fetch it waited for for one too recent.
+    let mut config = server.config();
+    config.min_refresh_interval = Duration::from_secs(30);
+    let auth = Arc::new(JwtAuthenticator::new(config).unwrap());
+    let twenty = |auth: Arc<JwtAuthenticator>, token: String| async move {
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let (auth, token) = (auth.clone(), token.clone());
+            asked.spawn(async move { auth.authenticate(Some(&token)).await });
+        }
+        asked.join_all().await
+    };
+    for outcome in twenty(auth, day_token(KID)).await {
+        outcome.expect("a valid token on a cold start");
+    }
+    assert_eq!(server.fetched(), 1);
+
+    let auth = Arc::new(JwtAuthenticator::new(server.config()).unwrap());
+    auth.authenticate(Some(&day_token(KID))).await.unwrap();
+    server.publish(Some("rotated"));
+    let before = server.fetched();
+    for outcome in twenty(auth, day_token("rotated")).await {
+        outcome.expect("a valid token after a rotation");
+    }
+    assert_eq!(server.fetched(), before + 1);
+}
+
+/// The request that started the fetch may be abandoned; those waiting on it still get the set.
+#[tokio::test]
+async fn an_abandoned_request_does_not_take_the_fetch_with_it() {
+    let server = Scripted::serve(Duration::from_millis(300)).await;
+    let mut config = server.config();
+    config.min_refresh_interval = Duration::from_secs(30);
+    let auth = JwtAuthenticator::new(config).unwrap();
+    let token = day_token(KID);
+    let abandoned =
+        tokio::time::timeout(Duration::from_millis(50), auth.authenticate(Some(&token))).await;
+    assert!(abandoned.is_err(), "the fetch should still be running");
+    auth.authenticate(Some(&token)).await.unwrap();
+    assert_eq!(server.fetched(), 1);
+}
+
+/// A held key answers while its set is refreshed, and stops at the maximum age.
+#[tokio::test]
+async fn a_held_key_answers_until_its_set_is_too_old() {
+    let server = Scripted::serve(Duration::ZERO).await;
+    let clock = Moving::starting_now();
+    let auth = JwtAuthenticator::new(server.config())
+        .unwrap()
+        .with_clock(clock.clone());
+    let ask = async |kid: &str| auth.authenticate(Some(&day_token(kid))).await;
+    ask(KID).await.unwrap();
+    assert_eq!(server.fetched(), 1);
+
+    // Due for a refresh, and the server is down: answered, and asked behind the answer.
+    server.publish(None);
+    clock.advance(Duration::from_secs(16 * 60));
+    ask(KID).await.expect("a key within its maximum age");
+    server.wait_for_fetch(2).await;
+
+    // Past an hour nothing vouches for the key any more.
+    clock.advance(Duration::from_secs(45 * 60));
+    assert!(matches!(
+        ask(KID).await,
+        Err(openadr::vtn::auth::AuthError::Unavailable(_))
+    ));
+
+    // Back, with that key withdrawn: refused, and the new one accepted.
+    server.publish(Some("rotated"));
+    ask("rotated").await.unwrap();
+    assert_eq!(
+        ask(KID).await,
+        Err(openadr::vtn::auth::AuthError::Invalid),
+        "a withdrawn key"
+    );
+}
+
+/// The VTN's clock judges a token, not the host's.
+#[tokio::test]
+async fn validity_is_judged_by_the_injected_clock() {
+    let server = Scripted::serve(Duration::ZERO).await;
+    let clock = Moving::starting_now();
+    let auth = JwtAuthenticator::new(server.config())
+        .unwrap()
+        .with_clock(clock.clone());
+    let token = token_for(KID, &valid_claims());
+    auth.authenticate(Some(&token)).await.unwrap();
+    // `exp` is ten minutes ahead, with a minute of leeway.
+    clock.advance(Duration::from_secs(630));
+    auth.authenticate(Some(&token)).await.unwrap();
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(
+        auth.authenticate(Some(&token)).await,
+        Err(openadr::vtn::auth::AuthError::Expired)
+    );
+}

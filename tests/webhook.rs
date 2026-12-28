@@ -163,6 +163,7 @@ impl Harness {
                         // previous attempt failed, or `drain` would return with work outstanding.
                         base_delay: Duration::ZERO,
                         max_delay: Duration::ZERO,
+                        seed: 0,
                     },
                     breaker,
                     ..Default::default()
@@ -820,9 +821,8 @@ async fn an_unreachable_endpoint_is_reported_not_ignored() {
 #[tokio::test]
 async fn mqtt_deliveries_are_not_the_webhook_transports_business() {
     // A broker delivery belongs to the MQTT publisher. The webhook transport must decline it —
-    // *decline*, not shrug: it used to answer `Ok`, so the dispatcher recorded a notification as
-    // delivered that no transport had sent, and the outbox row was deleted. `Notifiers` is what
-    // keeps that from ever being asked, and this is the backstop underneath it.
+    // an `Ok` would delete an entry that no transport has sent. `Notifiers` never asks it; this is
+    // the backstop underneath.
     let notifier = WebhookNotifier::new(WebhookConfig::default()).unwrap();
     let delivery = openadr::vtn::notify::Delivery {
         subscription_id: None,

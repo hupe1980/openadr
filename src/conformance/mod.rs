@@ -1,50 +1,41 @@
 //! A black-box conformance suite for **any** OpenADR 3 (1.1.0) VTN.
 //!
-//! Every other test in this crate proves that this implementation agrees with itself. Two systems
-//! can each be perfectly self-consistent and refuse to talk to each other, so self-agreement is not
-//! interoperability — it is the thing people mistake for it. This module is the measurement.
-//!
-//! It speaks nothing but HTTP. Point it at a base URL and hand it credentials and it will run
-//! against the Alliance's reference VTN, against another Rust one, or against something written
-//! this afternoon in Go, exactly as it runs against this one. The suite builds with the `conformance` feature alone.
+//! It speaks nothing but HTTP. Given a base URL and credentials it runs against any VTN, whoever
+//! wrote it and in whatever language. The `conformance` feature alone is enough to build it.
 //!
 //! ## What a result means
 //!
-//! Three outcomes, and the third is the one that makes the other two worth reading:
+//! * **Passed**: the VTN did what the cited clause says.
+//! * **Failed**: it did something else. The message says what was expected and what arrived.
+//! * **Skipped**: the check could not be run, for want of a credential for example. A skip is not a
+//!   pass, and the report never adds the two together.
+//! * **Not applicable**: the clause is about an option this VTN does not offer, such as MQTT.
 //!
-//! * **Passed** — the VTN did what the cited clause requires.
-//! * **Failed** — it did something else. The message says what was expected and what arrived.
-//! * **Skipped** — the check could not be *run*, and says why. A VTN with no broker skips the MQTT
-//!   topic checks; a suite without VEN credentials skips every privacy check.
+//! Every check cites the sentence it tests in [`Check::clause`]: a failure has to be arguable. A
+//! check without a sentence in an OpenADR document is a [`Severity::Extension`].
 //!
-//! A skip is not a pass, and the report never adds them together. A suite that quietly counts
-//! everything it could not attempt as success is how "166 of 168" becomes a number nobody can act
-//! on.
+//! ## It writes, and changes nothing it did not create
 //!
-//! ## Every check cites a clause
-//!
-//! [`Check::clause`] names the sentence being tested — `[Def §Object Privacy]`, `[API events]`,
-//! `[UG §7.3]`. That is not decoration. A failing check has to be arguable, and an argument about
-//! conformance is an argument about a specific sentence; a check that cannot name one is a check
-//! asserting this implementation's opinion, and those are marked [`Severity::Extension`] instead.
-//!
-//! ## It writes
-//!
-//! Conformance cannot be observed from reads alone — half the interesting behaviour is what a VTN
-//! does with a `POST`. The suite creates programmes, events, VENs and reports under names prefixed
-//! with [`RUN_PREFIX`] and deletes them afterwards, including on failure. **Do not run it against a
-//! VTN whose data matters**, and see [`Runner::cleanup`] for what "afterwards" means when a check
-//! panics or the network drops.
+//! Half the interesting behaviour is what a VTN does with a `POST`, so the suite creates objects
+//! under names prefixed with [`RUN_PREFIX`] and deletes them afterwards, whether or not a check
+//! failed. It never sends a `PUT` or `DELETE` to an object that was there before, and events that
+//! no VEN needs to see are aimed at a target nobody holds; the others are long over. [`Runner::stop`] ends a run early with
+//! the same cleanup; what could not be deleted is named in [`Report::left_behind`].
 
 use std::fmt;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
-use crate::client::{BusinessLogic, Client, ClientError, VirtualEndNode};
+use crate::client::{BusinessLogic, Client, ClientError};
 
+mod checks;
 mod report;
-mod suite;
+mod run;
 
+pub use checks::checks;
 pub use report::RunMeta;
-pub use suite::checks;
 
 /// Prefix for every object the suite creates, so a run is identifiable and cleanable.
 pub const RUN_PREFIX: &str = "oadr-conformance-";
@@ -78,6 +69,9 @@ pub enum Needs {
     BusinessLogic,
     /// Business logic *and* a VEN, because the check is about the boundary between them.
     BothRoles,
+    /// Business logic and two VENs of different clients: only a VEN can create a report, so only a
+    /// second one can own a report the first must not see.
+    TwoVens,
     /// Nothing: the endpoint is unauthenticated.
     Nothing,
 }
@@ -106,6 +100,8 @@ pub enum Outcome {
     Failed(String),
     /// The check could not be attempted, and this is why.
     Skipped(String),
+    /// The clause is about something optional that this VTN does not offer.
+    NotApplicable(String),
 }
 
 impl Outcome {
@@ -120,6 +116,26 @@ impl Outcome {
     /// Whether this was not attempted.
     pub fn is_skipped(&self) -> bool {
         matches!(self, Outcome::Skipped(_))
+    }
+    /// Whether the clause does not apply to this VTN.
+    pub fn is_not_applicable(&self) -> bool {
+        matches!(self, Outcome::NotApplicable(_))
+    }
+    /// The word for it in JSON.
+    fn name(&self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed(_) => "failed",
+            Outcome::Skipped(_) => "skipped",
+            Outcome::NotApplicable(_) => "notApplicable",
+        }
+    }
+    /// Why it is not a pass.
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Outcome::Passed => None,
+            Outcome::Failed(m) | Outcome::Skipped(m) | Outcome::NotApplicable(m) => Some(m),
+        }
     }
 }
 
@@ -139,6 +155,8 @@ pub struct Report {
     pub target: String,
     /// One entry per check, in the order they ran.
     pub findings: Vec<Finding>,
+    /// Objects the run created and could not delete, as `collection/id`.
+    pub left_behind: Vec<String>,
 }
 
 impl Report {
@@ -154,6 +172,7 @@ impl Report {
                 Outcome::Passed => counts.0 += 1,
                 Outcome::Failed(_) => counts.1 += 1,
                 Outcome::Skipped(_) => counts.2 += 1,
+                Outcome::NotApplicable(_) => {}
             }
         }
         counts
@@ -169,20 +188,14 @@ impl Report {
         serde_json::json!({
             "target": self.target,
             "conformant": self.is_conformant(),
+            "leftBehind": self.left_behind,
             "findings": self.findings.iter().map(|f| serde_json::json!({
                 "id": f.check.id,
                 "clause": f.check.clause,
                 "title": f.check.title,
                 "severity": f.check.severity.to_string(),
-                "outcome": match &f.outcome {
-                    Outcome::Passed => "passed",
-                    Outcome::Failed(_) => "failed",
-                    Outcome::Skipped(_) => "skipped",
-                },
-                "detail": match &f.outcome {
-                    Outcome::Passed => None,
-                    Outcome::Failed(m) | Outcome::Skipped(m) => Some(m.clone()),
-                },
+                "outcome": f.outcome.name(),
+                "detail": f.outcome.reason(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -197,16 +210,15 @@ impl fmt::Display for Report {
                 Outcome::Passed => "pass",
                 Outcome::Failed(_) => "FAIL",
                 Outcome::Skipped(_) => "skip",
+                Outcome::NotApplicable(_) => "n/a ",
             };
             writeln!(
                 f,
-                "{mark}  {:<38} {}  {}",
+                "{mark}  {:<46}  {}  {}",
                 finding.check.id, finding.check.clause, finding.check.title
             )?;
-            match &finding.outcome {
-                Outcome::Failed(message) => writeln!(f, "      → {message}")?,
-                Outcome::Skipped(message) => writeln!(f, "      ~ {message}")?,
-                Outcome::Passed => {}
+            if let Some(reason) = finding.outcome.reason() {
+                writeln!(f, "      {reason}")?;
             }
         }
         writeln!(f)?;
@@ -225,21 +237,10 @@ impl fmt::Display for Report {
             )?;
         }
         writeln!(f)?;
-        let (passed, failed, _) = self.tally(Severity::Required);
-        if passed + failed == 0 {
-            writeln!(
-                f,
-                "Nothing was measured: no required check could be attempted."
-            )
-        } else if self.is_conformant() {
-            writeln!(f, "No required check failed.")
-        } else {
-            writeln!(
-                f,
-                "NOT CONFORMANT: {} required check(s) failed.",
-                self.tally(Severity::Required).1
-            )
+        for path in &self.left_behind {
+            writeln!(f, "left behind: {path} could not be deleted")?;
         }
+        writeln!(f, "{}", self.headline())
     }
 }
 
@@ -261,6 +262,11 @@ pub struct Target {
     /// here" `[Def §VEN Created Object Privacy]`. Without it the checks that need business logic to
     /// grant this VEN a target skip.
     pub ven_client_id: Option<String>,
+    /// A credential of a second VEN, with another `clientID`.
+    ///
+    /// Optional: without it the checks on who may see and change a report skip, because business
+    /// logic cannot create one.
+    pub other_ven: Option<Credential>,
 }
 
 /// A credential, in whichever of the two shapes a deployment has.
@@ -298,6 +304,7 @@ impl Target {
             business_logic: None,
             ven: None,
             ven_client_id: None,
+            other_ven: None,
         }
     }
 
@@ -313,15 +320,31 @@ impl Target {
         self.ven_client_id = Some(client_id.into());
         self
     }
+
+    /// Set the credential of a second VEN.
+    pub fn with_other_ven(mut self, credential: Credential) -> Self {
+        self.other_ven = Some(credential);
+        self
+    }
 }
 
 /// Runs the suite against one VTN.
 pub struct Runner {
     target: Target,
+    // One client type for every credential: a check has to send what a role may not.
     bl: Option<Client<BusinessLogic>>,
-    ven: Option<Client<VirtualEndNode>>,
-    /// Everything created during the run, newest first, so cleanup unwinds in dependency order.
-    litter: std::sync::Mutex<Vec<(&'static str, String)>>,
+    ven: Option<Client<BusinessLogic>>,
+    other_ven: Option<Client<BusinessLogic>>,
+    anonymous: Client<BusinessLogic>,
+    /// Names everything this run creates.
+    tag: String,
+    sequence: AtomicU32,
+    /// `collection/id` of everything created, oldest first.
+    litter: Mutex<Vec<String>>,
+    /// A write may have created something whose id never arrived.
+    lost_answer: AtomicBool,
+    stopped: AtomicBool,
+    own_ven: Mutex<Option<run::OwnVen>>,
 }
 
 impl fmt::Debug for Runner {
@@ -335,120 +358,95 @@ impl fmt::Debug for Runner {
 impl Runner {
     /// Build a runner. Fails only if the base URL cannot be parsed.
     pub fn new(target: Target) -> Result<Self, ClientError> {
-        let bl = target
-            .business_logic
-            .as_ref()
-            .map(|c| build::<BusinessLogic>(&target.base_url, c))
-            .transpose()?;
-        let ven = target
-            .ven
-            .as_ref()
-            .map(|c| build::<VirtualEndNode>(&target.base_url, c))
-            .transpose()?;
+        let client = |credential: &Option<Credential>| {
+            credential
+                .as_ref()
+                .map(|c| build(&target.base_url, c))
+                .transpose()
+        };
+        let since_1970 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         Ok(Self {
+            bl: client(&target.business_logic)?,
+            ven: client(&target.ven)?,
+            other_ven: client(&target.other_ven)?,
+            anonymous: Client::builder(&target.base_url)?.build()?,
+            tag: format!("{:x}-{:x}", since_1970.as_micros(), std::process::id()),
+            sequence: AtomicU32::new(0),
+            litter: Mutex::default(),
+            lost_answer: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            own_ven: Mutex::default(),
             target,
-            bl,
-            ven,
-            litter: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    /// A client with no credentials, for the endpoints that must work without them.
-    fn anonymous(&self) -> Result<Client<BusinessLogic>, ClientError> {
-        Client::<BusinessLogic>::builder(&self.target.base_url)?.build()
-    }
-
-    /// Run everything, then clean up.
+    /// Run everything, then delete what the run created.
     ///
-    /// Cleanup runs whether or not checks failed, because a suite that leaves a VTN full of
-    /// `oadr-conformance-*` programmes after one bad run is a suite nobody runs twice.
+    /// Keep polling the future until it is done, also after [`Runner::stop`]: dropping it drops
+    /// the cleanup.
     pub async fn run(&self) -> Report {
         let mut report = Report {
             target: self.target.base_url.clone(),
-            findings: Vec::new(),
+            ..Report::default()
         };
         for check in checks() {
             let outcome = match self.precondition(check) {
                 Some(reason) => Outcome::Skipped(reason),
-                None => suite::run_one(self, check).await,
+                None => checks::run_one(self, check).await,
             };
             report.findings.push(Finding {
                 check: *check,
                 outcome,
             });
         }
-        self.cleanup().await;
+        report.left_behind = self.cleanup().await;
         report
+    }
+
+    /// End the run after the request in flight. The remaining checks are skipped and
+    /// [`Runner::run`] still deletes what it created.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// `collection/id` of everything created and not yet deleted.
+    pub fn created(&self) -> Vec<String> {
+        self.litter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Why a check cannot run, if it cannot.
     fn precondition(&self, check: &Check) -> Option<String> {
+        let bl = self
+            .bl
+            .is_none()
+            .then_some("no business-logic credential was supplied");
+        let ven = || match (&self.ven, &self.target.ven_client_id) {
+            (None, _) => Some("no VEN credential was supplied"),
+            (_, None) => Some("the VEN's clientID was not supplied"),
+            _ => None,
+        };
+        let other = || {
+            self.other_ven
+                .is_none()
+                .then_some("no credential for a second VEN was supplied")
+        };
         match check.needs {
             Needs::Nothing => None,
-            Needs::BusinessLogic if self.bl.is_none() => {
-                Some("no business-logic credential was supplied".into())
-            }
-            Needs::BothRoles if self.bl.is_none() => {
-                Some("no business-logic credential was supplied".into())
-            }
-            Needs::BothRoles if self.ven.is_none() => Some("no VEN credential was supplied".into()),
-            Needs::BothRoles if self.target.ven_client_id.is_none() => {
-                Some("the VEN's clientID was not supplied".into())
-            }
-            _ => None,
+            Needs::BusinessLogic => bl,
+            Needs::BothRoles => bl.or_else(ven),
+            Needs::TwoVens => bl.or_else(ven).or_else(other),
         }
-    }
-
-    /// Delete everything the run created, newest first.
-    ///
-    /// Best effort, and deliberately quiet: a VTN that refuses a delete has already failed a check
-    /// that says so, and a second complaint here would only bury it. Objects that go by cascade are
-    /// gone before their own delete is attempted, and a `404` there is success.
-    pub async fn cleanup(&self) {
-        let litter = {
-            let mut guard = self.litter.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        let Some(bl) = &self.bl else { return };
-        for (collection, id) in litter.into_iter().rev() {
-            let _ = bl
-                .exchange(
-                    "DELETE",
-                    &format!("{collection}/{id}"),
-                    &crate::client::Query::new(),
-                    None,
-                    &[],
-                )
-                .await;
-        }
-    }
-
-    /// Remember an object for cleanup.
-    fn track(&self, collection: &'static str, id: impl Into<String>) {
-        self.litter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((collection, id.into()));
-    }
-
-    fn business_logic(&self) -> &Client<BusinessLogic> {
-        self.bl
-            .as_ref()
-            .expect("the precondition check guarantees a business-logic client")
-    }
-
-    fn virtual_end_node(&self) -> &Client<VirtualEndNode> {
-        self.ven
-            .as_ref()
-            .expect("the precondition check guarantees a VEN client")
+        .map(str::to_string)
     }
 }
 
-fn build<R: crate::client::Role>(
-    base_url: &str,
-    credential: &Credential,
-) -> Result<Client<R>, ClientError> {
-    let builder = Client::<R>::builder(base_url)?;
+fn build(base_url: &str, credential: &Credential) -> Result<Client<BusinessLogic>, ClientError> {
+    let builder = Client::builder(base_url)?;
     match credential {
         Credential::Token(token) => builder.bearer_token(token),
         Credential::ClientCredentials { id, secret } => {
@@ -489,13 +487,18 @@ mod tests {
                     Outcome::Skipped("no broker".into()),
                 ),
             ],
+            left_behind: Vec::new(),
         };
         assert_eq!(report.tally(Severity::Required), (1, 0, 1));
         assert!(
             report.is_conformant(),
             "a skip is not a failure either — it is an absence of evidence"
         );
-        assert!(report.to_string().contains("skip"));
+        assert!(
+            report
+                .to_string()
+                .contains("No required check failed. 1 of 2 was not attempted.")
+        );
     }
 
     #[test]
@@ -510,6 +513,7 @@ mod tests {
                     Outcome::Failed("no ETag".into()),
                 ),
             ],
+            left_behind: Vec::new(),
         };
         assert!(
             report.is_conformant(),
@@ -556,9 +560,11 @@ mod tests {
                 Severity::Required,
                 Outcome::Failed("expected 201".into()),
             )],
+            left_behind: vec!["programs/prg-1".into()],
         };
         let json = report.to_json();
         assert_eq!(json["conformant"], false);
+        assert_eq!(json["leftBehind"][0], "programs/prg-1");
         assert_eq!(json["findings"][0]["outcome"], "failed");
         assert_eq!(json["findings"][0]["detail"], "expected 201");
     }

@@ -1,66 +1,135 @@
 //! The socket half: one task owns the connection, everybody else owns a channel.
 //!
-//! ## Why this is not a third-party client
-//!
-//! Two of this crate's requirements are unusual, and both were fought for against a library that
-//! did not offer them:
-//!
-//! * **A publish completes on `PUBACK`, not on a queue insert** (D-057). The outbox's guarantee is
-//!   that an entry is removed when the broker has it; a client whose `publish()` resolves on a
-//!   write to an in-process channel turns that into a guarantee about a channel.
-//! * **Many publishes are outstanding at once** (D-133). The dispatcher's `concurrency` exists to
-//!   stop one slow endpoint serialising a batch, and a transport that correlates by "the last
-//!   identifier the event loop mentioned" has to hold a lock across the whole round trip to know
-//!   whose acknowledgement it saw.
-//!
-//! So the caller allocates the identifier *before* the packet is written and registers a
-//! [`oneshot`] under it. Correlation is a map lookup: no lock across the round trip, and as many
-//! publishes outstanding as the dispatcher allows.
-//!
-//! ## Reconnection
-//!
-//! The writer task reconnects with capped backoff and — the part that matters — **subscribes on
-//! every connect, and treats a refused subscription as a failed session**. A client that connects
-//! with `cleanSession = 0` and trusts `session_present` `[MQTT 3.1.1 §3.2.2.2]` stays deaf when the
-//! subscription was refused the first time: a broker whose authorization source is still starting
-//! answers `0x80`, and no session it restores holds the subscription. Either way the client stops
-//! receiving anything, for ever, with no error at either end. That is the failure per-VEN topics
-//! exist to prevent, arriving through the transport instead. Re-sending an existing subscription
-//! replaces it without interrupting delivery `[MQTT 3.1.1 §3.8.4]`, so subscribing every time costs
-//! one packet.
+//! * **A publish completes on `PUBACK`**, not on a queue insert (D-057), and many may be
+//!   outstanding at once (D-133): the caller allocates the packet identifier and registers a
+//!   channel under it before anything is written.
+//! * **A message is acknowledged by whoever handled it**, through its [`Receipt`]. One that is
+//!   dropped instead stays with the broker, which sends it again on the next connection.
+//! * **Every wait has a deadline.** Connecting, writing, and the answers to `PINGREQ` and
+//!   `SUBSCRIBE` each end the session after [`ConnectionConfig::ack_timeout`].
+//! * **Credentials are asked for on every connect** ([`BrokerCredentials`]), because an access
+//!   token does not outlive the connection it opened.
+//! * **Subscriptions are sent on every connect**, whatever `session_present` says, and a refused
+//!   one ends the session (D-172). Re-sending costs one packet `[MQTT 3.1.1 §3.8.4]`; trusting a
+//!   restored session that never held the subscription costs every message.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, Interval};
 
 use super::codec::{self, ConnAck, Connect, Packet, Publish, QoS};
 use super::{BrokerAddress, MqttError};
+use crate::pace::{Backoff, seed_from};
 
 /// What the connection reports upwards.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Incoming {
     /// A message arrived.
-    ///
-    /// The payload is here because this is an MQTT client and a client that drops payloads is not
-    /// one. **Object privacy is not enforced by withholding it**: the bytes are in memory the
-    /// moment the packet is decoded, so a transport that hid the field would be making a claim
-    /// about a struct rather than about a process. The guarantee lives where it is actually kept —
-    /// `ven::push` never reads this field and never logs it, so a notification remains a hint to
-    /// re-read and a broker can cost a VEN latency but never correctness (D-083).
     Message {
         /// The topic it arrived on.
         topic: String,
         /// The message body.
         payload: Vec<u8>,
+        /// Acknowledges it. Call [`Receipt::acknowledge`] once the message is dealt with.
+        receipt: Receipt,
     },
     /// The connection was established. `session_present` says whether the broker restored state.
     Connected(ConnAck),
+    /// The broker granted every subscription. A message published before this may have been missed.
+    Subscribed,
     /// The connection dropped and will be retried.
     Disconnected(String),
+}
+
+/// The right to acknowledge one message.
+///
+/// Dropping it leaves a QoS 1 message unacknowledged: the broker delivers it again on the next
+/// connection. A QoS 0 message has nothing to acknowledge.
+#[derive(Debug)]
+#[must_use = "a message that is not acknowledged is delivered again"]
+pub struct Receipt(Option<(u16, mpsc::UnboundedSender<u16>)>);
+
+impl Receipt {
+    /// Tell the broker the message has been dealt with.
+    ///
+    /// Has no effect once the connection it arrived on is gone; the broker then sends it again.
+    pub fn acknowledge(self) {
+        if let Some((id, acks)) = self.0 {
+            let _ = acks.send(id);
+        }
+    }
+}
+
+/// A username and password for one connection. `Debug` does not print the password.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Login {
+    /// The username, when the broker wants one.
+    pub username: Option<String>,
+    /// The password, which is where OpenADR puts the access token `[Def §Notifier Constants]`.
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// What [`BrokerCredentials::per_connect`] returns.
+pub type LoginFuture = Pin<Box<dyn Future<Output = Result<Login, MqttError>> + Send>>;
+
+/// Where a connection's username and password come from.
+#[derive(Clone)]
+pub enum BrokerCredentials {
+    /// The same every time.
+    Fixed(Login),
+    /// Asked for before every connect. The argument is `true` when the broker refused the last
+    /// login, so a cached token can be thrown away.
+    PerConnect(Arc<dyn Fn(bool) -> LoginFuture + Send + Sync>),
+}
+
+impl Default for BrokerCredentials {
+    fn default() -> Self {
+        Self::Fixed(Login::default())
+    }
+}
+
+impl std::fmt::Debug for BrokerCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(login) => f.debug_tuple("Fixed").field(login).finish(),
+            Self::PerConnect(_) => f.write_str("PerConnect(..)"),
+        }
+    }
+}
+
+impl BrokerCredentials {
+    /// Credentials fetched before every connect.
+    pub fn per_connect<F, Fut>(fetch: F) -> Self
+    where
+        F: Fn(bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Login, MqttError>> + Send + 'static,
+    {
+        Self::PerConnect(Arc::new(move |refused| Box::pin(fetch(refused))))
+    }
+
+    async fn login(&self, refused: bool) -> Result<Login, MqttError> {
+        match self {
+            Self::Fixed(login) => Ok(login.clone()),
+            Self::PerConnect(fetch) => fetch(refused).await,
+        }
+    }
 }
 
 /// How a connection behaves.
@@ -68,15 +137,17 @@ pub enum Incoming {
 pub struct ConnectionConfig {
     /// Client identifier. Must be unique per connection to a broker.
     pub client_id: String,
-    /// Username, when the broker authenticates.
-    pub username: Option<String>,
-    /// Password — where OpenADR puts the access token `[Def §Notifier Constants]`.
-    pub password: Option<String>,
-    /// Keep-alive interval. A `PINGREQ` goes out after this long without a write.
+    /// The username and password, or where to get them.
+    pub credentials: BrokerCredentials,
+    /// CA certificates to trust besides the platform's.
+    pub trusted_roots: Vec<CertificateDer<'static>>,
+    /// How often a `PINGREQ` goes out. Zero switches it off `[MQTT 3.1.1 §3.1.2.10]`, and with it
+    /// the only way to notice a broker that has gone without closing.
     pub keep_alive: Duration,
     /// Longest pause between reconnection attempts.
     pub max_backoff: Duration,
-    /// How long to wait for a `PUBACK` or `SUBACK`.
+    /// How long any one step may take: connecting, a write, or the broker's answer to a
+    /// `CONNECT`, `SUBSCRIBE` or `PINGREQ`.
     pub ack_timeout: Duration,
 }
 
@@ -84,8 +155,8 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             client_id: String::new(),
-            username: None,
-            password: None,
+            credentials: BrokerCredentials::default(),
+            trusted_roots: Vec::new(),
             keep_alive: Duration::from_secs(30),
             max_backoff: Duration::from_secs(30),
             ack_timeout: Duration::from_secs(15),
@@ -93,21 +164,10 @@ impl Default for ConnectionConfig {
     }
 }
 
-/// A request from a caller to the connection task.
-///
-/// Both carry an identifier allocated by [`Connection::allocate_id`]. One allocator for both is
-/// not tidiness: MQTT has a single identifier space per connection, and a `SUBSCRIBE` that reuses a
-/// number an unacknowledged `PUBLISH` is still holding makes the next `PUBACK` ambiguous.
-enum Command {
-    Publish {
-        publish: Publish,
-        done: oneshot::Sender<Result<(), MqttError>>,
-    },
-    Subscribe {
-        packet_id: u16,
-        filters: Vec<(String, QoS)>,
-        done: oneshot::Sender<Result<Vec<u8>, MqttError>>,
-    },
+/// A publish on its way to the connection task.
+struct Command {
+    publish: Publish,
+    done: oneshot::Sender<Result<(), MqttError>>,
 }
 
 /// A live MQTT connection.
@@ -128,36 +188,37 @@ impl Drop for Connection {
     }
 }
 
+/// The packet identifier of the connection's own `SUBSCRIBE`. [`Connection::publish`] skips it.
+const SUBSCRIBE_ID: u16 = u16::MAX;
+
 impl Connection {
     /// Open a connection and start its task.
     ///
-    /// Returns as soon as the task is spawned. A broker that is not up yet delays deliveries
-    /// rather than refusing to start the VTN, which is what lets a site controller boot in any
-    /// order.
-    ///
-    /// `subscriptions` are re-sent on every connect where the broker did not restore the session.
+    /// Returns at once: a broker that is not up yet delays messages, so a site can boot in any
+    /// order. `subscriptions` are sent on every connect.
     pub fn open(
         address: BrokerAddress,
         config: ConnectionConfig,
         subscriptions: Vec<(String, QoS)>,
         events: mpsc::Sender<Incoming>,
     ) -> Arc<Self> {
-        let (commands, rx) = mpsc::channel(256);
+        let (commands, queue) = mpsc::channel(256);
         let connected = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(run(
-            address.clone(),
+        let task = Task {
+            address: address.clone(),
             config,
             subscriptions,
-            rx,
+            commands: queue,
             events,
-            connected.clone(),
-        ));
+            pending: BTreeMap::new(),
+            connected: connected.clone(),
+        };
         Arc::new(Self {
             commands,
-            // Identifiers start at 1: zero is not a valid MQTT packet identifier.
+            // Zero is not a valid packet identifier.
             next_id: AtomicU16::new(1),
             connected,
-            task,
+            task: tokio::spawn(task.run()),
             address,
         })
     }
@@ -172,11 +233,10 @@ impl Connection {
         &self.address
     }
 
-    /// Allocate the next packet identifier, skipping zero on wrap.
     fn allocate_id(&self) -> u16 {
         loop {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
+            if id != 0 && id != SUBSCRIBE_ID {
                 return id;
             }
         }
@@ -184,9 +244,9 @@ impl Connection {
 
     /// Publish, resolving when the broker has acknowledged it.
     ///
-    /// For [`QoS::AtMostOnce`] there is nothing to acknowledge and this resolves when the bytes
-    /// reach the socket — which is what that quality of service means and what a deployment
-    /// choosing it has decided.
+    /// For [`QoS::AtMostOnce`] this resolves when the bytes reach the socket. While the broker is
+    /// away the publish waits. Dropping the future, as a timeout does, withdraws a publish that
+    /// has not been written yet.
     pub async fn publish(
         &self,
         topic: &str,
@@ -194,329 +254,305 @@ impl Connection {
         qos: QoS,
         retain: bool,
     ) -> Result<(), MqttError> {
-        let packet_id = match qos {
-            QoS::AtMostOnce => None,
-            QoS::AtLeastOnce => Some(self.allocate_id()),
-        };
         let publish = Publish {
             topic: topic.to_string(),
             qos,
             retain,
             dup: false,
-            packet_id,
+            packet_id: match qos {
+                QoS::AtMostOnce => None,
+                QoS::AtLeastOnce => Some(self.allocate_id()),
+            },
             payload,
         };
-
+        let stopped = || MqttError::Disconnected("the connection task has stopped".into());
         let (done, wait) = oneshot::channel();
         self.commands
-            .send(Command::Publish { publish, done })
+            .send(Command { publish, done })
             .await
-            .map_err(|_| MqttError::Disconnected("the connection task has stopped".into()))?;
-        wait.await.map_err(|_| {
-            MqttError::Disconnected("the connection task dropped the publish".into())
-        })?
-    }
-
-    /// Subscribe, resolving when the broker has answered.
-    ///
-    /// The granted codes are returned so a caller can tell a refusal (`0x80`) from a grant — a
-    /// broker that refuses a topic and a broker that grants it both leave the connection up, and
-    /// only one of them will ever deliver anything.
-    pub async fn subscribe(&self, filters: Vec<(String, QoS)>) -> Result<Vec<u8>, MqttError> {
-        let (done, wait) = oneshot::channel();
-        self.commands
-            .send(Command::Subscribe {
-                packet_id: self.allocate_id(),
-                filters,
-                done,
-            })
-            .await
-            .map_err(|_| MqttError::Disconnected("the connection task has stopped".into()))?;
-        wait.await.map_err(|_| {
-            MqttError::Disconnected("the connection task dropped the subscribe".into())
-        })?
+            .map_err(|_| stopped())?;
+        wait.await.map_err(|_| stopped())?
     }
 }
 
-/// Either half of a connected socket, boxed so TCP and TLS share one code path.
+/// Either kind of connected socket, boxed so TCP and TLS share one code path.
 pub(crate) type Stream = Box<dyn Duplex>;
 
-/// What the read and write halves need. A trait rather than an enum so that adding WebSocket
-/// transport later is a new implementor rather than a new arm in six matches.
+/// What the read and write halves need.
 pub trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
 
-/// State shared between one connection attempt's reader and writer.
-#[derive(Default)]
-struct Pending {
-    publishes: BTreeMap<u16, oneshot::Sender<Result<(), MqttError>>>,
-    subscribes: BTreeMap<u16, oneshot::Sender<Result<Vec<u8>, MqttError>>>,
+/// Room for the next message in the consumer's channel.
+enum Room {
+    /// The consumer is behind. Nothing is read from the broker until it catches up.
+    None,
+    Reserved(mpsc::OwnedPermit<Incoming>),
+    /// Nobody listens. Messages are read and dropped, unacknowledged.
+    Closed,
 }
 
-impl Pending {
-    /// Fail everything outstanding. Called on every disconnect, so a caller waiting on an
-    /// acknowledgement that can no longer arrive is told rather than left to its timeout — which
-    /// is the difference between a dispatcher retrying in a second and one retrying in fifteen.
-    fn fail_all(&mut self, why: &str) {
-        for (_, tx) in core::mem::take(&mut self.publishes) {
-            let _ = tx.send(Err(MqttError::Disconnected(why.to_string())));
-        }
-        for (_, tx) in core::mem::take(&mut self.subscribes) {
-            let _ = tx.send(Err(MqttError::Disconnected(why.to_string())));
-        }
-    }
-}
-
-async fn run(
+struct Task {
     address: BrokerAddress,
     config: ConnectionConfig,
     subscriptions: Vec<(String, QoS)>,
-    mut commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Incoming>,
+    pending: BTreeMap<u16, oneshot::Sender<Result<(), MqttError>>>,
     connected: Arc<AtomicBool>,
-) {
-    let mut backoff = Duration::from_millis(250);
-    let pending: Arc<Mutex<Pending>> = Arc::default();
-
-    loop {
-        match session(
-            &address,
-            &config,
-            &subscriptions,
-            &mut commands,
-            &events,
-            &pending,
-            &connected,
-        )
-        .await
-        {
-            Ok(()) => {
-                // The command channel closed: every handle is gone and there is nothing to serve.
-                return;
-            }
-            Err(e) => {
-                connected.store(false, Ordering::Relaxed);
-                pending.lock().await.fail_all(&e.to_string());
-                let _ = events.send(Incoming::Disconnected(e.to_string())).await;
-                tracing::warn!(error = %e, broker = %address, "MQTT connection lost; reconnecting");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(config.max_backoff);
-            }
-        }
-    }
 }
 
-/// One connection attempt, from `CONNECT` to the socket dying.
-async fn session(
-    address: &BrokerAddress,
-    config: &ConnectionConfig,
-    subscriptions: &[(String, QoS)],
-    commands: &mut mpsc::Receiver<Command>,
-    events: &mpsc::Sender<Incoming>,
-    pending: &Arc<Mutex<Pending>>,
-    connected: &Arc<AtomicBool>,
-) -> Result<(), MqttError> {
-    let mut stream = address.connect().await?;
+impl Task {
+    async fn run(mut self) {
+        let mut backoff = Backoff::new(
+            Duration::from_millis(250),
+            self.config.max_backoff,
+            seed_from(&self.config.client_id),
+        );
+        let mut refused = false;
+        loop {
+            let started = Instant::now();
+            let Err(e) = self.session(refused).await else {
+                // Every handle is gone.
+                return;
+            };
+            self.connected.store(false, Ordering::Relaxed);
+            // Told now rather than left to a timeout: the acknowledgement can no longer arrive.
+            for (_, done) in core::mem::take(&mut self.pending) {
+                let _ = done.send(Err(MqttError::Disconnected(e.to_string())));
+            }
+            refused = matches!(e, MqttError::Refused(..));
+            backoff.after(started.elapsed());
+            tracing::warn!(error = %e, broker = %self.address, "MQTT connection lost; reconnecting");
+            let _ = self
+                .events
+                .send(Incoming::Disconnected(e.to_string()))
+                .await;
+            tokio::time::sleep(backoff.next()).await;
+        }
+    }
 
-    stream
-        .write_all(&codec::encode_connect(&Connect {
-            client_id: config.client_id.clone(),
-            keep_alive_secs: config.keep_alive.as_secs().clamp(1, u64::from(u16::MAX)) as u16,
-            // Never clean. The broker holding QoS 1 state across a blip is what the publisher's
-            // acknowledgements and the subscriber's missed messages both depend on — and where it
-            // does not hold it, `session_present` says so and the subscriptions are re-sent.
+    /// One connection, from `CONNECT` to the socket dying. `Ok` when every handle is gone.
+    async fn session(&mut self, refused: bool) -> Result<(), MqttError> {
+        let patience = self.config.ack_timeout;
+        let login = self.config.credentials.login(refused).await?;
+        let mut stream = within(
+            patience,
+            "accept a connection",
+            self.address.connect(&self.config.trusted_roots),
+        )
+        .await?;
+        let keep_alive = self.config.keep_alive;
+        let connect = codec::encode_connect(&Connect {
+            client_id: self.config.client_id.clone(),
+            // Rounded up: a sub-second interval must not become zero, which means "never".
+            keep_alive_secs: u16::try_from(keep_alive.as_millis().div_ceil(1_000))
+                .unwrap_or(u16::MAX),
+            // Never clean: the broker keeps QoS 1 messages across a blip.
             clean_session: false,
-            username: config.username.clone(),
-            password: config.password.clone(),
-        }))
-        .await
-        .map_err(|e| MqttError::Disconnected(e.to_string()))?;
+            username: login.username,
+            password: login.password,
+        });
+        write(&mut stream, &connect, patience).await?;
 
-    let mut buf = Vec::with_capacity(4096);
-    let ack = match read_packet(&mut stream, &mut buf, config.ack_timeout).await? {
-        Some(Packet::ConnAck(ack)) => ack,
-        _ => {
+        let mut buf = Vec::with_capacity(4096);
+        let answer = within(
+            patience,
+            "answer CONNECT",
+            read_packet(&mut stream, &mut buf),
+        )
+        .await?;
+        let Some(Packet::ConnAck(ack)) = answer else {
             return Err(MqttError::Disconnected(
                 "the broker did not answer CONNECT with a CONNACK".into(),
             ));
+        };
+        if !ack.is_accepted() {
+            // Retried all the same: an expired token is refused now and replaced on the next try
+            // (D-102).
+            return Err(MqttError::Refused(ack.code, ack.reason()));
         }
-    };
-    if !ack.is_accepted() {
-        // A refusal is not a transient failure, but returning early still retries — deliberately:
-        // a token that expired is refused now and accepted after the operator renews it, and a VTN
-        // that gave up would need a restart to notice. The log names the reason so the operator is
-        // not reading `NotAuthorized` with nothing to attach it to (D-102).
-        return Err(MqttError::Refused(ack.code, ack.reason()));
-    }
-    connected.store(true, Ordering::Relaxed);
-    let _ = events.send(Incoming::Connected(ack)).await;
+        let session_present = ack.session_present;
+        let _ = self.events.send(Incoming::Connected(ack)).await;
 
-    // Every connect, whatever `session_present` says. See the module note.
-    if !subscriptions.is_empty() {
-        // `u16::MAX` is reserved for this one packet: it is sent before any caller can reach the
-        // command channel for this session. Its `SUBACK` is checked in the loop below.
-        let packet = codec::encode_subscribe(u16::MAX, subscriptions);
+        let mut suback_by = None;
+        if !self.subscriptions.is_empty() {
+            let packet = codec::encode_subscribe(SUBSCRIBE_ID, &self.subscriptions);
+            write(&mut stream, &packet, patience).await?;
+            suback_by = Some(Instant::now() + patience);
+            tracing::debug!(
+                filters = self.subscriptions.len(),
+                session_present,
+                "subscribing"
+            );
+        }
+        self.connected.store(true, Ordering::Relaxed);
+
+        let mut ping = (!keep_alive.is_zero()).then(|| {
+            let mut ping = tokio::time::interval_at(Instant::now() + keep_alive, keep_alive);
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping
+        });
+        let mut pong_by: Option<Instant> = None;
+        let (receipts, mut acks) = mpsc::unbounded_channel();
+        let mut room = Room::None;
+
+        loop {
+            // Answers are only owed while we read.
+            let reading = !matches!(room, Room::None);
+            let deadline = [suback_by, pong_by].into_iter().flatten().min();
+            tokio::select! {
+                command = self.commands.recv() => {
+                    let Some(command) = command else {
+                        // `DISCONNECT` says this was deliberate `[MQTT 3.1.1 §3.14]`.
+                        let _ = write(&mut stream, &codec::encode_disconnect(), patience).await;
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    };
+                    self.send(command, &mut stream).await?;
+                }
+                Some(id) = acks.recv() => {
+                    write(&mut stream, &codec::encode_puback(id), patience).await?;
+                }
+                permit = self.events.clone().reserve_owned(), if !reading => {
+                    room = permit.map_or(Room::Closed, Room::Reserved);
+                    // The broker may have answered long ago, unread.
+                    let fresh = Instant::now() + patience;
+                    suback_by = suback_by.map(|_| fresh);
+                    pong_by = pong_by.map(|_| fresh);
+                }
+                packet = read_packet(&mut stream, &mut buf), if reading => {
+                    let packet = packet?;
+                    // Any packet shows the broker is alive.
+                    pong_by = None;
+                    match packet {
+                        Some(Packet::PubAck(id)) => {
+                            if let Some(done) = self.pending.remove(&id) {
+                                let _ = done.send(Ok(()));
+                            }
+                        }
+                        Some(Packet::SubAck { codes, .. }) => {
+                            suback_by = None;
+                            self.check_grants(&codes)?;
+                            let _ = self.events.send(Incoming::Subscribed).await;
+                        }
+                        Some(Packet::Publish(message)) => {
+                            let receipt = Receipt(message.packet_id.map(|id| (id, receipts.clone())));
+                            if let Room::Reserved(permit) = core::mem::replace(&mut room, Room::None) {
+                                permit.send(Incoming::Message {
+                                    topic: message.topic,
+                                    payload: message.payload,
+                                    receipt,
+                                });
+                            }
+                        }
+                        Some(Packet::ConnAck(_)) => {
+                            return Err(MqttError::Disconnected(
+                                "the broker sent a second CONNACK".into(),
+                            ));
+                        }
+                        Some(Packet::PingResp) | None => {}
+                    }
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
+                    if reading && deadline.is_some() =>
+                {
+                    return Err(MqttError::Timeout(patience));
+                }
+                () = tick(&mut ping) => {
+                    write(&mut stream, &codec::encode_pingreq(), patience).await?;
+                    pong_by.get_or_insert(Instant::now() + patience);
+                    // Publishes whose caller stopped waiting.
+                    self.pending.retain(|_, done| !done.is_closed());
+                }
+            }
+        }
+    }
+
+    /// Write one publish, unless its caller has stopped waiting.
+    async fn send(&mut self, command: Command, stream: &mut Stream) -> Result<(), MqttError> {
+        let Command { publish, done } = command;
+        if done.is_closed() {
+            return Ok(());
+        }
+        let bytes = codec::encode_publish(&publish);
+        let patience = self.config.ack_timeout;
+        match publish.packet_id {
+            // Registered before the write, so an answer always has somewhere to land.
+            Some(id) => {
+                self.pending.insert(id, done);
+                write(stream, &bytes, patience).await
+            }
+            None => {
+                let result = write(stream, &bytes, patience).await;
+                let _ = done.send(result.clone());
+                result
+            }
+        }
+    }
+
+    /// `0x80` is a refusal `[MQTT 3.1.1 §3.9.3]`. Staying connected would deliver nothing.
+    fn check_grants(&self, codes: &[u8]) -> Result<(), MqttError> {
+        let refused: Vec<&str> = self
+            .subscriptions
+            .iter()
+            .zip(codes)
+            .filter(|(_, code)| **code == 0x80)
+            .map(|((filter, _), _)| filter.as_str())
+            .collect();
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(MqttError::Disconnected(format!(
+            "the broker refused the subscription to {}",
+            refused.join(", ")
+        )))
+    }
+}
+
+/// The next keep-alive tick; never, when there is none.
+async fn tick(ping: &mut Option<Interval>) {
+    match ping {
+        Some(ping) => {
+            ping.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Bound a step, naming what the broker failed to do.
+async fn within<T>(
+    patience: Duration,
+    what: &str,
+    step: impl Future<Output = Result<T, MqttError>>,
+) -> Result<T, MqttError> {
+    tokio::time::timeout(patience, step).await.map_err(|_| {
+        MqttError::Disconnected(format!("the broker did not {what} within {patience:?}"))
+    })?
+}
+
+async fn write(stream: &mut Stream, bytes: &[u8], patience: Duration) -> Result<(), MqttError> {
+    within(patience, "take a packet", async {
         stream
-            .write_all(&packet)
+            .write_all(bytes)
             .await
-            .map_err(|e| MqttError::Disconnected(e.to_string()))?;
-        tracing::debug!(
-            filters = subscriptions.len(),
-            session_present = ack.session_present,
-            "subscribing"
-        );
-    }
-
-    let mut ping = tokio::time::interval(config.keep_alive);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await; // the first tick is immediate
-
-    loop {
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else {
-                    // Every handle is gone. Say goodbye rather than dropping the socket: a broker
-                    // that sees a TCP reset treats the session as having died and may publish the
-                    // client's will, while `DISCONNECT` says this was deliberate
-                    // `[MQTT 3.1.1 §3.14]`. Best-effort — the socket may already be gone.
-                    let _ = write(&mut stream, &codec::encode_disconnect()).await;
-                    let _ = stream.shutdown().await;
-                    return Ok(());
-                };
-                dispatch(command, &mut stream, pending).await?;
-            }
-            packet = read_packet(&mut stream, &mut buf, config.ack_timeout * 100) => {
-                match packet? {
-                    Some(Packet::PubAck(id)) => {
-                        if let Some(tx) = pending.lock().await.publishes.remove(&id) {
-                            let _ = tx.send(Ok(()));
-                        }
-                    }
-                    Some(Packet::SubAck { packet_id: u16::MAX, codes }) => {
-                        // `0x80` is a refusal `[MQTT 3.1.1 §3.9.3]`. Staying connected would
-                        // deliver nothing; ending the session retries with backoff.
-                        let refused: Vec<&str> = subscriptions
-                            .iter()
-                            .zip(&codes)
-                            .filter(|(_, code)| **code == 0x80)
-                            .map(|((filter, _), _)| filter.as_str())
-                            .collect();
-                        if !refused.is_empty() {
-                            return Err(MqttError::Disconnected(format!(
-                                "the broker refused the subscription to {}",
-                                refused.join(", ")
-                            )));
-                        }
-                    }
-                    Some(Packet::SubAck { packet_id, codes }) => {
-                        if let Some(tx) = pending.lock().await.subscribes.remove(&packet_id) {
-                            let _ = tx.send(Ok(codes));
-                        }
-                    }
-                    Some(Packet::Publish(publish)) => {
-                        if let Some(id) = publish.packet_id {
-                            stream.write_all(&codec::encode_puback(id)).await
-                                .map_err(|e| MqttError::Disconnected(e.to_string()))?;
-                        }
-                        let _ = events
-                            .send(Incoming::Message {
-                                topic: publish.topic,
-                                payload: publish.payload,
-                            })
-                            .await;
-                    }
-                    Some(Packet::ConnAck(_)) => {
-                        return Err(MqttError::Disconnected(
-                            "the broker sent a second CONNACK".into(),
-                        ));
-                    }
-                    Some(Packet::PingResp) | None => {}
-                }
-            }
-            _ = ping.tick() => {
-                stream.write_all(&codec::encode_pingreq()).await
-                    .map_err(|e| MqttError::Disconnected(e.to_string()))?;
-            }
-        }
-    }
+            .map_err(|e| MqttError::Disconnected(e.to_string()))
+    })
+    .await
 }
 
-async fn dispatch(
-    command: Command,
-    stream: &mut Stream,
-    pending: &Arc<Mutex<Pending>>,
-) -> Result<(), MqttError> {
-    match command {
-        // QoS 0 has nothing to acknowledge: the publish is complete when the bytes reach the
-        // socket, which is what that quality of service means.
-        Command::Publish { publish, done } if publish.qos == QoS::AtMostOnce => {
-            let result = write(stream, &codec::encode_publish(&publish)).await;
-            let _ = done.send(result.clone());
-            result
-        }
-        Command::Publish { publish, done } => {
-            let id = publish
-                .packet_id
-                .expect("a QoS 1 publish carries an identifier");
-            let bytes = codec::encode_publish(&publish);
-            // Registered *before* the write, so a broker fast enough to acknowledge while the
-            // write is still in the kernel has somewhere to land its answer. The previous
-            // transport's whole two-phase protocol existed because it could not do this.
-            pending.lock().await.publishes.insert(id, done);
-            if let Err(e) = write(stream, &bytes).await {
-                if let Some(tx) = pending.lock().await.publishes.remove(&id) {
-                    let _ = tx.send(Err(e.clone()));
-                }
-                return Err(e);
-            }
-            Ok(())
-        }
-        Command::Subscribe {
-            packet_id,
-            filters,
-            done,
-        } => {
-            let bytes = codec::encode_subscribe(packet_id, &filters);
-            pending.lock().await.subscribes.insert(packet_id, done);
-            if let Err(e) = write(stream, &bytes).await {
-                if let Some(tx) = pending.lock().await.subscribes.remove(&packet_id) {
-                    let _ = tx.send(Err(e.clone()));
-                }
-                return Err(e);
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn write(stream: &mut Stream, bytes: &[u8]) -> Result<(), MqttError> {
-    stream
-        .write_all(bytes)
-        .await
-        .map_err(|e| MqttError::Disconnected(e.to_string()))
-}
-
-/// Read until one packet is complete, or the deadline passes.
+/// Read until one packet is complete. Cancellation-safe: partial input stays in `buf`.
 ///
-/// `Ok(None)` is a well-framed packet this client does not model — consumed and ignored.
-async fn read_packet(
-    stream: &mut Stream,
-    buf: &mut Vec<u8>,
-    timeout: Duration,
-) -> Result<Option<Packet>, MqttError> {
+/// `Ok(None)` is a well-framed packet this client does not model, consumed and ignored.
+async fn read_packet(stream: &mut Stream, buf: &mut Vec<u8>) -> Result<Option<Packet>, MqttError> {
     loop {
-        match codec::decode(buf) {
-            Ok(Some((packet, used))) => {
-                buf.drain(..used);
-                return Ok(packet);
-            }
-            Ok(None) => {}
-            Err(e) => return Err(MqttError::Protocol(e)),
+        if let Some((packet, used)) = codec::decode(buf)? {
+            buf.drain(..used);
+            return Ok(packet);
         }
         let mut chunk = [0u8; 4096];
-        let n = tokio::time::timeout(timeout, stream.read(&mut chunk))
+        let n = stream
+            .read(&mut chunk)
             .await
-            .map_err(|_| MqttError::Disconnected("the broker went quiet".into()))?
             .map_err(|e| MqttError::Disconnected(e.to_string()))?;
         if n == 0 {
             return Err(MqttError::Disconnected(

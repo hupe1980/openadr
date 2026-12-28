@@ -1,12 +1,14 @@
-# Run the open OpenADR 3.1 conformance suite against a VTN, in your own CI.
+# Run the open OpenADR 3 (1.1.0) conformance suite against a VTN, in your own CI.
 #
-#   - uses: hupe1980/openadr@v0.15.0
+#   - uses: hupe1980/openadr@v0.16.0
 #     with:
-#       version: v0.15.0
-#       url: http://localhost:3000/openadr3/3.1.0
+#       version: v0.16.0
+#       url: http://localhost:3000/openadr3/1.1.0
 #       bl-client: bl-1:${{ secrets.BL_SECRET }}
 #       ven-client: ven-1:${{ secrets.VEN_SECRET }}
-#       ven-client-id: ven-1
+#       ven2-client: ven-2:${{ secrets.VEN2_SECRET }}
+#
+# The suite creates objects and deletes them again; it changes nothing that was there before.
 #
 # The step fails when a required check fails, writes a job summary, and uploads report.html,
 # badge.json and report.json as the artifact `openadr-conformance`.
@@ -14,7 +16,7 @@
 # Every input reaches the scripts below through `env` only, never by `${{ }}` interpolation into a
 # `run:` block, so an input cannot become shell code; `tests/action.rs` holds that.
 name: OpenADR conformance
-description: Measure an OpenADR 3.1 VTN with the open conformance suite (52 clause-citing checks)
+description: Measure an OpenADR 3 (1.1.0) VTN with an open conformance suite of 76 checks
 author: hupe1980
 branding:
   icon: check-circle
@@ -22,7 +24,7 @@ branding:
 
 inputs:
   url:
-    description: Base URL of the VTN, including the base path (e.g. http://localhost:3000/openadr3/3.1.0)
+    description: Base URL of the VTN, including the base path (e.g. http://localhost:3000/openadr3/1.1.0)
     required: true
   bl-token:
     description: A business-logic bearer token
@@ -37,14 +39,17 @@ inputs:
     description: Or VEN client credentials, as id:secret
     required: false
   ven-client-id:
-    description: The clientID the VEN credential authenticates as (needed for the privacy checks)
+    description: The clientID the VEN credential stands for; needed with ven-token, and with ven-client if it is not the id
+    required: false
+  ven2-client:
+    description: Client credentials of a second VEN, as id:secret, for the checks on who may see and change a report
     required: false
   strict:
     description: Fail on any failed check, not only a required one
     required: false
     default: "false"
   version:
-    description: The openadr release to run (a tag such as v0.15.0, or "latest")
+    description: The openadr release to run (a tag such as v0.16.0, or "latest")
     required: false
     default: latest
 
@@ -98,6 +103,7 @@ runs:
         IN_VEN_TOKEN: ${{ inputs.ven-token }}
         IN_VEN_CLIENT: ${{ inputs.ven-client }}
         IN_VEN_CLIENT_ID: ${{ inputs.ven-client-id }}
+        IN_VEN2_CLIENT: ${{ inputs.ven2-client }}
         IN_STRICT: ${{ inputs.strict }}
       run: |
         set -uo pipefail
@@ -108,9 +114,11 @@ runs:
         [ -n "$IN_VEN_TOKEN" ] && args+=(--ven-token "$IN_VEN_TOKEN")
         [ -n "$IN_VEN_CLIENT" ] && args+=(--ven-client "$IN_VEN_CLIENT")
         [ -n "$IN_VEN_CLIENT_ID" ] && args+=(--ven-client-id "$IN_VEN_CLIENT_ID")
+        [ -n "$IN_VEN2_CLIENT" ] && args+=(--ven2-client "$IN_VEN2_CLIENT")
         [ "$IN_STRICT" = true ] && args+=(--strict)
-        openadr "${args[@]}" > "$out/report.json"
-        status=$?
+        # The shell runs with -e, and a VTN that fails a check still gets its report written.
+        status=0
+        openadr "${args[@]}" > "$out/report.json" || status=$?
         if [ "$(jq -r .conformant "$out/report.json" 2>/dev/null)" = true ]; then
           echo "conformant=true" >> "$GITHUB_OUTPUT"
         else

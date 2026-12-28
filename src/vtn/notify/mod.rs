@@ -37,6 +37,7 @@ use crate::model::{
     ClientId, Mechanism, ObjectId, ObjectType, Operation, Subscription,
     notification::{AnyObject, Notification},
 };
+use crate::vtn::store::{Subscriber, SubscriberHealth};
 
 /// Which transport a queued delivery belongs to.
 ///
@@ -53,6 +54,11 @@ pub enum Channel {
     WebSocket,
 }
 
+impl Channel {
+    /// Every channel. Each has its own delivery slots, so a dead broker cannot hold up a socket.
+    pub const ALL: [Channel; 3] = [Channel::Webhook, Channel::Mqtt, Channel::WebSocket];
+}
+
 impl core::fmt::Display for Channel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -67,7 +73,7 @@ impl core::fmt::Display for Channel {
 ///
 /// A sum rather than three `Option`s: "a callback URL and a topic" and "neither" were both
 /// representable before, and the second one was silently treated as success.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     /// POST to a subscriber's callback.
     Webhook {
@@ -92,6 +98,28 @@ pub enum Route {
 }
 
 impl Route {
+    /// The part of the destination a receiver sees one object's changes on.
+    ///
+    /// Two notifications about one object on one line must arrive in the order they happened. For a
+    /// broker the line is the topic *without* its operation: `…/update` and `…/delete` are
+    /// different topics and one receiver.
+    pub(crate) fn line(&self) -> &str {
+        match self {
+            Route::Webhook { callback_url, .. } => callback_url,
+            Route::Topic { topic } => topic.rsplit_once('/').map_or(topic, |(root, _)| root),
+            Route::Socket { client_id } => client_id.as_str(),
+        }
+    }
+
+    /// Where this goes, as an operator reads it.
+    pub(crate) fn destination(&self) -> &str {
+        match self {
+            Route::Webhook { callback_url, .. } => callback_url,
+            Route::Topic { topic } => topic,
+            Route::Socket { client_id } => client_id.as_str(),
+        }
+    }
+
     /// Which transport owns this route.
     pub fn channel(&self) -> Channel {
         match self {
@@ -229,6 +257,14 @@ pub trait Notifier: Send + Sync + 'static {
     /// prove; [`WebhookNotifier`] overrides it with the echo challenge.
     async fn verify_callback(&self, _callback_url: &str) -> Result<(), DeliveryFailure> {
         Ok(())
+    }
+
+    /// The clients whose WebSocket *this process* holds, or `None` if that does not matter here.
+    ///
+    /// Several VTN instances share one queue and each holds its own sockets, so an instance takes
+    /// only the frames it can put on a wire. `None`, the default, takes any.
+    fn sockets(&self) -> Option<Vec<ClientId>> {
+        None
     }
 
     /// A human-readable name, for logs.
@@ -388,84 +424,258 @@ impl Notifier for Notifiers {
         }
     }
 
+    fn sockets(&self) -> Option<Vec<ClientId>> {
+        self.transport_for(Channel::WebSocket)?.sockets()
+    }
+
     fn name(&self) -> &'static str {
         "notifiers"
     }
 }
 
-/// Everything needed to decide who hears about a change, captured before the change is written.
+/// Bounds on what one subscriber can cost the VTN.
 ///
-/// The point of the type is *where* it can be used. Working out recipients needs two async reads —
-/// the subscriptions and the grant sweep — which a storage backend cannot do from inside its own
-/// write transaction. Doing them first and handing over the result makes
-/// [`Fanout::deliveries`] pure and synchronous, so a backend can write the object and queue its
-/// notifications in **one** transaction. A crash can then no longer land between the two.
+/// [`RetryPolicy`](crate::vtn::store::RetryPolicy) bounds one notification and
+/// [`BreakerPolicy`](crate::vtn::store::BreakerPolicy) one dead endpoint. These bound the client
+/// itself: without them one credential can make every write in the VTN queue thousands of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriberLimits {
+    /// Subscriptions one `clientID` may hold. A `POST /subscriptions` past it is refused.
+    pub subscriptions_per_client: usize,
+    /// Undelivered notifications one subscription may have queued. Past it new ones are dropped,
+    /// logged, and counted in [`SubscriberHealth::dropped`](crate::vtn::store::SubscriberHealth).
+    pub undelivered_per_subscription: usize,
+}
+
+impl Default for SubscriberLimits {
+    fn default() -> Self {
+        Self {
+            subscriptions_per_client: 100,
+            undelivered_per_subscription: 1000,
+        }
+    }
+}
+
+impl SubscriberLimits {
+    /// No bounds.
+    pub const NONE: Self = Self {
+        subscriptions_per_client: usize::MAX,
+        undelivered_per_subscription: usize::MAX,
+    };
+}
+
+/// How a write announces itself: whether at all, on which topics, and within which bounds.
 ///
-/// The snapshot is taken just before the write, so a subscription created in the intervening
-/// microseconds is not told about this change — which is the specified behaviour anyway, since a
-/// subscription's conditions are evaluated when the operation happens.
+/// Every mutating [`Storage`](crate::vtn::store::Storage) method takes one. It names no recipients:
+/// the backend reads those inside the write's own transaction, so a client whose subscription was
+/// confirmed before a write commits is told about that write, and a failed read refuses the write
+/// instead of silencing it.
 #[derive(Debug, Clone)]
 pub struct Fanout {
-    subscribers: Vec<(Subscription, Role)>,
-    grants: Vec<(ObjectId, ClientId, crate::core::Grant)>,
+    enabled: bool,
     topics: Option<Topics>,
+    limits: SubscriberLimits,
     now: crate::model::Timestamp,
 }
 
 impl Fanout {
-    /// Capture a snapshot.
+    /// Announce a write made at `now` to its subscribers, and on `topics` if there is a broker.
     pub fn new(
-        subscribers: Vec<(Subscription, Role)>,
-        grants: Vec<(ObjectId, ClientId, crate::core::Grant)>,
-        topics: Option<Topics>,
         now: crate::model::Timestamp,
+        topics: Option<Topics>,
+        limits: SubscriberLimits,
     ) -> Self {
         Self {
-            subscribers,
-            grants,
+            enabled: true,
             topics,
+            limits,
             now,
         }
     }
 
-    /// A snapshot with no recipients.
-    ///
-    /// For an embedder that does not want notifications, and for tests of storage itself. The
-    /// timestamp is irrelevant because nothing is ever queued.
+    /// Announce nothing: for an embedder seeding data, and for tests of storage itself.
     pub fn none() -> Self {
         Self {
-            subscribers: Vec::new(),
-            grants: Vec::new(),
+            enabled: false,
             topics: None,
+            limits: SubscriberLimits::NONE,
             now: crate::model::Timestamp::UNIX_EPOCH,
         }
     }
 
-    /// When the change is being made, used as the queue entry's enqueue time.
+    /// Whether anybody is to be told.
+    pub fn is_none(&self) -> bool {
+        !self.enabled
+    }
+
+    /// When the change is being made: the queue entry's enqueue time.
     pub fn now(&self) -> crate::model::Timestamp {
         self.now
     }
 
-    /// Whether anything could possibly be delivered.
-    ///
-    /// Lets a backend skip the work entirely, which is the common case for a VTN with no
-    /// subscribers and no broker.
-    pub fn is_empty(&self) -> bool {
+    /// The broker topics to publish on, if there is a broker.
+    pub fn topics(&self) -> Option<&Topics> {
+        self.topics.as_ref()
+    }
+
+    /// The bounds that apply.
+    pub fn limits(&self) -> SubscriberLimits {
+        self.limits
+    }
+}
+
+/// Whose grants a backend has to read to know who may hear about a write.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Audience<'a> {
+    /// A targeted object, or a cascade over several owners: any VEN may be entitled.
+    Everyone,
+    /// An owned object: its owner's VEN and no other `[Def §Object Privacy]`. `POST /reports` is
+    /// the highest-rate write there is, and this keeps its cost independent of the fleet (D-124).
+    Owner(&'a ClientId),
+    /// A resource, whose owner is its VEN's.
+    OwnerOf(&'a ObjectId),
+}
+
+/// The VENs that exist, whose they are, and what each is granted.
+pub(crate) type Grants = Vec<(ObjectId, ClientId, crate::core::Grant)>;
+
+/// Everybody who could hear about a write, read inside its transaction.
+///
+/// Reading is the backend's part; deciding is this type's, so the rule is written once.
+#[derive(Debug, Clone)]
+pub(crate) struct Recipients {
+    subscribers: Vec<(Subscription, Role)>,
+    grants: Grants,
+    topics: Option<Topics>,
+    /// The programme of each event a report in this write is about.
+    programs: std::collections::BTreeMap<ObjectId, ObjectId>,
+    /// Undelivered notifications each subscription may have, where that is not `limit`.
+    probing: std::collections::BTreeSet<ObjectId>,
+    limit: usize,
+}
+
+/// What [`Recipients::admit`] decided about a write's deliveries.
+#[derive(Debug, Default)]
+pub(crate) struct Admitted {
+    /// To queue, in order.
+    pub(crate) queue: Vec<Delivery>,
+    /// How many were dropped, per subscription whose queue is full.
+    pub(crate) dropped: std::collections::BTreeMap<ObjectId, u64>,
+}
+
+impl Recipients {
+    /// Nobody.
+    pub(crate) fn none() -> Self {
+        Self {
+            subscribers: Vec::new(),
+            grants: Vec::new(),
+            topics: None,
+            programs: std::collections::BTreeMap::new(),
+            probing: std::collections::BTreeSet::new(),
+            limit: usize::MAX,
+        }
+    }
+
+    /// Combine what the backend read. Subscribers the breaker has cut off are left out: a dead
+    /// endpoint would otherwise cost a full retry schedule per write for ever (D-096).
+    pub(crate) fn new(
+        fanout: &Fanout,
+        subscribers: Vec<Subscriber>,
+        health: &[SubscriberHealth],
+        grants: Grants,
+    ) -> Self {
+        let by_client: std::collections::BTreeMap<&ClientId, &crate::core::Grant> = grants
+            .iter()
+            .map(|(_, client_id, grant)| (client_id, grant))
+            .collect();
+        let state = |id: &ObjectId| health.iter().find(|h| &h.subscription_id == id);
+        let mut probing = std::collections::BTreeSet::new();
+        let mut kept = Vec::with_capacity(subscribers.len());
+        for Subscriber {
+            subscription,
+            owner,
+        } in subscribers
+        {
+            if let Some(health) = state(&subscription.id) {
+                if health.is_cut_off(fanout.now) {
+                    tracing::debug!(subscription = %subscription.id, "cut off; not queueing");
+                    continue;
+                }
+                if health.retry_at.is_some() {
+                    probing.insert(subscription.id.clone());
+                }
+            }
+            let role = if owner.is_business_logic() {
+                Role::BusinessLogic
+            } else {
+                Role::Ven {
+                    client_id: subscription.client_id.clone(),
+                    grant: by_client
+                        .get(&subscription.client_id)
+                        .map(|grant| (*grant).clone())
+                        .unwrap_or_default(),
+                }
+            };
+            kept.push((subscription, role));
+        }
+        Self {
+            subscribers: kept,
+            grants,
+            topics: fanout.topics.clone(),
+            programs: std::collections::BTreeMap::new(),
+            probing,
+            limit: fanout.limits.undelivered_per_subscription,
+        }
+    }
+
+    /// Whether nobody can hear about anything.
+    pub(crate) fn is_empty(&self) -> bool {
         self.subscribers.is_empty() && self.topics.is_none()
     }
 
+    /// The events whose programme has to be looked up and [`place`](Self::place)d before
+    /// [`deliveries`](Self::deliveries): a report names its event only, and a subscription may be
+    /// for one programme. Nothing to look up when no subscription is. Events that are part of the
+    /// write, such as a cascade that deletes them, are placed here.
+    pub(crate) fn unplaced(&mut self, changes: &[(AnyObject, Operation)]) -> Vec<String> {
+        let scoped = |(s, _): &(Subscription, Role)| s.content.program_id.is_some();
+        if !self.subscribers.iter().any(scoped) {
+            return Vec::new();
+        }
+        let mut named = std::collections::BTreeSet::new();
+        for (object, _) in changes {
+            match object {
+                AnyObject::Event(e) => self.place(e.id.clone(), e.content.program_id.clone()),
+                AnyObject::Report(r) => {
+                    named.insert(&r.content.event_id);
+                }
+                _ => {}
+            }
+        }
+        named.retain(|event| !self.programs.contains_key(*event));
+        named.into_iter().map(ToString::to_string).collect()
+    }
+
+    /// Say which programme an event belongs to.
+    pub(crate) fn place(&mut self, event: ObjectId, program: ObjectId) {
+        self.programs.insert(event, program);
+    }
+
     /// Who hears about this change, and what each of them is allowed to see.
-    ///
-    /// Pure and synchronous, so it can be called from inside a write transaction.
-    pub fn deliveries(&self, object: &AnyObject, operation: Operation) -> Vec<Delivery> {
+    pub(crate) fn deliveries(&self, object: AnyObject, operation: Operation) -> Vec<Delivery> {
         if self.is_empty() {
             return Vec::new();
         }
-        let owner = self.owner_of(object);
-        let mut out = deliveries_for(object, operation, owner, &self.subscribers);
+        let object = without_credentials(object);
+        let owner = self.owner_of(&object);
+        let program = match &object {
+            AnyObject::Report(r) => self.programs.get(&r.content.event_id),
+            other => other.program_id(),
+        };
+        let mut out = deliveries_for(&object, operation, owner, program, &self.subscribers);
         if let Some(topics) = &self.topics {
             out.extend(mqtt_deliveries(
-                object,
+                &object,
                 operation,
                 owner,
                 topics,
@@ -475,12 +685,40 @@ impl Fanout {
         out
     }
 
+    /// Hold each subscription to its bound, given how many undelivered entries it has.
+    ///
+    /// A subscription past its breaker's cooldown gets exactly one entry at a time: that one is the
+    /// probe, and until it is settled the endpoint is still presumed dead.
+    pub(crate) fn admit(
+        &self,
+        deliveries: Vec<Delivery>,
+        pending: &std::collections::BTreeMap<ObjectId, u64>,
+    ) -> Admitted {
+        let mut pending = pending.clone();
+        let mut out = Admitted::default();
+        for delivery in deliveries {
+            if let Some(id) = &delivery.subscription_id {
+                let probing = self.probing.contains(id);
+                let limit = if probing { 1 } else { self.limit as u64 };
+                let queued = pending.entry(id.clone()).or_default();
+                if *queued >= limit {
+                    if !probing {
+                        *out.dropped.entry(id.clone()).or_default() += 1;
+                    }
+                    continue;
+                }
+                *queued += 1;
+            }
+            out.queue.push(delivery);
+        }
+        out
+    }
+
     /// Which client an owned object belongs to.
     ///
-    /// A `resource` says which VEN it belongs to but not which client, and the grant snapshot is
-    /// the `ven → client` map — which is why this lives on [`Fanout`] rather than on the object.
-    /// Getting it wrong is not a small mistake: an owned object with no resolvable owner reaches
-    /// either nobody or everybody, depending on which way the comparison falls.
+    /// A `resource` is owned through its VEN, and the grants are the `ven → client` map. Getting it
+    /// wrong is not a small mistake: an owned object with no resolvable owner reaches either nobody
+    /// or everybody, depending on which way the comparison falls.
     fn owner_of<'a>(&'a self, object: &'a AnyObject) -> Option<&'a ClientId> {
         match object {
             AnyObject::Ven(v) => Some(&v.client_id),
@@ -494,6 +732,22 @@ impl Fanout {
             _ => None,
         }
     }
+}
+
+/// The object as a notification may carry it: a subscription without its `bearerToken`s.
+///
+/// The token is the subscriber's credential for its own endpoint, described as something "callback
+/// endpoints should accept … to authenticate VTN requests" `[API objectOperation]`. The callback
+/// request carries it in `Authorization`; no reader of a notification body needs it, and the body
+/// goes to every business-logic subscriber, the broker, and the queue on disk.
+fn without_credentials(object: AnyObject) -> AnyObject {
+    let AnyObject::Subscription(mut subscription) = object else {
+        return object;
+    };
+    for entry in &mut subscription.content.object_operations {
+        entry.bearer_token = None;
+    }
+    AnyObject::Subscription(subscription)
 }
 
 /// Which subscriptions want a change, and what each of them is allowed to see.
@@ -510,15 +764,17 @@ impl Fanout {
 /// Filtering happens in three stages, all of which must pass:
 ///
 /// 1. the subscription's `objectOperations` must name this object type and this operation;
-/// 2. the subscription's `programID`, if set, must match the object's;
+/// 2. the subscription's `programID`, if set, must be `program`: the object's own, or for a report
+///    that of its event;
 /// 3. object privacy must admit the subscriber, using the grant behind its `clientID`.
 ///
 /// Stage 3 also decides which targets appear on the notification, so a subscriber never learns of a
 /// target group it was not granted.
-pub fn deliveries_for(
+pub(crate) fn deliveries_for(
     object: &AnyObject,
     operation: Operation,
     owner: Option<&ClientId>,
+    program: Option<&ObjectId>,
     subscriptions: &[(Subscription, Role)],
 ) -> Vec<Delivery> {
     let object_type = object.object_type();
@@ -527,7 +783,7 @@ pub fn deliveries_for(
     for (subscription, role) in subscriptions {
         // (2) programme scoping.
         if let Some(wanted) = &subscription.content.program_id
-            && object.program_id() != Some(wanted)
+            && program != Some(wanted)
         {
             continue;
         }
@@ -551,6 +807,7 @@ pub fn deliveries_for(
         };
         // (1) object and operation. A `WEBHOOK` entry is posted to its URL; a `WEBSOCKET` entry
         // carries none and goes to the subscribing client's own connection `[CL API-11]`.
+        let mut routes = std::collections::HashSet::new();
         for op in &subscription.content.object_operations {
             if !op.matches(object_type, operation) {
                 continue;
@@ -569,6 +826,11 @@ pub fn deliveries_for(
                     }
                 }
             };
+            // One notification per destination, however many entries name it: forty identical
+            // entries are one subscriber, not forty.
+            if !routes.insert(route.clone()) {
+                continue;
+            }
             out.push(Delivery {
                 subscription_id: Some(subscription.id.clone()),
                 route,
@@ -917,10 +1179,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_delivery_no_transport_claims_is_refused_rather_than_completed() {
-        // The failure this whole arrangement exists to prevent: a VTN advertising an MQTT binding
-        // with no publisher behind it used to have every broker notification handed to the webhook
-        // transport, answered `Ok`, and deleted from the outbox. Nothing was published and nothing
-        // said so. Now the entry is abandoned, which `GET /health` counts.
+        // A VTN may advertise an MQTT binding with no publisher behind it. The entry is abandoned,
+        // which `GET /health` counts, rather than completed by a transport that did not send it.
         let notifiers = Notifiers::new().with(Claiming::new(Channel::Webhook));
         assert!(!notifiers.handles(Channel::Mqtt));
 
@@ -947,7 +1207,7 @@ mod tests {
                 ven_role("ven-b", &["group2"]),
             ),
         ];
-        let out = deliveries_for(&event(&["group1"]), Operation::Create, None, &subs);
+        let out = deliveries_for(&event(&["group1"]), Operation::Create, None, None, &subs);
         assert_eq!(out.len(), 1);
         assert!(out[0].route.callback_url().unwrap().contains("ven-a"));
     }
@@ -971,6 +1231,7 @@ mod tests {
             &event(&["group1", "group2"]),
             Operation::Create,
             None,
+            None,
             &subs,
         );
         assert_eq!(out.len(), 1, "ven-b is granted nothing this event targets");
@@ -981,7 +1242,9 @@ mod tests {
         assert_eq!(out[0].route.channel(), Channel::WebSocket);
         assert!(!body(&out[0]).contains("group2"));
         // An operation the entry does not name is not delivered at all.
-        assert!(deliveries_for(&event(&["group1"]), Operation::Delete, None, &subs).is_empty());
+        assert!(
+            deliveries_for(&event(&["group1"]), Operation::Delete, None, None, &subs).is_empty()
+        );
     }
 
     /// The wire body, which is what a VEN actually reads.
@@ -991,8 +1254,7 @@ mod tests {
 
     #[test]
     fn notifications_carry_only_the_subscribers_own_targets() {
-        // D-150: the envelope used to be trimmed while the embedded object carried every target
-        // group. Assert on the serialised body, where the leak was.
+        // D-150: asserted on the serialised body, because the embedded object can leak as well.
         let subs = vec![(
             subscription("ven-a", &[], &[ObjectType::Event]),
             ven_role("ven-a", &["group1"]),
@@ -1000,6 +1262,7 @@ mod tests {
         let out = deliveries_for(
             &event(&["group1", "group2"]),
             Operation::Update,
+            None,
             None,
             &subs,
         );
@@ -1025,6 +1288,7 @@ mod tests {
         let out = deliveries_for(
             &event(&["group1", "group2"]),
             Operation::Update,
+            None,
             None,
             &subs,
         );
@@ -1053,7 +1317,7 @@ mod tests {
             ven_role("ven-a", &["group1"]),
         )];
         let owner = ClientId::new("ven-a").unwrap();
-        let out = deliveries_for(&ven, Operation::Update, Some(&owner), &subs);
+        let out = deliveries_for(&ven, Operation::Update, Some(&owner), None, &subs);
         assert_eq!(out.len(), 1);
         assert!(body(&out[0]).contains("group2"));
     }
@@ -1097,7 +1361,9 @@ mod tests {
             subscription("ven-a", &[], &[ObjectType::Report]),
             ven_role("ven-a", &["group1"]),
         )];
-        assert!(deliveries_for(&event(&["group1"]), Operation::Create, None, &subs).is_empty());
+        assert!(
+            deliveries_for(&event(&["group1"]), Operation::Create, None, None, &subs).is_empty()
+        );
     }
 
     #[test]
@@ -1106,7 +1372,9 @@ mod tests {
             subscription("ven-a", &[], &[ObjectType::Event]),
             ven_role("ven-a", &["group1"]),
         )];
-        assert!(deliveries_for(&event(&["group1"]), Operation::Delete, None, &subs).is_empty());
+        assert!(
+            deliveries_for(&event(&["group1"]), Operation::Delete, None, None, &subs).is_empty()
+        );
     }
 
     #[test]
@@ -1114,7 +1382,17 @@ mod tests {
         let mut sub = subscription("ven-a", &[], &[ObjectType::Event]);
         sub.content.program_id = Some("other-program".parse().unwrap());
         let subs = vec![(sub, ven_role("ven-a", &["group1"]))];
-        assert!(deliveries_for(&event(&["group1"]), Operation::Create, None, &subs).is_empty());
+        let program = "p".parse().unwrap();
+        assert!(
+            deliveries_for(
+                &event(&["group1"]),
+                Operation::Create,
+                None,
+                Some(&program),
+                &subs
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1124,7 +1402,7 @@ mod tests {
             Role::BusinessLogic,
         )];
         assert_eq!(
-            deliveries_for(&event(&["group1"]), Operation::Create, None, &subs).len(),
+            deliveries_for(&event(&["group1"]), Operation::Create, None, None, &subs).len(),
             1
         );
     }
@@ -1149,7 +1427,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            deliveries_for(&program, Operation::Update, None, &subs).len(),
+            deliveries_for(&program, Operation::Update, None, None, &subs).len(),
             2
         );
     }
@@ -1199,13 +1477,83 @@ mod tests {
         ]
     }
 
+    /// What a backend that read `subscriptions`, all VENs', would hand over.
+    fn recipients(
+        subscriptions: &[Subscription],
+        grants: Grants,
+        prefix: Option<&str>,
+    ) -> Recipients {
+        Recipients::new(
+            &Fanout::new(now(), prefix.map(Topics::new), SubscriberLimits::default()),
+            subscriptions
+                .iter()
+                .map(|subscription| Subscriber {
+                    subscription: subscription.clone(),
+                    owner: crate::vtn::store::OwnerKind::Ven,
+                })
+                .collect(),
+            &[],
+            grants,
+        )
+    }
+
+    #[test]
+    fn a_notification_about_a_subscription_never_carries_its_token() {
+        // On every path: the subscriber's own webhook, and the broker's collection-wide topic.
+        let sub = subscription("client-a", &[], &[ObjectType::Subscription]);
+        assert!(serde_json::to_string(&sub).unwrap().contains("tok"));
+        let out = recipients(std::slice::from_ref(&sub), two_vens(), Some("p"))
+            .deliveries(AnyObject::Subscription(sub), Operation::Update);
+        assert_eq!(out.len(), 3, "webhook, collection topic, private topic");
+        for delivery in &out {
+            assert!(!body(delivery).contains("tok"), "{}", body(delivery));
+        }
+        // The request that delivers it still authenticates.
+        assert_eq!(out[0].route.bearer_token(), Some("tok"));
+    }
+
+    #[test]
+    fn identical_entries_are_one_destination() {
+        let mut sub = subscription("ven-a", &[], &[ObjectType::Event]);
+        let entry = sub.content.object_operations[0].clone();
+        sub.content.object_operations = vec![entry.clone(); 40];
+        sub.content.object_operations.push(ObjectOperation {
+            callback_url: Some("https://elsewhere.example.com/hook".into()),
+            ..entry
+        });
+        let out = recipients(&[sub], Vec::new(), None).deliveries(event(&[]), Operation::Create);
+        assert_eq!(out.len(), 2, "one per distinct destination");
+    }
+
+    #[test]
+    fn a_subscription_is_held_to_its_bound_and_a_probe_to_one() {
+        let sub = subscription("ven-a", &[], &[ObjectType::Event]);
+        let mut r = recipients(std::slice::from_ref(&sub), Vec::new(), None);
+        r.limit = 3;
+        let write = || -> Vec<Delivery> {
+            (0..5)
+                .flat_map(|_| r.deliveries(event(&[]), Operation::Create))
+                .collect()
+        };
+        let queued = std::collections::BTreeMap::from([(sub.id.clone(), 1)]);
+        let admitted = r.admit(write(), &queued);
+        assert_eq!(admitted.queue.len(), 2, "one was already waiting");
+        assert_eq!(admitted.dropped.get(&sub.id), Some(&3));
+
+        let deliveries = write();
+        r.probing.insert(sub.id.clone());
+        let admitted = r.admit(deliveries, &std::collections::BTreeMap::new());
+        assert_eq!(admitted.queue.len(), 1, "a probe is one notification");
+        assert!(admitted.dropped.is_empty(), "suppression is not overflow");
+    }
+
     #[test]
     fn an_owned_object_reaches_only_its_owners_private_topic() {
         // A report carries no targets, so evaluating the *targeting* rule here admits every VEN —
         // which put one VEN's meter data on every other VEN's private topic.
-        let fanout = Fanout::new(Vec::new(), two_vens(), Some(Topics::new("openadr3")), now());
+        let fanout = recipients(&[], two_vens(), Some("openadr3"));
         let published: Vec<String> = fanout
-            .deliveries(&report("client-a"), Operation::Create)
+            .deliveries(report("client-a"), Operation::Create)
             .into_iter()
             .filter_map(|d| d.route.topic().map(str::to_string))
             .collect();
@@ -1220,9 +1568,9 @@ mod tests {
     fn an_owned_object_with_no_resolvable_owner_reaches_no_private_topic() {
         // Fail closed: a report whose client has no VEN here belongs on nobody's topic.
         let orphan = report("client-without-a-ven");
-        let fanout = Fanout::new(Vec::new(), two_vens(), Some(Topics::new("openadr3")), now());
+        let fanout = recipients(&[], two_vens(), Some("openadr3"));
         let published: Vec<String> = fanout
-            .deliveries(&orphan, Operation::Create)
+            .deliveries(orphan, Operation::Create)
             .into_iter()
             .filter_map(|d| d.route.topic().map(str::to_string))
             .collect();
@@ -1234,18 +1582,12 @@ mod tests {
         // A resource names its VEN, not its client; the grant snapshot is the map between them.
         // Without it every resource notification was dropped, so a VEN was never told that
         // business logic had changed one of its own.
-        let subs = vec![
-            (
-                subscription("client-a", &[], &[ObjectType::Resource]),
-                ven_role("client-a", &[]),
-            ),
-            (
-                subscription("client-b", &[], &[ObjectType::Resource]),
-                ven_role("client-b", &[]),
-            ),
+        let subs = [
+            subscription("client-a", &[], &[ObjectType::Resource]),
+            subscription("client-b", &[], &[ObjectType::Resource]),
         ];
-        let fanout = Fanout::new(subs, two_vens(), None, now());
-        let out = fanout.deliveries(&resource("ven-a"), Operation::Update);
+        let fanout = recipients(&subs, two_vens(), None);
+        let out = fanout.deliveries(resource("ven-a"), Operation::Update);
         assert_eq!(out.len(), 1);
         assert!(out[0].route.callback_url().unwrap().contains("client-a"));
     }

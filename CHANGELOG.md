@@ -1,5 +1,133 @@
 # Changelog
 
+## [0.16.0] — 2026-12-28
+
+A VEN can be left running, a schedule is exact, and a stranger can
+neither stop the server nor question it.
+
+### Security
+
+- A VTN with TLS stopped for good when it ran out of file descriptors; 50 idle connections were
+  enough. Both listeners now share one accept loop with a cap on connections and deadlines for the
+  handshake, idle connections and shutdown (`ListenerPolicy`).
+- The broker callbacks answered anybody, and so told a stranger which client owns which VEN. They
+  need a secret now, and are not served without one.
+- A token that could only *write* events could read every VEN's reports. Only `read_all` lifts object
+  privacy, also on a WebSocket.
+- A VEN could learn that a hidden event exists by naming it in a report or a subscription. The answer
+  is now the one for an event that does not exist.
+- One report with a malformed start made `GET /reports` answer 500 to everybody. An instant is
+  accepted only in the documented form, and only if it can be written back.
+- The client sent its bearer token along when a `next` link or a redirect led to another origin.
+- A notification about a subscription carried its `bearerToken` to every business-logic subscriber and
+  to the broker. No notification carries it now.
+- One client could fill the database: it may hold 100 subscriptions with 1 000 undelivered
+  notifications each, and abandoned notifications are deleted after 30 days.
+- The binary reads its secrets from the environment (`OPENADR_VTN_…`), which keeps them out of the
+  process table.
+- Answers with a 5xx status no longer say what failed. The log does.
+- The VEN runtime sent its access token to an `mqtt://` broker in the clear, and to the first broker
+  listed even if a later one had TLS. It takes the first with TLS and refuses any other
+  (`ClientBuilder::allow_insecure_broker` for tests).
+- A VEN given to another client left its resources, and what they grant, with the old one.
+- A failed webhook's address, which may hold a secret, was in the log and in `GET /admin/outbox`.
+- A `randomizeStart` of years on a short loop kept a VEN computing for ever.
+- Webhooks ignore the proxy variables of the environment, which led past the address check.
+
+### Breaking
+
+- **VEN.** `VenRuntime::run` does everything: it registers, synchronises, reports, and tells the
+  callback at the instant something changes. `sync_programs`, `sync_resources`, `wait_for_work`,
+  `time_to_next_wakeup`, `restore` and `exported_state` are gone. State is kept by a `StateStore`
+  such as `StateFile` (`with_state`). `submit_due_reports` returns a `Filing` with what was filed and
+  what was not. `intervals_for` is `DueReport::intervals`.
+- **Core.** `Timeline` settles priority for each payload type. A `Segment` holds `Applied` payloads,
+  each with its event, interval and priority; `Segment::payload("PRICE")` finds one. `Timeline::at`
+  returns the segment by value. `active_window` is `Activity`. `IntervalSequence::get` and `declared`
+  are `window` and `declared_len`. `ReportDue::interval_ids` is an iterator. `overdue` lost its flag,
+  and `next_after` is gone. `IntervalExpander::new` is gone: use `at`. `model::adapt::Canonical` is
+  gone.
+- **VTN.** The broker callbacks moved to `/internal/mqtt/{auth,acl}` for EMQX and
+  `/internal/mosquitto/{auth,acl}` for Mosquitto, and need `--mqtt-callback-secret`. The files in
+  `deploy/` show both. `WebSocketHub::new` takes the storage, `connected` returns the clients, and
+  `is_connected` is gone.
+- **MQTT.** `ConnectionConfig` takes `BrokerCredentials` and trusted roots. Broker certificates are
+  judged by the platform's store instead of a built-in list.
+- **Storage.** The schema version is 5; start with a new database. `Fanout` names no recipients:
+  storage reads them inside the write's transaction, and `subscribers` and `all_grants` are gone.
+  `with_encryption_keys` takes several keys. `DispatchConfig` lost `batch` and gained `per_client`
+  and `socket_ttl`, and `dispatch_once` is gone. `core::GrantIndex` is gone.
+  `ResourceUpdate::grant` names no `clientID`: storage takes it from the VEN.
+- **Binary.** Install it with `--features cli`. Webhooks are on, as the specification requires;
+  `--webhooks` is now `--no-webhooks`. An option that has no effect without another is refused, an
+  option wins over the environment, and an empty variable is no variable. Durations are written
+  `90d`, `12h`, `30m` or `45s`.
+- **Conformance.** Five checks have new names: `webhooks-are-supported`,
+  `programme-delete-takes-its-children`, `prices-are-not-rounded`, `foreign-objects-look-missing` and
+  `report-is-stamped`. `Outcome` has `NotApplicable`, `Needs` has `TwoVens`, and
+  `Report::left_behind` lists what a run could not delete.
+- `discover` is `async`. `Page::next_link` returns a `Result`.
+- `MqttPush::broker` returns a `BrokerAddress`.
+- A string value over 8000 characters is refused, and an event that divides into more than 10 000
+  intervals. A subscription may name 32 operations.
+
+### Added
+
+- `VenConfig::with_programs` limits what a VEN follows. `with_push` takes notifications over MQTT or
+  WebSocket, and `with_reports_over_mqtt` files reports over the broker.
+- `ClientError::is_retriable` and `retry_after`. The client gets a new token when one is refused.
+- `Vtn::serve_on` serves on a listener the caller bound.
+- `IntervalExpander::with_descriptors` explains labels through the programme's descriptors.
+- `Location` on every `201`.
+- `openadr conformance` runs 76 checks, up from 62, some with a second VEN (`--ven2-client`).
+- `openadr completions`, `get --all`, `watch --json`, and `--help` on every command.
+- `--storage-key` may be repeated to change keys. Everything is sealed again at start-up.
+
+### Faster
+
+- On PostgreSQL, 16 VENs that report at once file more than twice as many reports a second. A VEN
+  reads its few events among 100 000 in about 30 ms instead of 210.
+
+### Fixed
+
+- A VEN keeps an event that ended until its reports are filed, files each report once across edits and
+  restarts, and follows its schedule through an outage, an expired token and a dead broker.
+- An alert no longer switches the price off. Payloads with different numbers of values divide an
+  interval independently. A daily loop with `randomizeStart` no longer drifts, and a monthly tariff
+  starts on the same day every month.
+- `openadr conformance` no longer panics after a run without credentials that could create something.
+- A cancelled event is never active, in either spelling, and asks for no report.
+- `repeat: -1` on an event that ends no longer asks for the same report again and again. The rest
+  after the last full batch is reported when the event ends.
+- Aggregation keeps readings that share an interval id apart, and refuses resources that disagree
+  about time.
+- `openadr::core` takes milliseconds for events that took up to 45 seconds.
+- Many requests with a new key share one fetch of the key set. A key that was withdrawn is trusted for
+  an hour at most.
+- `VenRuntime::run` enrols again at a VTN that lost the VEN, connects anew to the broker or WebSocket
+  the VTN names after an outage, waits no longer than an hour whatever
+  `Retry-After` says, and waits out a captive portal at start-up.
+- A WebSocket whose other end vanished is noticed within 90 seconds.
+- A subscription to one programme's reports hears of them.
+- U+0000 in a body or a query is a 400 on every backend; PostgreSQL failed on it. So is a resource for a
+  VEN that does not exist, which was a 404.
+- The GitHub Action writes its report and summary when a check fails.
+- A page's `ETag` changes when a further page appears.
+- A VTN is back at its broker within five seconds of the broker's return. It took up to 30, and a
+  report uploaded before the VTN's first subscription was lost.
+- Notifications about one object arrive in order. A slow receiver delays only its own.
+- A subscription confirmed before a write always hears of that write.
+- Simultaneous writes no longer fail on SQLite, lose an update, or delete one object twice.
+- A `next` link skips nothing when objects are deleted or events end during the walk.
+- With several VTN instances, a WebSocket notification reaches its client on whichever holds the
+  connection.
+- A storage outage is answered with 503 instead of 500.
+- `openadr conformance` writes only to objects it created, so it can run against a VTN in use.
+- `openadr watch` and `get` no longer miss what is beyond the first page, and `watch` goes on after the
+  VTN restarted.
+- `openadr dev` no longer overwrites the credentials of a VTN that is running.
+- `1.0` is accepted where an integer is asked for.
+
 ## [0.15.0] — 2026-12-24
 
 Every message is judged as the OpenAPI document judges it.
@@ -536,6 +664,7 @@ Initial implementation: the wire model, the payload schema, the domain core, the
 three storage backends, the typed client, the VEN runtime, webhook and MQTT transports, mDNS
 discovery, TLS, and the black-box conformance kit.
 
+[0.16.0]: https://github.com/hupe1980/openadr/releases/tag/v0.16.0
 [0.15.0]: https://github.com/hupe1980/openadr/releases/tag/v0.15.0
 [0.14.1]: https://github.com/hupe1980/openadr/releases/tag/v0.14.1
 [0.14.0]: https://github.com/hupe1980/openadr/releases/tag/v0.14.0

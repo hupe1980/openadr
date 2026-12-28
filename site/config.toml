@@ -63,6 +63,14 @@ external = true
 
 # Questions answered on the landing page, and the same text as its FAQPage structured data.
 [[extra.faq]]
+q = "What is OpenADR?"
+a = "OpenADR is an open standard for demand response. A utility or grid operator publishes prices and limits, and flexible loads such as chargers, batteries and heat pumps read them, act and report back. OpenADR 3 does this with REST and JSON."
+
+[[extra.faq]]
+q = "How do I run an OpenADR 3 VTN?"
+a = "Install the binary with brew install hupe1980/tap/openadr and run openadr dev for a VTN with sample data, or openadr vtn --database ./openadr.sqlite for one that keeps it. A container image is at ghcr.io/hupe1980/openadr."
+
+[[extra.faq]]
 q = "Which OpenADR versions does openadr support?"
 a = "OpenADR 3 release 1.1.0 only, on the VTN and the VEN side. OpenADR 2.0b, 3.0 and 3.1.0 peers are not supported."
 
@@ -72,7 +80,7 @@ a = "The VTN is the server a utility, grid operator or aggregator runs: it publi
 
 [[extra.faq]]
 q = "Can I test a VTN that is not written in Rust?"
-a = "Yes. openadr conformance runs 62 checks over HTTP against any OpenADR 3 VTN and writes an HTML and a JSON report. It is also a GitHub Action."
+a = "Yes. openadr conformance runs 76 checks over HTTP against any OpenADR 3 VTN and writes an HTML and a JSON report. It is also a GitHub Action."
 
 [[extra.faq]]
 q = "Do I need a database or a message broker?"

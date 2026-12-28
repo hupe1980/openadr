@@ -17,11 +17,13 @@ a charge point, a battery, a heat pump — reads them, acts, and reports back.
 ```console
 $ brew install hupe1980/tap/openadr
 $ openadr dev
-  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory — gone when you stop it)
+  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory: gone when you stop it)
   Inspector  http://127.0.0.1:3000/_inspect#…
-  Clients    bl-1 (business logic) · ven-1 (VEN)
-  Seeded     dynamic-price   24 h price curve, rolls forward every 15 minutes
-             capacity-limit  an event in 2 minutes, and one for feeder-7 that ven-1 cannot see
+  Clients    bl-1   business logic
+             ven-1  VEN
+             ven-2  VEN
+  Data       dynamic-price   a 24-hour price curve that moves every 15 minutes
+             capacity-limit  an event in 2 minutes, and one for feeder-7, which ven-1 cannot see
 ```
 
 In another terminal:
@@ -29,9 +31,9 @@ In another terminal:
 ```console
 $ source .openadr-dev.env
 $ openadr get events
-$ openadr watch events                      # prints only when something changes
-$ openadr trigger event                     # a capacity limit one minute out; also cancel, report
-$ openadr conformance --report report.html  # 62 checks, as a page you can send
+$ openadr watch events                      # what was added, changed or removed
+$ openadr trigger event                     # a 5 kW limit within a minute; also cancel, report
+$ openadr conformance --report report.html  # 76 checks, as a page you can send
 $ cargo run --features ven --example ven    # a VEN reading the curve (from a checkout)
 ```
 
@@ -47,33 +49,27 @@ that describes them.
 - **Durable notifications.** Written to an outbox in the same transaction as the object, delivered
   by a leased dispatcher, with queryable, retryable dead letters and a circuit breaker for
   subscribers that stop answering.
-- **Interoperability is measured.** `openadr conformance` runs 62 black-box checks against any VTN,
-  each citing the sentence it tests; 61 are proven able to fail against deliberately broken VTNs. It
-  writes an HTML report and a badge, runs in your CI as a GitHub Action, and runs weekly here
-  against three other VTNs.
-- **Hostile input is the test input.** Messages generated from the OpenAPI document, allowed and
-  forbidden, must get the document's verdict from every wire type. The same messages seed four fuzz
-  targets that run on every change.
+- **A VEN you can leave running.** It follows its schedule through an outage, enrols again at a VTN that
+  lost it, and files each report once. Push over MQTT or a WebSocket only wakes it, so a lost push costs
+  latency, not correctness.
+- **Interoperability is measured.** `openadr conformance` runs 76 black-box checks against any VTN,
+  each citing the sentence it tests, and changes nothing it did not create. It writes an HTML report,
+  runs in your CI as a GitHub Action, and runs weekly here against three other VTNs.
+- **Hostile input is the test input.** Messages generated from the OpenAPI document must get the
+  document's verdict from every wire type, and seed four fuzz targets that run on every change.
 - **Exact or refused.** Prices use decimal arithmetic, and a value JSON cannot carry exactly is
-  refused, never rounded. So is an instant with a fraction of a second, and a programme key an
-  earlier OpenADR 3 release used: nothing sent is moved, nothing received is dropped.
-  `StartTime::Now` and `Duration::Forever` represent the protocol’s scheduling sentinels.
-- **Polling is the normal case**, with `ETag` on every read. Push over webhooks, MQTT or a
-  WebSocket wakes the VEN loop, which re-reads from the VTN, so a lost push costs latency, not
-  correctness.
+  refused, never rounded.
 - **All of OpenADR 3 1.1.0.** WebSocket notifications, report upload over MQTT, reporting by
   exception and payload labels are included and off by default.
 - **Microcontroller to cloud.** The wire model, payload schema and domain core are `no_std` + alloc
-  (`thumbv7em-none-eabihf`, `wasm32`). One binary on SQLite, or many on PostgreSQL. No system C
-  library to install; `cargo deny` passes, with two documented exceptions in test and build tooling
-  and none in the crate.
+  (`thumbv7em-none-eabihf`, `wasm32`). One binary on SQLite, or many on PostgreSQL.
 
 ## Install
 
 ```console
 $ brew install hupe1980/tap/openadr                  # the binary (macOS arm64, Linux)
 $ docker run --rm -p 127.0.0.1:3000:3000 ghcr.io/hupe1980/openadr dev --listen 0.0.0.0:3000 --ephemeral
-$ cargo install openadr --features vtn,client,internal-auth,sqlite,conformance
+$ cargo install openadr --features cli               # the same, built here
 
 $ cargo add openadr --no-default-features -F std    # model + schema + core only
 $ cargo add openadr --features vtn,postgres          # the server
@@ -82,10 +78,10 @@ $ cargo add openadr --features conformance           # measure any VTN
 ```
 
 Features: `std` and `tls-aws-lc-rs` (default) · `jiff` · `client` · `ven` · `conformance` · `vtn` · `sqlite` · `postgres` ·
-`internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `websocket` · `mdns` · `tls`. CI
+`internal-auth` · `external-auth` · `webhook` · `webhook-signature` · `mqtt` · `websocket` · `mdns` · `tls` · `cli`. CI
 builds each feature separately and tests the all-features configuration. See [Embedding and `no_std`](https://hupe1980.github.io/openadr/docs/embedding/).
 
-Rust 1.88 or later; `sqlite` and `postgres` need 1.94. Without default features the crate depends
+Rust 1.88 or later; `sqlite`, `postgres` and the binary need 1.94. Without default features the crate depends
 only on `serde`, `serde_json`, `jiff`, `rust_decimal` and `thiserror`. Drop `-F std` for
 `no_std`.
 
@@ -108,17 +104,15 @@ multi-instance deployment; `--tls-cert`/`--tls-key` serve HTTPS directly. See
 ## A VEN
 
 ```rust,ignore
-let ven = VenRuntime::with_meter(client, config, HouseMeter);
-ven.register().await?;                     // idempotent, and checks the VTN's clock
+let ven = VenRuntime::with_meter(client, config, HouseMeter)
+    .with_state(StateFile::new("ven-state.json"))?; // schedule and filed reports survive a restart
 
-loop {
-    ven.sync().await?;                     // conditional: a quiet cycle is a 304
-    if let Some(segment) = ven.active_at(ven.now()) {
-        act_on(&segment.payloads);         // priority already resolved
+ven.run(|in_force| {                    // called on time, even while the VTN is away
+    for segment in in_force {
+        act_on(&segment.payloads);      // priority already resolved
     }
-    ven.submit_due_reports().await?;       // each window filed exactly once
-    ven.wait_for_work().await;             // or a push notification, whichever comes first
-}
+})
+.await?;                                // returns only if the VTN refuses this VEN at the start
 ```
 
 See [the VEN runtime](https://hupe1980.github.io/openadr/docs/ven-runtime/) and
@@ -146,18 +140,10 @@ See [the VEN runtime](https://hupe1980.github.io/openadr/docs/ven-runtime/) and
 Pre-1.0 breaking changes are listed in [CHANGELOG.md](CHANGELOG.md). For the Rust API, Cargo
 features, compiler floor and scriptable CLI, see [Compatibility](https://hupe1980.github.io/openadr/docs/compatibility/).
 
-Integration tests exercise PostgreSQL, Keycloak, MQTT, TLS and mDNS. Tests or conformance checks cite the
-sections containing all 87 of the Definition's tracked normative statements. See [implementation status and limits](https://hupe1980.github.io/openadr/docs/status/).
-
-```console
-$ cargo test --all-features
-$ cargo xtask spec-sync && cargo xtask check-model        # the wire model against the pinned spec
-$ cargo xtask check-messages                              # generated messages, both verdicts
-$ cargo test --all-features --test interop -- --ignored   # the suite against other VTNs
-```
-
-The weekly [Interop workflow](https://github.com/hupe1980/openadr/actions/workflows/interop.yml)
-publishes a dated HTML report and JSON for each peer image it measured.
+What is tested, and what is not included, is on the
+[status page](https://hupe1980.github.io/openadr/docs/status/). The weekly
+[Interop workflow](https://github.com/hupe1980/openadr/actions/workflows/interop.yml) publishes a dated
+report for each VTN it measured.
 
 ## Specification
 
@@ -167,12 +153,9 @@ adapters (`ClientBuilder::adapter`) rather than looser types. Every ambiguity an
 [Reading the specification](https://hupe1980.github.io/openadr/docs/spec-notes/).
 
 The specification is published by the [OpenADR Alliance](https://www.openadr.org/specification),
-free with registration. Its **OpenAPI document** and **enumeration files** are Apache-2.0: the VTN
-serves a transcoded copy of the first, and `schema` is generated from the second, both attributed.
-The Definition and User Guide are the Alliance's copyright and are not redistributed. The 1.1.0
-OpenAPI document is vendored in `spec/`; it and the Definition are pinned by SHA-256 in `spec.lock`.
-`cargo xtask spec-sync` fetches the
-[enumeration schemas](https://github.com/oadr3-org/openadr3-schemas) at the commit `spec.lock` pins.
+free with registration. Its OpenAPI document and
+[enumeration files](https://github.com/oadr3-org/openadr3-schemas) are Apache-2.0 and used here with
+attribution; the Definition and User Guide are the Alliance's copyright and are not redistributed.
 This project is independent of the Alliance.
 
 ## Contributing

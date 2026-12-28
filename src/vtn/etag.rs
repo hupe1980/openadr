@@ -31,6 +31,7 @@
 //! entirely rather than merely ignoring `If-None-Match`. A validator a server will not honour is
 //! worse than none: the client stores it, revalidates for ever and never gets a `304`.
 
+use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
@@ -89,8 +90,9 @@ pub fn matches_if_none_match(headers: &HeaderMap, tag: &str) -> bool {
 /// reasonably conclude that caching was on.
 #[derive(Debug)]
 pub struct Cached {
-    body: Vec<u8>,
+    body: Bytes,
     etag: Option<String>,
+    link: Option<HeaderValue>,
     not_modified: bool,
 }
 
@@ -101,26 +103,43 @@ impl Cached {
         request_headers: &HeaderMap,
         enabled: bool,
     ) -> Result<Self, serde_json::Error> {
-        let body = serde_json::to_vec(value)?;
-        if !enabled {
-            return Ok(Self {
-                body,
-                etag: None,
-                not_modified: false,
-            });
-        }
-        let etag = entity_tag(&body);
-        let not_modified = matches_if_none_match(request_headers, &etag);
-        Ok(Self {
-            body,
-            etag: Some(etag),
-            not_modified,
-        })
+        Self::linked(value, None, request_headers, enabled)
     }
 
-    /// The opaque entity tag, quoted and without the `W/` prefix; `None` when caching is off.
-    pub fn etag(&self) -> Option<&str> {
-        self.etag.as_deref()
+    /// The same, for one page of a collection whose `Link` header names the next.
+    ///
+    /// The tag covers the link: a full last page and the same page once more objects follow it have
+    /// one body, and a `304` for the second would keep a poller from ever seeing the rest.
+    pub fn linked<T: serde::Serialize>(
+        value: &T,
+        link: Option<HeaderValue>,
+        request_headers: &HeaderMap,
+        enabled: bool,
+    ) -> Result<Self, serde_json::Error> {
+        let body = Bytes::from(serde_json::to_vec(value)?);
+        let etag = enabled.then(|| match &link {
+            None => entity_tag(&body),
+            Some(link) => entity_tag(&[&body, link.as_bytes()].concat()),
+        });
+        Ok(Self::tagged(body, etag, link, request_headers))
+    }
+
+    /// From bytes and a tag computed earlier, for a document that does not change while serving.
+    pub(super) fn tagged(
+        body: Bytes,
+        etag: Option<String>,
+        link: Option<HeaderValue>,
+        request_headers: &HeaderMap,
+    ) -> Self {
+        let not_modified = etag
+            .as_deref()
+            .is_some_and(|tag| matches_if_none_match(request_headers, tag));
+        Self {
+            body,
+            etag,
+            link,
+            not_modified,
+        }
     }
 }
 
@@ -149,6 +168,9 @@ impl IntoResponse for Cached {
             header::CACHE_CONTROL,
             HeaderValue::from_static(CACHE_CONTROL),
         );
+        if let Some(link) = self.link {
+            headers.insert(header::LINK, link);
+        }
         // Belt as well as braces: `private` keeps a conformant shared cache out, and `Vary` keeps
         // one that stores the response anyway from serving it to a different identity.
         headers.insert(header::VARY, HeaderValue::from_static("authorization"));
@@ -213,7 +235,7 @@ mod tests {
     fn a_matching_tag_yields_304_with_no_body() {
         let value = serde_json::json!({"programName": "tou"});
         let first = Cached::json(&value, &HeaderMap::new(), true).unwrap();
-        let tag = first.etag().expect("caching is on").to_string();
+        let tag = first.etag.as_deref().expect("caching is on").to_string();
 
         let second = Cached::json(&value, &headers(&tag), true).unwrap();
         let response = second.into_response();
@@ -227,7 +249,7 @@ mod tests {
         // `If-None-Match` uses anyway, so no `304` is lost.
         let value = serde_json::json!({"programName": "tou"});
         let cached = Cached::json(&value, &HeaderMap::new(), true).unwrap();
-        let tag = cached.etag().expect("caching is on").to_string();
+        let tag = cached.etag.as_deref().expect("caching is on").to_string();
         let response = cached.into_response();
         let sent = response
             .headers()
@@ -253,7 +275,7 @@ mod tests {
         let value = serde_json::json!({"programName": "tou"});
         let tag = entity_tag(&serde_json::to_vec(&value).unwrap());
         let cached = Cached::json(&value, &headers(&tag), false).unwrap();
-        assert_eq!(cached.etag(), None);
+        assert_eq!(cached.etag, None);
         let response = cached.into_response();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(

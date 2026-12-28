@@ -279,11 +279,11 @@ async fn require_own_ven(
     ven_id: &crate::model::ObjectId,
 ) -> Result<(), ApiError> {
     // Scope first, so a token without it is refused before any lookup.
-    if !ctx.is_business_logic() {
+    if !ctx.reads_everything() {
         ctx.require(Scope::ReadVenObjects)?;
     }
     let ven = state.storage.get_ven(ven_id).await?;
-    if ctx.is_business_logic() {
+    if ctx.reads_everything() {
         return Ok(());
     }
     if ctx.principal.client_id.as_ref() == Some(&ven.client_id) {

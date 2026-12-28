@@ -2,6 +2,9 @@
 title = "Reading the specification"
 description = "Where the OpenADR 3 specification is ambiguous or self-contradictory, what this implementation chose, and its optional additions."
 weight = 120
+
+[extra]
+seo_title = "OpenADR 3 release 1.1.0: ambiguities and errata"
 +++
 
 Where the OpenADR 3 specification, release 1.1.0, is ambiguous or self-contradictory, and where this
@@ -124,22 +127,15 @@ Reported to the OpenADR Alliance.
 
 ## Deliberate departures
 
-### One VEN object per `clientID`
+### Another client's object reads as `404`, not `403`
 
-The specification states no cardinality. But neither a VEN's `venRequest` nor its `resourceRequest`
-carries an identity — the VTN infers both from the token — so a second VEN object for the same
-client makes `PUT /vens/{id}` and VEN-written resource creation ambiguous.
+A targeted object that does not match a VEN's granted targets is a `404`; the Definition requires it
+`[Def §Object Privacy]`. For the objects a VEN owns — `ven`, `resource`, `subscription` and `report` —
+it says only that a list holds the caller's own, and names no status for another client's id.
 
-**We enforce one VEN per client**, returning `409` on the second. An aggregator uses one VEN with
-many resources, or one credential per VEN.
-
-### A hidden object reads as `404`, not `403`
-
-The specification says a non-matching read returns an empty set, and is silent about single-object
-reads.
-
-**We return `404`**, because a `403` would confirm the object exists. VEN-scoped notifier topics
-work the same way: asking for another VEN's topics gives `404`, so ids cannot be enumerated.
+**We return `404` there too**, for reads, updates and deletes, because a `403` would confirm the object
+exists. VEN-scoped notifier topics work the same way: asking for another VEN's topics gives `404`, so
+ids cannot be enumerated.
 
 ### A no-op `PUT` does not bump `modificationDateTime`
 
@@ -217,7 +213,7 @@ None of these change a specified shape; a client that ignores them sees a confor
 | `GET /health` | Outside the API's base path. Reports storage reachability and the notification backlog — pending, abandoned, and the age of the oldest undelivered entry. |
 | `GET /metrics` | Prometheus exposition, outside the base path. Request rate and latency by matched route, delivery outcomes by channel, and the outbox gauges. |
 | `GET /admin/outbox`, `POST /admin/outbox/retry` | Outside the base path, business logic's. How an operator acts on `dead: 4` from `/health`. Neither returns a notification body or a subscriber's `bearerToken`. |
-| `POST /internal/mqtt/auth`, `/internal/mqtt/acl` | Outside the base path; a private contract between this VTN and its broker. The specification requires the VTN to stop one VEN subscribing to another's topics and leaves the mechanism out of scope; this is the mechanism, in the shape EMQX and `mosquitto-go-auth` call. |
+| `POST /internal/mqtt/{auth,acl}`, `/internal/mosquitto/{auth,acl}` | Outside the base path; a private contract between this VTN and its broker, behind a shared secret. The specification requires the VTN to stop one VEN subscribing to another's topics and leaves the mechanism out of scope; this is the mechanism. |
 | `GET /notifiers/mqtt/topics/vens/{venID}/reports` and `…/subscriptions` | 1.1.0 defines VEN-scoped topic endpoints for events, programmes and resources only. Reports and subscriptions are owned objects, published to per-VEN topics too; these endpoints make those topics discoverable. |
 
 ---
@@ -269,9 +265,8 @@ so one broker can serve several VTNs.
 
 **Broker access control.** The specification says a VTN "MUST" enforce topic access "by any means
 necessary" and leaves the mechanism out of scope. The broker must refuse cross-VEN subscriptions;
-the VTN answers its authorization callbacks at `POST /internal/mqtt/auth` and `/internal/mqtt/acl`,
-in the shape EMQX and `mosquitto-go-auth` call. Pointing the broker at them is deployment
-configuration.
+the VTN answers its authorization callbacks, for EMQX and for Mosquitto. Pointing the broker at them
+is deployment configuration.
 
 **Which objects a VEN's private topic carries.** `program` and `event` copies are filtered by
 targeting and carry only that VEN's own targets — `targets` trimmed to its grant, and only the
@@ -279,32 +274,20 @@ targeting and carry only that VEN's own targets — `targets` trimmed to its gra
 filtered by *ownership*: a report carries no targets, so the targeting rule would admit every VEN.
 
 **Webhook retry and abandonment.** The specification asks a VTN to "retry to some degree, but not
-constantly and not forever", to back off, and to mark a persistently unreachable endpoint broken.
-Our defaults, all configurable: eight attempts, exponential backoff from two seconds capped at five
-minutes, and a `4xx` other than `408` or `429` never retried. An entry that exhausts its attempts is
-*abandoned*, not deleted: it stays queryable and is counted by `GET /health`.
+constantly and not forever". By default there are sixteen attempts over about four hours, and a `4xx`
+other than `408` or `429` is never retried. What was given up on stays queryable: see
+[retry and abandonment](@/docs/notifications.md#retry-and-abandonment).
 
 **When the recipients of a notification are decided.** At write time, inside the transaction. A
-subscription created after an event is not told about that event, matching the specification's
-framing that conditions are evaluated when the operation happens.
+subscription created after an event is not told about that event.
 
-**Notifications are queued, not delivered inline.** A write records one row per entitled recipient
-in the same transaction as the object, and a dispatcher delivers afterwards. A notification can
-arrive slightly after the response that caused it, and survives a VTN restart. A refused change
-announces nothing; an accepted change is always announced eventually — including objects a cascade
-removes, so deleting a programme announces its events and reports too.
+**Notifications are queued, not delivered inline.** One can arrive slightly after the response that
+caused it, and it survives a restart. Deleting a programme announces its events and reports too.
 
-**Delivery is at least once.** A dispatcher can deliver and die before recording it, so an entry may
-be delivered again. Every notification carries the object's identity and its
-`modificationDateTime`, so a receiver can recognise a repeat; `X-OpenADR-Attempt` says which try
-this is.
+**Delivery is at least once.** A repeat carries the same object id and `modificationDateTime`.
 
-**Callback address checks.** Refused: plain HTTP, and any host that is or resolves to a loopback,
-private, link-local, carrier-grade-NAT, multicast, reserved, IPv6 unique-local, IPv4-mapped-IPv6, NAT64 or `localhost` address. The
-URL as written is checked when the subscription is created and again before each delivery; what a
-*name* resolves to is checked inside the HTTP client's own resolver, so the inspected answer is the
-one the socket connects to. A subscription is not created until its endpoint answers the echo
-challenge.
+**Callback address checks.** Only public `https` addresses are called: see
+[Security](@/docs/security.md#webhooks-the-threat-model-is-the-vtn-itself).
 
 **`GET /notifiers` reports what this VTN can actually deliver.** The specification expects
 `WEBHOOK: true` from a conformant VTN; a VTN started without a webhook transport reports `false`, so
@@ -315,13 +298,7 @@ a subscriber is not left waiting for notifications that never come. The same VTN
 and allow private payload types. We default to `warn`: unknown types pass silently, known types
 that contradict their enumeration are logged. `strict` and `off` are configurable.
 
-**Token issuance.** `POST /auth/token` is optional. A VTN configured to delegate answers `501` and
-points at `GET /auth/server`. One configured with `internal-auth` runs the client-credentials grant
-itself:
-
-- secrets are stored Argon2id-hashed;
-- an unknown `client_id` costs the same as a known one, so response time does not enumerate clients;
-- a client may ask for fewer scopes than it holds, never more;
-- errors are RFC 6749 `authError` bodies with a `400`, including `invalid_client`, because §5.2
-  requires `401` only when the client authenticated through the `Authorization` header, and here the
-  credentials are in the body.
+**Token issuance.** `POST /auth/token` is optional and answers `501` on a VTN that delegates. With
+`internal-auth`, `invalid_client` is a `400`, because RFC 6749 §5.2 requires `401` only when the client
+authenticated through the `Authorization` header. See
+[Authentication](@/docs/authentication.md#its-own-token-endpoint).

@@ -14,6 +14,8 @@
 //! * `check-paths`— fail if the VTN's routes or their scopes no longer match it
 //! * `trace`      — fail if a MUST or SHALL of the Definition sits in a section nothing cites;
 //!   `--update` rewrites the checked-in section index from a local copy of the Definition
+//! * `check-docs` — run the commands of the pages against a VTN, and compile their Rust ([`docs`])
+//! * `check-claims` — fail if a version, a count or a name written by hand is stale ([`claims`])
 //! * `check-concepts` — fail if a `D`/`R`/`B` citation or a `concepts/` link does not resolve
 //!
 //! The payload table is the one place where a change upstream would otherwise pass unnoticed: a new
@@ -32,7 +34,9 @@ use serde_yaml_ng::Value;
 
 use crate::pin::{PIN_PATH, SpecLock, read_verified};
 
+mod claims;
 mod concepts;
+mod docs;
 mod inputs;
 mod messages;
 mod mirror;
@@ -103,6 +107,8 @@ fn main() -> Result<()> {
             )
             .map(drop)
         }
+        "check-docs" => docs::run(&root()),
+        "check-claims" => claims::run(&root()),
         "check-concepts" => concepts::run(&root(), false),
         "concepts-index" => concepts::run(&root(), true),
         other => {
@@ -121,6 +127,8 @@ fn main() -> Result<()> {
                  trace           fail if a MUST or SHALL sits in a section nothing cites\n\
                  trace --update  rewrite the Definition's section index from a local copy\n\
                  inputs          report which inputs nobody here owns have moved (--update, --markdown)\n\
+                 check-docs      run the pages' commands against a VTN and compile their Rust\n\
+                 check-claims    fail if a version, a count or a name written by hand is stale\n\
                  check-concepts  fail if a D/R/B citation or a concepts link does not resolve\n\
                  concepts-index  regenerate concepts/DECISIONS_INDEX.md"
             );

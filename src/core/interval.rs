@@ -1,21 +1,21 @@
-//! Turning an event's declared intervals into absolute time windows.
+//! Turning an event's declared intervals into absolute windows with the values in force.
 //!
-//! This is where most of the specification's subtlety lives. An event may state its timing once and
-//! let every interval inherit it; an interval may override any field; a missing start means "right
-//! after the previous one"; `0001-01-01` means "now"; `P9999Y` means "no end"; a scalar payload
-//! carrying several values silently subdivides its interval; and `event.duration` can loop or
-//! truncate the whole sequence.
-//!
-//! All of it is resolved here, once, against an injected [`Clock`](super::Clock) — so the rest of
-//! the crate, and every test, works with plain absolute windows.
+//! An interval inherits what it does not state; a missing start means "after the previous one";
+//! `0001-01-01T00:00:00Z` means "now"; `P9999Y` means "no end"; a scalar payload with several values
+//! divides its interval; and `event.duration` repeats or cuts the whole list. All of it is resolved
+//! here, against a "now" the caller gives.
 
-use crate::std_shim::{BTreeMap, ToString, Vec, vec};
+use alloc::sync::Arc;
 
 use crate::model::{
-    Duration, EventPayloadDescriptor, EventRequest, Interval, IntervalPeriod, ReportResource,
-    StartTime, Timestamp, resolve_payload_type,
+    EventPayloadDescriptor, EventRequest, Interval, IntervalPeriod, PayloadType, ReportResource,
+    StartTime, Timestamp, ValuesMap, objects::find_payload,
 };
 use crate::schema;
+use crate::std_shim::{BTreeMap, Vec, vec};
+
+use super::layout::{Placed, Window, layout};
+use super::sequence::IntervalSequence;
 
 /// An interval resolved to absolute time.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,18 +24,16 @@ pub struct ExpandedInterval {
     pub id: i32,
     /// Position in the event's interval list.
     pub index: usize,
-    /// Which repetition of the interval sequence this is (`event.duration` looping).
-    pub occurrence: u32,
-    /// Which sub-interval of a multi-value payload this is.
+    /// Which repetition of the interval list this is (`event.duration` looping).
+    pub occurrence: u64,
+    /// Which part of the interval this is, when a multi-valued payload divides it.
     pub subinterval: u32,
     /// Absolute start.
     pub start: Timestamp,
     /// Absolute end, or `None` for an open-ended interval.
     pub end: Option<Timestamp>,
-    /// Maximum offset a client may apply to `start`, in either direction.
-    pub randomize_start: Option<Duration>,
-    /// The payloads in force during this window.
-    pub payloads: Vec<crate::model::ValuesMap>,
+    /// The payloads in force during this window, each with the values in force.
+    pub payloads: Vec<Arc<ValuesMap>>,
 }
 
 impl ExpandedInterval {
@@ -50,28 +48,8 @@ impl ExpandedInterval {
     }
 
     /// The payload of a type in force during this window, if any.
-    pub fn payload(&self, payload_type: impl AsRef<str>) -> Option<&crate::model::ValuesMap> {
-        crate::model::objects::find_payload(&self.payloads, payload_type.as_ref())
-    }
-}
-
-/// A window moved by `offset` seconds, or left where it was if moving it leaves the timestamp
-/// range: a hostile `randomizeStart` must not stop a VEN acting on the event at all.
-fn shifted(
-    start: Timestamp,
-    end: Option<Timestamp>,
-    offset: i64,
-) -> (Timestamp, Option<Timestamp>) {
-    if offset == 0 {
-        return (start, end);
-    }
-    let Ok(moved) = start.checked_add_seconds(offset) else {
-        return (start, end);
-    };
-    match end.map(|e| e.checked_add_seconds(offset)) {
-        None => (moved, None),
-        Some(Ok(e)) => (moved, Some(e)),
-        Some(Err(_)) => (start, end),
+    pub fn payload(&self, payload_type: impl AsRef<str>) -> Option<&ValuesMap> {
+        find_payload(self.payloads.iter().map(Arc::as_ref), payload_type.as_ref())
     }
 }
 
@@ -84,20 +62,27 @@ pub enum ExpandError {
         /// Position of the offending interval.
         index: usize,
     },
-    /// An interval had no duration and none could be inherited, so the next start is unknown.
-    #[error("interval {index} has no duration, so the following interval's start is undefined")]
+    /// An interval has no duration, and the next one does not say when it ends.
+    #[error("interval {index} has no duration, and the next interval states no later start")]
     NoDuration {
         /// Position of the offending interval.
         index: usize,
     },
+    /// An interval's duration runs backwards.
+    #[error("interval {index} has a negative duration")]
+    NegativeDuration {
+        /// Position of the offending interval.
+        index: usize,
+    },
     /// Arithmetic left the representable range.
-    #[error("interval {index} overflows the representable time range: {detail}")]
+    #[error("interval {index} leaves the representable time range")]
     OutOfRange {
         /// Position of the offending interval.
         index: usize,
-        /// The underlying message.
-        detail: crate::std_shim::String,
     },
+    /// The event's own `duration` runs backwards or leaves the representable range.
+    #[error("the event's duration is negative or leaves the representable time range")]
+    Lifespan,
     /// A report interval has no timing of its own and no event was given to correlate it with.
     #[error(
         "report interval {index} (id {id}) has no timing of its own; expand it with the event it answers"
@@ -139,11 +124,11 @@ pub enum ExpandError {
 
 /// One reader's draw for `randomizeStart` `[UG §intervalPeriod.randomizeStart]`.
 ///
-/// Derived from a seed and the event version, never drawn at random: a VEN that restarted
-/// mid-event and drew again would jump, switching twice or not at all, which is worse for the grid
-/// than not randomizing. A new version of the event (a later `modificationDateTime`) draws afresh.
-/// FNV-1a because it is four lines, integer-only for `no_std`, and the requirement is "spread out",
-/// not "unpredictable": guessing when one charger switches teaches nothing the feeder does not show.
+/// Derived from a seed and the event version, not drawn at random, so a VEN that restarts mid-event
+/// does not switch twice. A new version of the event (a later `modificationDateTime`) draws afresh.
+///
+/// Give every VEN its own seed, such as a hash of its name: a fleet that shares one moves together,
+/// which is what `randomizeStart` exists to prevent. The draw is spread out, not unpredictable.
 ///
 /// ```
 /// use openadr::core::StartJitter;
@@ -175,9 +160,9 @@ impl StartJitter {
     }
 
     /// The offset in whole seconds, in `[-window, +window]`, for the interval at `index` that
-    /// declared a window of `window` seconds. A window of zero or less is no offset.
+    /// declared a window of `window` seconds. Only the window's magnitude counts.
     pub fn offset(&self, index: usize, window: i64) -> i64 {
-        if window <= 0 {
+        if window == 0 {
             return 0;
         }
         let mut hash = self.key;
@@ -189,25 +174,23 @@ impl StartJitter {
         hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
         hash ^= hash >> 33;
         // Bounded so `2 * window + 1` and the cast below cannot overflow; no clock spans it anyway.
-        let window = window.min(i64::MAX / 4);
+        let window = window.saturating_abs().min(i64::MAX / 4);
         let span = window as u64 * 2 + 1;
         (hash % span) as i64 - window
     }
 }
 
-/// Expands events into absolute intervals.
+/// Expands events and reports into absolute intervals.
 #[derive(Debug, Clone)]
 pub struct IntervalExpander {
     now: Timestamp,
     limit: usize,
     jitter: Option<StartJitter>,
+    descriptors: Arc<[EventPayloadDescriptor]>,
 }
 
 impl IntervalExpander {
     /// Default ceiling on how many intervals one expansion may produce.
-    ///
-    /// A looping event (`duration: P9999Y`) is unbounded by construction, so every expansion is
-    /// bounded either by a window or by this limit.
     pub const DEFAULT_LIMIT: usize = 10_000;
 
     /// An expander that resolves "now" to `now`.
@@ -216,15 +199,12 @@ impl IntervalExpander {
             now,
             limit: Self::DEFAULT_LIMIT,
             jitter: None,
+            descriptors: Arc::from([]),
         }
     }
 
-    /// An expander reading the current time from a clock.
-    pub fn new(clock: &dyn super::Clock) -> Self {
-        Self::at(clock.now())
-    }
-
     /// Change the safety limit.
+    #[must_use]
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
@@ -232,17 +212,28 @@ impl IntervalExpander {
 
     /// Apply `randomizeStart` as this reader `[UG §intervalPeriod.randomizeStart]`.
     ///
-    /// Without a jitter nothing shifts, which is what a VTN, a report or a conformance check wants:
-    /// the event as written. With one, every interval's start *and* end move, before anything
-    /// resolves overlaps or asks what is in force — so the instant a VEN acts is the shifted one.
+    /// Without a jitter nothing shifts, which is what a VTN or a report wants: the event as
+    /// written. With one, an interval's start *and* end move, in every repetition by the same
+    /// amount. [`sequence`](Self::sequence), and so a report schedule, is never moved.
     ///
     /// The first interval's own window, or else the event's, gives the first offset; every later
     /// interval moves by the same amount, so contiguous intervals stay contiguous, unless it
     /// declares a window of its own, which draws a new offset for it and the intervals after it.
-    /// An interval that starts "now" is never moved earlier: the draw's magnitude is used, since a
-    /// negative shift of "now" is "now" and would collapse half a fleet onto one instant.
+    /// An interval that starts "now" is never moved earlier: it moves by the draw's magnitude.
+    #[must_use]
     pub fn with_jitter(mut self, jitter: StartJitter) -> Self {
         self.jitter = Some(jitter);
+        self
+    }
+
+    /// Resolve payload labels the event does not describe through its programme's
+    /// `eventPayloadDescriptors` `[UG §7.6]`.
+    #[must_use]
+    pub fn with_descriptors(
+        mut self,
+        descriptors: impl Into<Arc<[EventPayloadDescriptor]>>,
+    ) -> Self {
+        self.descriptors = descriptors.into();
         self
     }
 
@@ -251,104 +242,60 @@ impl IntervalExpander {
         self.now
     }
 
-    /// Expand one pass of the event's interval list, ignoring `event.duration` looping.
-    pub fn expand(&self, event: &EventRequest) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        self.expand_pass(event)
-    }
-
-    /// The event's interval sequence, addressable past the end of its declared list.
-    ///
-    /// See [`IntervalSequence`]. This is the one place the repetition arithmetic lives; both
-    /// [`IntervalExpander::expand_window`] and report scheduling read it, so a looping tariff
-    /// cannot mean one thing to a timeline and another to a report.
+    /// The event's own intervals, as a sequence that repeats if the event does.
     pub fn sequence(&self, event: &EventRequest) -> Result<IntervalSequence, ExpandError> {
-        let base = self.expand_pass(event)?;
-
-        // No declared intervals, but an `intervalPeriod` with both a start and a duration: the
-        // interval structure is *implied* — one interval of that duration, repeating from that
-        // start `[UG §7.3 'report-only' event with implied intervals, §8.7, §8.8]`. The count is
-        // not in the event at all; a report descriptor's `numIntervals` supplies it.
-        if base.is_empty() {
-            let Some(period) = event.interval_period.as_ref() else {
-                return Ok(IntervalSequence::empty());
-            };
-            let (Some(start), Some(duration)) = (period.start.as_ref(), period.duration.as_ref())
-            else {
-                return Ok(IntervalSequence::empty());
-            };
-            let start = start.resolve(self.now);
-            let end = duration
-                .checked_add_to(start)
-                .map_err(|e| ExpandError::OutOfRange {
-                    index: 0,
-                    detail: e.to_string(),
-                })?;
-            // `P9999Y` as the tick would make every repetition nine thousand years long, which is
-            // not an interval structure. Treat it as no structure at all.
-            let Some(end) = end.filter(|e| *e > start) else {
-                return Ok(IntervalSequence::empty());
-            };
-            let implied = ExpandedInterval {
-                id: 0,
-                index: 0,
-                occurrence: 0,
-                subinterval: 0,
-                start,
-                end: Some(end),
-                randomize_start: period.randomize_start.clone(),
-                payloads: Vec::new(),
-            };
-            return Ok(IntervalSequence {
-                period: Some(end.as_nanosecond() - start.as_nanosecond()),
-                start,
-                lifespan_end: self.lifespan_end(event, start)?,
-                implied: true,
-                base: vec![implied],
-            });
+        if is_cancellation(event) {
+            return Ok(IntervalSequence::cancelled());
         }
-
-        // Intervals may declare their own starts, so the list order is not the time order. The
-        // sequence spans from the earliest start to the latest end.
-        let start = base
-            .iter()
-            .map(|i| i.start)
-            .min()
-            .expect("base is not empty");
-        // One open-ended interval cannot be followed by anything: there is no "after", so nothing
-        // repeats however long `event.duration` is.
-        let sequence_end = if base.iter().any(|i| i.end.is_none()) {
-            None
-        } else {
-            base.iter().filter_map(|i| i.end).max()
+        let placed = self.place(event)?;
+        if !placed.is_empty() {
+            return IntervalSequence::new(placed, event.duration.as_ref(), false);
+        }
+        // No intervals, but a start and a duration: one interval is implied, and repeats.
+        let Some(period) = event
+            .interval_period
+            .as_ref()
+            .filter(|p| implies_intervals(p))
+        else {
+            return Ok(IntervalSequence::unplaced());
         };
-        let period = sequence_end
-            .map(|e| e.as_nanosecond() - start.as_nanosecond())
-            .filter(|p| *p > 0)
-            .filter(|p| {
-                event
-                    .duration
-                    .as_ref()
-                    .is_some_and(|d| d.is_forever() || self.duration_exceeds(d, *p, start))
-            });
-
-        Ok(IntervalSequence {
-            base,
-            period,
-            start,
-            lifespan_end: self.lifespan_end(event, start)?,
-            implied: false,
-        })
+        let implied = [Interval::new(0, Vec::new())];
+        let placed = layout(self.now, Some(period), &implied, no_start)?;
+        IntervalSequence::new(placed, event.duration.as_ref(), true)
     }
 
-    /// Expand the event across a time window, applying `event.duration` looping and truncation.
+    /// One pass through the event's interval list, in list order, whatever `event.duration` says.
+    pub fn expand(&self, event: &EventRequest) -> Result<Vec<ExpandedInterval>, ExpandError> {
+        if is_cancellation(event) {
+            return Ok(Vec::new());
+        }
+        let intervals = event.intervals.as_deref().unwrap_or_default();
+        let labels = self.labels(event);
+        let offsets = self.offsets(event);
+        let mut out = Vec::with_capacity(intervals.len());
+        for (placed, interval) in self.place(event)?.iter().zip(intervals) {
+            let pieces = Pieces::of(interval, &labels, self.limit)?;
+            for (subinterval, window, payloads) in pieces.within(placed.starts, placed.ends) {
+                self.has_room(out.len())?;
+                let (start, end) = shifted(window, offsets[placed.index]);
+                out.push(ExpandedInterval {
+                    id: placed.id,
+                    index: placed.index,
+                    occurrence: 0,
+                    subinterval,
+                    start,
+                    end,
+                    payloads,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The intervals that overlap `[from, to)`, with `event.duration` applied.
     ///
-    /// The window bounds the *result*, not the intervals: an interval that straddles `to` is
-    /// returned whole. What does shorten an interval is the event's own `duration`, which truncates
-    /// the sequence `[UG §7.3]` — that is a property of the event, not of who is looking at it.
-    ///
-    /// A repeating event is not walked repetition by repetition from wherever the sequence began.
-    /// An event that has repeated every second since 2020 has two hundred million repetitions
-    /// before today, and counting them is arithmetic rather than a search.
+    /// An interval that straddles an edge is returned whole. Repetitions before `from` cost
+    /// nothing, however many there are.
     pub fn expand_window(
         &self,
         event: &EventRequest,
@@ -356,82 +303,98 @@ impl IntervalExpander {
         to: Timestamp,
     ) -> Result<Vec<ExpandedInterval>, ExpandError> {
         let sequence = self.sequence(event)?;
-        if sequence.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(range) = sequence.indices_overlapping(from, to) else {
-            return Ok(Vec::new());
+        let implied = [Interval::new(0, Vec::new())];
+        let intervals = match event.intervals.as_deref() {
+            Some(intervals) if !intervals.is_empty() => intervals,
+            _ => &implied,
         };
-        let count = range.end.saturating_sub(range.start);
-        if count > self.limit as u64 {
-            return Err(ExpandError::TooManyIntervals { limit: self.limit });
-        }
+        let labels = self.labels(event);
+        let offsets = self.offsets(event);
+        let positions = self.positions(&sequence, &offsets, from, to)?;
 
-        let mut out = Vec::with_capacity(count as usize);
-        for index in range {
-            match sequence.get(index) {
-                Ok(Some(iv)) => out.push(iv),
-                // Past the event's own end. Intervals may declare their own starts, so the list
-                // order is not the time order and a later index may still be inside — skip rather
-                // than stop.
-                Ok(None) => continue,
-                Err(e) => return Err(e),
+        let mut pieces: Vec<Option<Pieces>> = vec![None; intervals.len()];
+        let mut out = Vec::new();
+        for position in positions {
+            let Some(interval) = sequence.unclipped(position) else {
+                // Past the representable range.
+                continue;
+            };
+            let index = interval.index;
+            let offset = offsets.get(index).copied().unwrap_or(0);
+            let whole = (interval.start, interval.end);
+            if !overlaps(shifted(whole, offset), from, to) {
+                continue;
+            }
+            let pieces = match &mut pieces[index] {
+                Some(pieces) => pieces,
+                empty => empty.insert(Pieces::of(&intervals[index], &labels, self.limit)?),
+            };
+            for (subinterval, window, payloads) in pieces.within(interval.start, interval.end) {
+                let Some(window) = sequence.clip(window).map(|w| shifted(w, offset)) else {
+                    break;
+                };
+                if !overlaps(window, from, to) {
+                    continue;
+                }
+                self.has_room(out.len())?;
+                out.push(ExpandedInterval {
+                    id: interval.id,
+                    index,
+                    occurrence: interval.occurrence,
+                    subinterval,
+                    start: window.0,
+                    end: window.1,
+                    payloads,
+                });
             }
         }
-        Ok(select(out, from, to))
+        Ok(out)
     }
 
-    /// When the event stops, per `event.duration` (User Guide §7.3).
+    /// The positions whose intervals can overlap `[from, to)` once moved, in time order.
     ///
-    /// `None` means it never stops.
-    pub fn lifespan_end(
+    /// Looked for separately for each offset: an offset may be years, and what lies between here
+    /// and there is nobody's concern.
+    fn positions(
         &self,
-        event: &EventRequest,
-        sequence_start: Timestamp,
-    ) -> Result<Option<Timestamp>, ExpandError> {
-        match &event.duration {
-            None => Ok(None),
-            Some(d) if d.is_forever() => Ok(None),
-            Some(d) => d
-                .checked_add_to(sequence_start)
-                .map_err(|e| ExpandError::OutOfRange {
-                    index: 0,
-                    detail: e.to_string(),
-                }),
+        sequence: &IntervalSequence,
+        offsets: &[i64],
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<u64>, ExpandError> {
+        let mut found = BTreeMap::new();
+        let mut positions = Vec::new();
+        let mut inside = 0_u64;
+        let len = sequence.declared_len() as u64;
+        for (slot, index) in (0..).zip(sequence.indices()) {
+            let offset = offsets.get(index).copied().unwrap_or(0);
+            let repetitions = found.entry(offset).or_insert_with(|| {
+                let back = offset.saturating_neg();
+                sequence.repetitions(
+                    from.checked_add_seconds(back).unwrap_or(from),
+                    to.checked_add_seconds(back).unwrap_or(to),
+                )
+            });
+            // All but the three outermost on either side are wholly inside, and each is at least one
+            // interval found. The exact count is taken as they are.
+            inside += (repetitions.end - repetitions.start).saturating_sub(6);
+            if inside > self.limit as u64 {
+                return Err(ExpandError::TooManyIntervals { limit: self.limit });
+            }
+            positions.extend(repetitions.clone().map(|k| k * len + slot));
         }
-    }
-
-    fn duration_exceeds(&self, d: &Duration, period_nanos: i128, anchor: Timestamp) -> bool {
-        match d.checked_add_to(anchor) {
-            Ok(Some(end)) => (end.as_nanosecond() - anchor.as_nanosecond()) > period_nanos,
-            _ => false,
-        }
-    }
-
-    fn expand_pass(&self, event: &EventRequest) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        let intervals = event.intervals.as_deref().unwrap_or_default();
-        if is_cancellation(event) {
-            return Ok(Vec::new());
-        }
-        self.expand_list(
-            event.interval_period.as_ref(),
-            intervals,
-            &Untimed::Refuse,
-            event.payload_descriptors.as_deref().unwrap_or_default(),
-        )
+        positions.sort_unstable();
+        Ok(positions)
     }
 
     /// Resolve a report resource's intervals to absolute windows.
     ///
-    /// The rules are the event's — the resource's `intervalPeriod` is the default, an interval's own
-    /// period overrides it, a missing start follows the previous interval, sentinels resolve against
-    /// [`now`](Self::now) — so a report reads exactly as the event it answers.
+    /// The rules are the event's: the resource's `intervalPeriod` is the default, an interval's own
+    /// period overrides it, a missing start follows the previous interval.
     ///
-    /// A report may also carry no timing at all and name the event's intervals by `id` instead
-    /// `[UG §7.6 interval id]`. Such an interval takes the window of the event interval with that
-    /// `id` — the whole interval, however the event subdivided it — so pass the event. An `id`
-    /// names one window only while the event does not repeat; for a looping event this refuses
-    /// rather than guess the occurrence ([`ExpandError::AmbiguousOccurrence`]).
+    /// A report may also carry no timing and name the event's intervals by `id`
+    /// `[UG §7.6 interval id]`; pass the event to place those. An `id` of a repeating event names
+    /// many windows, so it is refused ([`ExpandError::AmbiguousOccurrence`]).
     ///
     /// ```
     /// use openadr::core::IntervalExpander;
@@ -453,482 +416,300 @@ impl IntervalExpander {
         resource: &ReportResource,
         event: Option<&EventRequest>,
     ) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        let sequence = event.map(|e| self.sequence(e)).transpose()?;
-        let untimed = match &sequence {
-            None => Untimed::NoEvent,
-            Some(s) if s.repeats() => Untimed::Ambiguous,
-            Some(s) => {
-                let mut windows: BTreeMap<i32, (Timestamp, Option<Timestamp>)> = BTreeMap::new();
-                for iv in s.declared() {
-                    windows
-                        .entry(iv.id)
-                        .and_modify(|(start, end)| {
-                            *start = (*start).min(iv.start);
-                            *end = end.zip(iv.end).map(|(a, b)| a.max(b));
-                        })
-                        .or_insert((iv.start, iv.end));
-                }
-                Untimed::Event(windows)
-            }
-        };
-        self.expand_list(
-            resource.interval_period.as_ref(),
-            &resource.intervals,
-            &untimed,
-            // Report payloads never subdivide, labelled or not.
-            &[],
-        )
-    }
-
-    fn expand_list(
-        &self,
-        default: Option<&IntervalPeriod>,
-        intervals: &[Interval],
-        untimed: &Untimed,
-        labels: &[EventPayloadDescriptor],
-    ) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        let mut out: Vec<ExpandedInterval> = Vec::new();
-        // The start the next interval inherits if it declares none.
-        let mut cursor: Option<Timestamp> = default
-            .and_then(|p| p.start.as_ref())
-            .map(|s| s.resolve(self.now));
-
-        // The `randomizeStart` offset in force, in seconds (see `with_jitter`).
-        let mut offset = 0_i64;
-
-        for (index, interval) in intervals.iter().enumerate() {
-            let own = interval.interval_period.as_ref();
-            if let Some(jitter) = self.jitter {
-                let declared = own.and_then(|p| p.randomize_start.as_ref());
-                let window = match (index, declared) {
-                    (_, Some(w)) => Some(w),
-                    (0, None) => default.and_then(|p| p.randomize_start.as_ref()),
-                    _ => None,
-                };
-                if let Some(window) = window {
-                    let starts_now = match own.and_then(|p| p.start.as_ref()) {
-                        Some(start) => start.is_now(),
-                        None => {
-                            index == 0
-                                && default
-                                    .and_then(|p| p.start.as_ref())
-                                    .is_some_and(StartTime::is_now)
-                        }
-                    };
-                    // A window with years or months, or past the `i64` range, has no length in
-                    // seconds; such an event is not shifted rather than shifted by a guess.
-                    offset = jitter.offset(index, window.as_secs().unwrap_or(0));
-                    if starts_now {
-                        offset = offset.abs();
-                    }
-                }
-            }
-            // Where an event would have no start at all, a report may still have its event's.
-            let mut correlated_end = None;
-            let start = match (own.and_then(|p| p.start.as_ref()), cursor) {
-                (Some(s), _) => s.resolve(self.now),
-                (None, Some(c)) => c,
-                (None, None) => {
-                    let (start, end) = untimed.window(index, interval.id)?;
-                    correlated_end = Some(end);
-                    start
-                }
-            };
-            let duration = own
-                .and_then(|p| p.duration.clone())
-                .or_else(|| default.and_then(|p| p.duration.clone()));
-            let randomize = own
-                .and_then(|p| p.randomize_start.clone())
-                .or_else(|| default.and_then(|p| p.randomize_start.clone()));
-
-            let end = match (&duration, correlated_end) {
-                (Some(d), _) => d
-                    .checked_add_to(start)
-                    .map_err(|e| ExpandError::OutOfRange {
-                        index,
-                        detail: e.to_string(),
-                    })?,
-                (None, Some(end)) => end,
-                // No duration anywhere. The interval runs until the next one starts, so the next
-                // one has to say when that is. Nothing following means it simply runs on.
-                (None, None) => match intervals.get(index + 1) {
-                    None => None,
-                    Some(next) => Some(
-                        next.interval_period
-                            .as_ref()
-                            .and_then(|p| p.start.as_ref())
-                            .ok_or(ExpandError::NoDuration { index })?
-                            .resolve(self.now),
-                    ),
-                },
-            };
-
-            // A correlated interval anchors nothing: the next untimed one names its own `id`, and
-            // ids need not be contiguous or ordered.
-            cursor = if correlated_end.is_some() { None } else { end };
-
-            let (start, end) = shifted(start, end, offset);
-            let pieces = self.split(interval, index, start, end, randomize, labels)?;
-            out.extend(pieces);
-
-            if out.len() > self.limit {
-                return Err(ExpandError::TooManyIntervals { limit: self.limit });
-            }
-        }
-
-        Ok(out)
-    }
-
-    /// Split an interval into equal sub-intervals when a scalar payload carries several values.
-    fn split(
-        &self,
-        interval: &Interval,
-        index: usize,
-        start: Timestamp,
-        end: Option<Timestamp>,
-        randomize: Option<Duration>,
-        labels: &[EventPayloadDescriptor],
-    ) -> Result<Vec<ExpandedInterval>, ExpandError> {
-        // A payload typed with a `payloadLabel` subdivides as the type its descriptor names: a
-        // labelled `PRICE` with three values is three sub-intervals, a labelled `CURVE` is one.
-        let count_of = |p: &crate::model::ValuesMap| {
-            schema::subinterval_count_as(p, resolve_payload_type(&p.value_type, labels))
-        };
-        // Subdivision is not optional. `[UG §7.3]` makes a scalar payload carrying several values
-        // *mean* that many sub-intervals, so an expander that skipped it would produce windows the
-        // specification does not describe — and the switch that used to offer that had no caller
-        // and no test (D-044).
-        let count = interval.payloads.iter().map(count_of).max().unwrap_or(1);
-
-        let one = |payloads: Vec<crate::model::ValuesMap>,
-                   subinterval: u32,
-                   start: Timestamp,
-                   end: Option<Timestamp>| ExpandedInterval {
-            id: interval.id,
-            index,
-            occurrence: 0,
-            subinterval,
-            start,
-            end,
-            randomize_start: randomize.clone(),
-            payloads,
-        };
-
-        if count <= 1 {
-            return Ok(vec![one(interval.payloads.clone(), 0, start, end)]);
-        }
-        // Refuse before allocating. One payload in an 8 MB body can name a million values, and
-        // checking the length of the result afterwards is a check that runs after the damage.
-        if count > self.limit {
-            return Err(ExpandError::TooManyIntervals { limit: self.limit });
-        }
-
-        // Sub-intervals need a bounded parent: without an end there is nothing to divide.
-        let Some(parent_end) = end else {
-            return Ok(vec![one(interval.payloads.clone(), 0, start, end)]);
-        };
-        let total = parent_end.as_nanosecond() - start.as_nanosecond();
-        let n = count as i128;
-
-        let mut out = Vec::with_capacity(count);
-        for k in 0..count {
-            // Compute boundaries from the parent so rounding never accumulates.
-            let s = shift(start, total * k as i128 / n)
-                .map_err(|detail| ExpandError::OutOfRange { index, detail })?;
-            let e = shift(start, total * (k as i128 + 1) / n)
-                .map_err(|detail| ExpandError::OutOfRange { index, detail })?;
-            let payloads = interval
-                .payloads
-                .iter()
-                .map(|p| {
-                    let mut p = p.clone();
-                    if count_of(&p) == count {
-                        p.values = vec![p.values[k].clone()];
-                    }
-                    p
-                })
-                .collect();
-            out.push(one(payloads, k as u32, s, Some(e)));
-        }
-        Ok(out)
-    }
-}
-
-/// Where an interval with no start of its own and nothing to follow finds its window.
-enum Untimed {
-    /// An event: such an interval is malformed.
-    Refuse,
-    /// A report expanded without its event.
-    NoEvent,
-    /// A report answering a repeating event: an `id` names many windows.
-    Ambiguous,
-    /// A report answering a plain event: each declared `id`'s whole window.
-    Event(BTreeMap<i32, (Timestamp, Option<Timestamp>)>),
-}
-
-impl Untimed {
-    fn window(&self, index: usize, id: i32) -> Result<(Timestamp, Option<Timestamp>), ExpandError> {
-        match self {
-            Self::Refuse => Err(ExpandError::NoStart { index }),
-            Self::NoEvent => Err(ExpandError::Uncorrelated { index, id }),
-            Self::Ambiguous => Err(ExpandError::AmbiguousOccurrence { index, id }),
-            Self::Event(windows) => windows
+        self.has_room_for(resource.intervals.len())?;
+        let named = event.map(|e| self.windows_by_id(e)).transpose()?;
+        let by_id = |index, id| match &named {
+            None => Err(ExpandError::Uncorrelated { index, id }),
+            Some(None) => Err(ExpandError::AmbiguousOccurrence { index, id }),
+            Some(Some(windows)) => windows
                 .get(&id)
                 .copied()
                 .ok_or(ExpandError::UnknownIntervalId { index, id }),
-        }
-    }
-}
-
-/// An event's interval sequence, addressable past the end of its declared list.
-///
-/// Three shapes of event share one representation:
-///
-/// * **A plain event.** The declared intervals, once. Index `n` past the last one does not exist.
-/// * **A looping event.** `event.duration` longer than the interval sequence repeats it
-///   `[UG §7.3 Looping intervals]`. Index `n` is position `n % len` of repetition `n / len`,
-///   shifted by that many periods.
-/// * **An implied event.** No `intervals` at all, an `intervalPeriod` carrying a start and a
-///   duration, and report descriptors that count intervals the event never lists
-///   `[UG §7.3, §8.7, §8.8]`. The sequence is one interval of that duration, repeating.
-///
-/// Addressing it arithmetically rather than materialising it is what lets a `repeat = -1`
-/// descriptor sit on a tariff that has looped hourly since 2020: report number fifty thousand is
-/// two multiplications away, not fifty thousand clones.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IntervalSequence {
-    base: Vec<ExpandedInterval>,
-    /// Nanoseconds from one repetition to the next, when the sequence repeats at all.
-    period: Option<i128>,
-    start: Timestamp,
-    lifespan_end: Option<Timestamp>,
-    implied: bool,
-}
-
-impl IntervalSequence {
-    fn empty() -> Self {
-        Self {
-            base: Vec::new(),
-            period: None,
-            start: Timestamp::UNIX_EPOCH,
-            lifespan_end: None,
-            implied: false,
-        }
+        };
+        let period = resource.interval_period.as_ref();
+        let placed = layout(self.now, period, &resource.intervals, by_id)?;
+        Ok(placed
+            .iter()
+            .zip(&resource.intervals)
+            .map(|(placed, interval)| ExpandedInterval {
+                id: placed.id,
+                index: placed.index,
+                occurrence: 0,
+                subinterval: 0,
+                start: placed.starts,
+                end: placed.ends,
+                payloads: interval.payloads.iter().cloned().map(Arc::new).collect(),
+            })
+            .collect())
     }
 
-    /// Whether the event places nothing in time at all — a report-only event whose intervals the
-    /// VEN chooses `[UG §7.3 'report-only' event with VEN-determined intervals]`.
-    pub fn is_empty(&self) -> bool {
-        self.base.is_empty()
-    }
-
-    /// The declared intervals, once, before any repetition.
-    ///
-    /// This is what a descriptor's `numIntervals = -1` ("all intervals") counts.
-    pub fn declared(&self) -> &[ExpandedInterval] {
-        &self.base
-    }
-
-    /// How many intervals one repetition holds.
-    pub fn declared_len(&self) -> usize {
-        self.base.len()
-    }
-
-    /// Whether the sequence continues past its declared list.
-    pub fn repeats(&self) -> bool {
-        self.period.is_some()
-    }
-
-    /// Whether the interval structure was implied by the event's `intervalPeriod` rather than
-    /// listed. Such intervals carry no payloads: they exist to anchor reports.
-    pub fn is_implied(&self) -> bool {
-        self.implied
-    }
-
-    /// Nanoseconds from one repetition to the next, if it repeats.
-    pub fn period(&self) -> Option<i128> {
-        self.period
-    }
-
-    /// The earliest start in the sequence.
-    pub fn start(&self) -> Timestamp {
-        self.start
-    }
-
-    /// When the event stops, per its own `duration`. `None` means it never does.
-    pub fn lifespan_end(&self) -> Option<Timestamp> {
-        self.lifespan_end
-    }
-
-    /// The interval at an absolute index, or `None` if it is past the event's end.
-    ///
-    /// Truncation by `event.duration` happens here, so every caller — timeline, report schedule,
-    /// conformance check — sees the same shortened last interval.
-    pub fn get(&self, index: u64) -> Result<Option<ExpandedInterval>, ExpandError> {
-        let len = self.base.len() as u64;
-        if len == 0 {
+    /// The window of each interval id, or `None` if the event repeats.
+    fn windows_by_id(
+        &self,
+        event: &EventRequest,
+    ) -> Result<Option<BTreeMap<i32, Window>>, ExpandError> {
+        let sequence = self.sequence(event)?;
+        if sequence.repeats() {
             return Ok(None);
         }
-        let (occurrence, position) = match self.period {
-            Some(_) => (index / len, (index % len) as usize),
-            None if index < len => (0, index as usize),
-            None => return Ok(None),
-        };
-
-        let mut interval = self.base[position].clone();
-        interval.occurrence = u32::try_from(occurrence).unwrap_or(u32::MAX);
-
-        let offset = self.period.unwrap_or(0) * occurrence as i128;
-        if offset != 0 {
-            let index = interval.index;
-            interval.start = shift(interval.start, offset)
-                .map_err(|detail| ExpandError::OutOfRange { index, detail })?;
-            interval.end = match interval.end {
-                Some(end) => Some(
-                    shift(end, offset)
-                        .map_err(|detail| ExpandError::OutOfRange { index, detail })?,
-                ),
-                None => None,
-            };
+        let mut windows: BTreeMap<i32, Window> = BTreeMap::new();
+        if is_cancellation(event) {
+            return Ok(Some(windows));
         }
-
-        if let Some(end) = self.lifespan_end {
-            if interval.start >= end {
-                return Ok(None);
-            }
-            if interval.end.is_none_or(|e| e > end) {
-                interval.end = Some(end);
-            }
+        for placed in self.place(event)? {
+            windows
+                .entry(placed.id)
+                .and_modify(|(start, end)| {
+                    *start = (*start).min(placed.starts);
+                    *end = end.zip(placed.ends).map(|(a, b)| a.max(b));
+                })
+                .or_insert((placed.starts, placed.ends));
         }
-        Ok(Some(interval))
+        Ok(Some(windows))
     }
 
-    /// The indices whose intervals can overlap `[from, to)`.
-    ///
-    /// A conservative bound rather than an exact set: within one repetition the declared intervals
-    /// need not be in time order, so the range covers whole repetitions and the caller filters.
-    pub fn indices_overlapping(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> Option<core::ops::Range<u64>> {
-        let len = self.base.len() as u64;
-        if len == 0 {
-            return None;
+    /// The payload types behind the labels an event may use: its own, then its programme's.
+    pub(super) fn labels<'a>(&'a self, event: &'a EventRequest) -> Labels<'a> {
+        let own = event.payload_descriptors.as_deref().unwrap_or_default();
+        let mut labels = BTreeMap::new();
+        for descriptor in own.iter().chain(self.descriptors.iter()) {
+            if let Some(label) = &descriptor.payload_label {
+                labels
+                    .entry(label.as_str())
+                    .or_insert(&descriptor.payload_type);
+            }
         }
-        let Some(period) = self.period else {
-            return Some(0..len);
-        };
+        Labels(labels)
+    }
 
-        // The last instant any repetition may start at.
-        let stop = match self.lifespan_end {
-            Some(end) => end.min(to),
-            None => to,
-        };
-        if stop <= self.start {
-            return None;
-        }
-        let sequence_end = self.start.as_nanosecond().checked_add(period)?;
+    fn place(&self, event: &EventRequest) -> Result<Vec<Placed>, ExpandError> {
+        let intervals = event.intervals.as_deref().unwrap_or_default();
+        self.has_room_for(intervals.len())?;
+        layout(
+            self.now,
+            event.interval_period.as_ref(),
+            intervals,
+            no_start,
+        )
+    }
 
-        // First repetition that can still be in the window: the smallest k with
-        // `sequence_end + k·period > from`.
-        let first = if sequence_end > from.as_nanosecond() {
-            0
-        } else {
-            (from.as_nanosecond() - sequence_end) / period + 1
+    /// Each interval's `randomizeStart` offset in seconds (see [`with_jitter`](Self::with_jitter)).
+    fn offsets(&self, event: &EventRequest) -> Vec<i64> {
+        let intervals = event.intervals.as_deref().unwrap_or_default();
+        let Some(jitter) = self.jitter else {
+            return vec![0; intervals.len()];
         };
-        // One past the last: the smallest k with `start + k·period >= stop`.
-        let span = stop.as_nanosecond() - self.start.as_nanosecond();
-        let last = span / period + i128::from(span % period != 0);
-        if first >= last {
-            return None;
+        let default = event.interval_period.as_ref();
+        let mut offset = 0;
+        let mut offsets = Vec::with_capacity(intervals.len());
+        for (index, interval) in intervals.iter().enumerate() {
+            let own = interval.interval_period.as_ref();
+            let window = own
+                .and_then(|p| p.randomize_start.as_ref())
+                .or_else(|| default.filter(|_| index == 0)?.randomize_start.as_ref());
+            if let Some(window) = window {
+                // A window in months has no length in seconds, and shifts nothing.
+                offset = jitter.offset(index, window.as_secs().unwrap_or(0));
+                let start = own
+                    .and_then(|p| p.start.as_ref())
+                    .or_else(|| default?.start.as_ref());
+                if index == 0 && start.is_some_and(StartTime::is_now) {
+                    offset = offset.abs();
+                }
+            }
+            offsets.push(offset);
         }
-        let first = u64::try_from(first).ok()?;
-        let last = u64::try_from(last).ok()?;
-        Some(first.saturating_mul(len)..last.saturating_mul(len))
+        offsets
+    }
+
+    fn has_room(&self, len: usize) -> Result<(), ExpandError> {
+        self.has_room_for(len + 1)
+    }
+
+    fn has_room_for(&self, len: usize) -> Result<(), ExpandError> {
+        if len > self.limit {
+            return Err(ExpandError::TooManyIntervals { limit: self.limit });
+        }
+        Ok(())
     }
 }
 
-fn shift(t: Timestamp, nanos: i128) -> Result<Timestamp, crate::std_shim::String> {
-    let target = t
-        .as_nanosecond()
-        .checked_add(nanos)
-        .ok_or_else(|| "timestamp overflow".to_string())?;
-    Timestamp::from_nanosecond(target).map_err(|e| e.to_string())
+fn no_start(index: usize, _id: i32) -> Result<Window, ExpandError> {
+    Err(ExpandError::NoStart { index })
 }
 
-/// Keep the intervals that overlap `[from, to)`.
+fn overlaps((start, end): Window, from: Timestamp, to: Timestamp) -> bool {
+    start < to && end.is_none_or(|end| end > from)
+}
+
+/// A window moved by `offset` seconds, or left where it was if that leaves the representable range.
+fn shifted((start, end): Window, offset: i64) -> Window {
+    let moved = || -> Option<Window> {
+        let end = match end {
+            Some(end) => Some(end.checked_add_seconds(offset).ok()?),
+            None => None,
+        };
+        Some((start.checked_add_seconds(offset).ok()?, end))
+    };
+    moved().unwrap_or((start, end))
+}
+
+/// Payload types by the label a descriptor gives them `[UG §payloadLabel]`.
+pub(super) struct Labels<'a>(BTreeMap<&'a str, &'a PayloadType>);
+
+impl<'a> Labels<'a> {
+    pub(super) fn resolve<'b>(&self, wire: &'b PayloadType) -> &'b PayloadType
+    where
+        'a: 'b,
+    {
+        self.0.get(wire.as_str()).copied().unwrap_or(wire)
+    }
+}
+
+/// An interval divided by its multi-valued payloads `[UG §7.3 Multi-Valued Payloads]`.
 ///
-/// The window changes only which intervals are worth returning — an interval that runs past `to`
-/// comes back with its real end, because reporting a shortened one would be a lie about the
-/// schedule. Truncation by the event's own `duration` is a different thing and happens where the
-/// interval is produced, in [`IntervalSequence::get`].
-fn select(
-    intervals: Vec<ExpandedInterval>,
-    from: Timestamp,
-    to: Timestamp,
-) -> Vec<ExpandedInterval> {
-    intervals
-        .into_iter()
-        .filter(|i| {
-            let ends_after_window_start = i.end.is_none_or(|e| e > from);
-            let starts_before_window_end = i.start < to;
-            ends_after_window_start && starts_before_window_end
-        })
+/// Each scalar payload divides the interval by its own number of values, so the pieces begin where
+/// any payload changes.
+#[derive(Clone)]
+struct Pieces {
+    whole: Vec<Arc<ValuesMap>>,
+    /// Where each piece begins, as a fraction of the interval, and what is in force in it.
+    parts: Vec<(Fraction, Vec<Arc<ValuesMap>>)>,
+}
+
+/// `.0 / .1`, at least zero and less than one.
+type Fraction = (usize, usize);
+
+impl Pieces {
+    fn of(interval: &Interval, labels: &Labels<'_>, limit: usize) -> Result<Self, ExpandError> {
+        let payloads = &interval.payloads;
+        let whole = payloads.iter().cloned().map(Arc::new).collect();
+        let counts: Vec<usize> = payloads
+            .iter()
+            .map(|p| schema::subinterval_count_as(p, labels.resolve(&p.value_type)))
+            .collect();
+        let cuts = cuts(&counts, limit)?;
+        // One small message must not become many large ones.
+        if cuts.len().saturating_mul(payloads.len()) > limit.saturating_mul(10) {
+            return Err(ExpandError::TooManyIntervals { limit });
+        }
+        let mut pieces = Self {
+            whole,
+            parts: Vec::with_capacity(cuts.len()),
+        };
+        let single: Vec<Vec<Arc<ValuesMap>>> = payloads
+            .iter()
+            .zip(&counts)
+            .map(|(p, count)| {
+                if *count > 1 {
+                    each_value(p)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        for (k, of) in cuts {
+            let in_force = pieces
+                .whole
+                .iter()
+                .zip(&single)
+                .map(|(whole, single)| single.get(k * single.len() / of).unwrap_or(whole).clone())
+                .collect();
+            pieces.parts.push(((k, of), in_force));
+        }
+        Ok(pieces)
+    }
+
+    /// The pieces of a window. One without an end, or without length, is not divided.
+    fn within(
+        &self,
+        start: Timestamp,
+        end: Option<Timestamp>,
+    ) -> impl Iterator<Item = (u32, Window, Vec<Arc<ValuesMap>>)> + '_ {
+        let length = end.map_or(0, |end| end.as_nanosecond() - start.as_nanosecond());
+        let parts = if length > 0 { &self.parts[..] } else { &[] };
+        // Always from the start, so rounding never accumulates; never past the end.
+        let begin = move |(k, of): Fraction| {
+            Timestamp::from_nanosecond(start.as_nanosecond() + length * k as i128 / of as i128)
+                .unwrap_or(start)
+        };
+        let whole = parts
+            .is_empty()
+            .then(|| (0, (start, end), self.whole.clone()));
+        let divided = parts.iter().enumerate().map(move |(n, (at, payloads))| {
+            let next = parts.get(n + 1).map(|(next, _)| begin(*next)).or(end);
+            (n as u32, (begin(*at), next), payloads.clone())
+        });
+        whole.into_iter().chain(divided)
+    }
+}
+
+/// Where the pieces begin, in order, or nothing if no payload divides the interval.
+fn cuts(counts: &[usize], limit: usize) -> Result<Vec<Fraction>, ExpandError> {
+    let mut counts: Vec<usize> = counts.iter().copied().filter(|n| *n > 1).collect();
+    counts.sort_unstable();
+    counts.dedup();
+    // Checked before anything is allocated: one payload can hold a million values.
+    let total = counts
+        .iter()
+        .fold(1_usize, |sum, n| sum.saturating_add(n - 1));
+    if total > limit {
+        return Err(ExpandError::TooManyIntervals { limit });
+    }
+    let mut cuts: Vec<Fraction> = counts
+        .iter()
+        .flat_map(|of| (0..*of).map(move |k| (k, *of)))
+        .collect();
+    let cross = |a: &Fraction, b: &Fraction| (a.0 as u128 * b.1 as u128, b.0 as u128 * a.1 as u128);
+    cuts.sort_by(|a, b| {
+        let (a, b) = cross(a, b);
+        a.cmp(&b)
+    });
+    cuts.dedup_by(|a, b| {
+        let (a, b) = cross(a, b);
+        a == b
+    });
+    Ok(cuts)
+}
+
+/// One payload per value.
+fn each_value(payload: &ValuesMap) -> Vec<Arc<ValuesMap>> {
+    payload
+        .values
+        .iter()
+        .map(|value| Arc::new(ValuesMap::single(payload.value_type.clone(), value.clone())))
         .collect()
 }
 
-/// The window over which an event is live, resolved once at write time.
-///
-/// `[UG §7.3]`: an event whose intervals have all elapsed is inactive. Computing that on every read
-/// would mean expanding every event on every request; computing it once, when the event is written,
-/// turns `?active=true` into a comparison of two timestamps — which is also exactly the pair of
-/// columns a SQL backend needs.
-///
-/// Returns `None` when the event places nothing in time — a report-only event whose intervals the
-/// VEN chooses, which is always live. The end is `None` for an event that never ends: one that
-/// loops, one whose structure is implied, or one carrying an open-ended interval.
-pub fn active_window(
-    event: &EventRequest,
-    now: Timestamp,
-) -> Result<Option<(Timestamp, Option<Timestamp>)>, ExpandError> {
-    let sequence = IntervalExpander::at(now).sequence(event)?;
-    if sequence.is_empty() {
-        return Ok(None);
-    }
-    let start = sequence.start();
-    let end = if event.duration.is_some() || sequence.repeats() {
-        // The event's own duration wins: it truncates the intervals, or extends them by looping.
-        // A sequence that repeats and is never cut off runs for ever.
-        sequence.lifespan_end()
-    } else if sequence.declared().iter().any(|i| i.end.is_none()) {
-        // One open-ended interval makes the whole event open-ended.
-        None
-    } else {
-        sequence.declared().iter().filter_map(|i| i.end).max()
-    };
-    Ok(Some((start, end)))
+/// Whether a period gives an event without intervals a structure: a start and a length to repeat.
+fn implies_intervals(period: &IntervalPeriod) -> bool {
+    period.start.is_some()
+        && period
+            .duration
+            .as_ref()
+            .is_some_and(|d| !d.is_forever() && !d.is_zero())
 }
 
-/// An event that says "cancelled" in 1.1.0's words: an event-level start of "now" with no
-/// duration anywhere `[CL API-07]`.
+/// An event that says "cancelled" in 1.1.0's words: a start of "now" "with no duration"
+/// `[CL API-07]`.
 ///
-/// Read literally, such an event starts now and never ends (an absent duration does not truncate
-/// `[CL API-06]`), which is the opposite of what the Changelog says it means. The User Guide spells
-/// the same cancellation `PT0S`, which needs no rule: a zero-length window is never in force. Both
-/// readings are reported to the Alliance; until one is chosen, both cancel.
+/// Read literally it starts now and never ends, the opposite of what the Changelog means. The User
+/// Guide spells a cancellation `PT0S` `[UG §7.9]`, which needs no rule: a window without length is
+/// never in force. Both cancel. An interval with an absolute start of its own is a schedule.
 fn is_cancellation(event: &EventRequest) -> bool {
     let Some(period) = event.interval_period.as_ref() else {
         return false;
     };
-    matches!(period.start, Some(StartTime::Now))
-        && period.duration.is_none()
+    let is_open =
+        |p: &IntervalPeriod| p.duration.is_none() && p.start.as_ref().is_none_or(StartTime::is_now);
+    period.start.is_some()
+        && is_open(period)
         && event.duration.is_none()
-        && event.intervals.iter().flatten().all(|i| {
-            i.interval_period
-                .as_ref()
-                .is_none_or(|p| p.duration.is_none())
-        })
+        && event
+            .intervals
+            .iter()
+            .flatten()
+            .all(|i| i.interval_period.as_ref().is_none_or(is_open))
 }
 
 #[cfg(test)]
@@ -1138,8 +919,7 @@ mod tests {
 
     #[test]
     fn a_payload_with_more_values_than_the_limit_is_refused_not_allocated() {
-        // Regression: the sub-interval split used to build the whole vector and check the limit
-        // afterwards, so one payload in an 8 MB body could ask for millions of allocations.
+        // One payload in an 8 MB body can ask for millions of sub-intervals: the limit comes first.
         let payload = ValuesMap::new(
             "PRICE".parse().unwrap(),
             (0..5_000)
@@ -1226,8 +1006,7 @@ mod tests {
 
     #[test]
     fn a_long_running_repetition_is_reached_by_arithmetic_not_by_walking() {
-        // Regression: this used to iterate once per second since 2020 — about two hundred million
-        // times — before producing sixty intervals.
+        // Walking there would take about two hundred million steps, for sixty intervals.
         let mut e = event(
             Some(IntervalPeriod::new(
                 StartTime::At(ts("2020-01-01T00:00:00Z")),
@@ -1352,114 +1131,63 @@ mod tests {
         assert!(expander().expand(&e).unwrap().is_empty());
     }
 
-    // -- the interval sequence ---------------------------------------------
-
-    #[test]
-    fn an_event_with_no_intervals_implies_them_from_its_interval_period() {
-        // `[UG §7.3 'report-only' event with implied intervals]`: no `intervals`, but an
-        // `intervalPeriod` carrying a start and a tick. The structure is one interval of that
-        // length, repeating, and it carries no payloads because there is nothing to dispatch.
-        let mut e = EventRequest::new(ObjectId::new("p1").unwrap());
-        e.interval_period = Some(IntervalPeriod::new(
-            StartTime::At(ts("2026-02-11T00:00:00Z")),
-            "PT1H".parse().unwrap(),
-        ));
-        let seq = expander().sequence(&e).unwrap();
-        assert!(seq.is_implied());
-        assert!(seq.repeats());
-        assert_eq!(seq.declared_len(), 1);
-        assert_eq!(seq.lifespan_end(), None);
-
-        let fifth = seq.get(5).unwrap().unwrap();
-        assert_eq!(fifth.start, ts("2026-02-11T05:00:00Z"));
-        assert_eq!(fifth.end, Some(ts("2026-02-11T06:00:00Z")));
-        assert!(fifth.payloads.is_empty());
-    }
-
-    #[test]
-    fn an_implied_sequence_needs_both_a_start_and_a_tick() {
-        let mut e = EventRequest::new(ObjectId::new("p1").unwrap());
-        e.interval_period = Some(IntervalPeriod {
-            start: Some(StartTime::At(ts("2026-02-11T00:00:00Z"))),
-            duration: None,
-            randomize_start: None,
+    /// Two intervals of a month, started on two absolute days, for ever.
+    fn two_monthly(first: &str, second: &str) -> EventRequest {
+        let monthly = [first, second].into_iter().zip(0..).map(|(start, id)| {
+            Interval::new(id, vec![price(1)]).with_period(IntervalPeriod::new(
+                StartTime::At(ts(start)),
+                "P1M".parse().unwrap(),
+            ))
         });
-        assert!(expander().sequence(&e).unwrap().is_empty());
-
-        // `P9999Y` as the tick is "no end", not a nine-thousand-year interval structure.
-        e.interval_period = Some(IntervalPeriod::new(
-            StartTime::At(ts("2026-02-11T00:00:00Z")),
-            "P9999Y".parse().unwrap(),
-        ));
-        assert!(expander().sequence(&e).unwrap().is_empty());
+        let mut e = event(None, monthly.collect());
+        e.duration = Some("P9999Y".parse().unwrap());
+        e
     }
 
     #[test]
-    fn a_declared_sequence_repeats_only_when_the_event_duration_says_so() {
-        let mut e = event(
-            Some(IntervalPeriod::new(
-                StartTime::At(ts("2026-02-11T00:00:00Z")),
-                "PT1H".parse().unwrap(),
-            )),
-            vec![
-                Interval::new(0, vec![price(1)]),
-                Interval::new(1, vec![price(2)]),
-            ],
-        );
-        assert!(!expander().sequence(&e).unwrap().repeats());
-
-        e.duration = Some("PT2H".parse().unwrap());
-        assert!(!expander().sequence(&e).unwrap().repeats());
-
-        e.duration = Some("PT6H".parse().unwrap());
-        let seq = expander().sequence(&e).unwrap();
-        assert!(seq.repeats());
-        assert_eq!(seq.period(), Some(2 * 3_600 * 1_000_000_000));
-        // Index 4 is position 0 of the third repetition.
-        let third = seq.get(4).unwrap().unwrap();
-        assert_eq!(third.start, ts("2026-02-11T04:00:00Z"));
-        assert_eq!(third.occurrence, 2);
-        assert_eq!(third.id, 0);
-        // The event's own duration cuts the sequence off; nothing exists past six hours.
-        assert!(seq.get(6).unwrap().is_none());
+    fn a_short_window_at_the_end_of_a_month_misses_nothing() {
+        // On 28 February the 31st at midnight comes before the 30th at noon.
+        let starts = [
+            ("2026-01-30T12:00:00Z", "2026-01-31T00:00:00Z"),
+            ("2026-01-28T12:00:00Z", "2026-01-29T00:00:00Z"),
+        ];
+        for (first, second) in starts {
+            let e = two_monthly(first, second);
+            let sequence = expander().sequence(&e).unwrap();
+            for hour in 0..24 * 100 {
+                let from = ts("2026-02-01T00:00:00Z")
+                    .checked_add_seconds(hour * 3600)
+                    .unwrap();
+                let to = from.checked_add_seconds(3600).unwrap();
+                let mut walked: Vec<_> = (0..20)
+                    .map(|n| sequence.window(n).unwrap())
+                    .filter(|w| overlaps((w.start, w.end), from, to))
+                    .map(|w| (w.occurrence, w.id))
+                    .collect();
+                let found = expander().expand_window(&e, from, to).unwrap();
+                let mut found: Vec<_> = found.iter().map(|i| (i.occurrence, i.id)).collect();
+                walked.sort_unstable();
+                found.sort_unstable();
+                assert_eq!(found, walked, "{from}");
+            }
+        }
     }
 
     #[test]
-    fn the_last_interval_is_truncated_by_the_events_own_duration() {
-        let mut e = event(
-            Some(IntervalPeriod::new(
-                StartTime::At(ts("2026-02-11T00:00:00Z")),
-                "PT1H".parse().unwrap(),
-            )),
-            vec![
-                Interval::new(0, vec![price(1)]),
-                Interval::new(1, vec![price(2)]),
-            ],
-        );
-        e.duration = Some("PT90M".parse().unwrap());
-        let seq = expander().sequence(&e).unwrap();
-        assert_eq!(
-            seq.get(1).unwrap().unwrap().end,
-            Some(ts("2026-02-11T01:30:00Z"))
-        );
-    }
-
-    #[test]
-    fn an_implied_event_is_active_from_its_start_and_never_ends() {
-        let mut e = EventRequest::new(ObjectId::new("p1").unwrap());
-        e.interval_period = Some(IntervalPeriod::new(
-            StartTime::At(ts("2026-02-11T00:00:00Z")),
-            "PT1H".parse().unwrap(),
-        ));
-        let window = active_window(&e, ts("2026-02-11T06:00:00Z")).unwrap();
-        assert_eq!(window, Some((ts("2026-02-11T00:00:00Z"), None)));
-
-        // An event with nothing to place in time is always live, which is what `None` says.
-        let bare = EventRequest::new(ObjectId::new("p1").unwrap());
-        assert_eq!(
-            active_window(&bare, ts("2026-02-11T06:00:00Z")).unwrap(),
-            None
-        );
+    fn the_limit_admits_exactly_that_many_with_intervals_of_no_length() {
+        // An hour and an instant after it: the instant at the window's end is outside.
+        let intervals = ["PT1H", "PT0S"].iter().zip(0..).map(|(length, id)| {
+            let mut period = IntervalPeriod::new(StartTime::Now, length.parse().unwrap());
+            period.start = (id == 0).then(|| StartTime::At(ts("2026-02-11T00:00:00Z")));
+            Interval::new(id, vec![price(1)]).with_period(period)
+        });
+        let mut e = event(None, intervals.collect());
+        e.duration = Some("P9999Y".parse().unwrap());
+        let (from, to) = (ts("2026-02-11T00:00:00Z"), ts("2026-02-11T09:00:00Z"));
+        let all = expander().expand_window(&e, from, to).unwrap().len();
+        let within = |limit| expander().with_limit(limit).expand_window(&e, from, to);
+        assert_eq!(within(all).unwrap().len(), all);
+        assert!(within(all - 1).is_err());
     }
 
     #[test]
@@ -1480,6 +1208,138 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].start, ts("2026-02-11T06:00:00Z"));
         assert_eq!(out[1].start, ts("2026-02-11T07:00:00Z"));
+    }
+
+    #[test]
+    fn each_payload_divides_an_interval_by_its_own_values() {
+        // Four prices and two GHG values over four hours.
+        let many = |kind: &str, n: i64| {
+            ValuesMap::new(kind.parse().unwrap(), (0..n).map(Value::Integer).collect())
+        };
+        let e = event(
+            Some(IntervalPeriod::new(
+                StartTime::At(ts("2026-01-01T00:00:00Z")),
+                "PT4H".parse().unwrap(),
+            )),
+            vec![Interval::new(0, vec![many("PRICE", 4), many("GHG", 2)])],
+        );
+        let of = |kind: &str| -> Vec<i64> {
+            let out = expander().expand(&e).unwrap();
+            assert_eq!(out.len(), 4);
+            out.iter()
+                .map(|i| match i.payload(kind).unwrap().values[..] {
+                    [Value::Integer(n)] => n,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(of("PRICE"), [0, 1, 2, 3]);
+        assert_eq!(of("GHG"), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn value_counts_that_do_not_divide_each_other_cut_at_every_change() {
+        let cuts = cuts(&[2, 3, 1, 3], 10).unwrap();
+        assert_eq!(cuts, [(0, 2), (1, 3), (1, 2), (2, 3)]);
+        assert_eq!(super::cuts(&[1, 1], 10).unwrap(), []);
+    }
+
+    #[test]
+    fn now_on_a_later_interval_means_after_the_previous_one() {
+        let hour = |id| {
+            Interval::new(id, vec![price(1)])
+                .with_period(IntervalPeriod::new(StartTime::Now, "PT1H".parse().unwrap()))
+        };
+        let out = expander()
+            .expand(&event(None, vec![hour(0), hour(1)]))
+            .unwrap();
+        assert_eq!(out[0].start, ts("2026-02-11T06:00:00Z"));
+        assert_eq!(out[1].start, ts("2026-02-11T07:00:00Z"));
+    }
+
+    #[test]
+    fn months_accumulate_from_the_first_start() {
+        let e = event(
+            Some(IntervalPeriod::new(
+                StartTime::At(ts("2026-01-31T00:00:00Z")),
+                "P1M".parse().unwrap(),
+            )),
+            (0..3).map(|i| Interval::new(i, vec![price(1)])).collect(),
+        );
+        let ends: Vec<_> = expander()
+            .expand(&e)
+            .unwrap()
+            .iter()
+            .map(|i| i.end)
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                Some(ts("2026-02-28T00:00:00Z")),
+                Some(ts("2026-03-31T00:00:00Z")),
+                Some(ts("2026-04-30T00:00:00Z")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_duration_that_runs_backwards_is_refused() {
+        let mut e = event(
+            Some(IntervalPeriod::new(
+                StartTime::At(ts("2026-01-01T00:00:00Z")),
+                "-PT1H".parse().unwrap(),
+            )),
+            vec![Interval::new(0, vec![price(1)])],
+        );
+        let refused = Err(ExpandError::NegativeDuration { index: 0 });
+        assert_eq!(expander().expand(&e), refused);
+        e.interval_period.as_mut().unwrap().duration = Some("PT1H".parse().unwrap());
+        e.duration = Some("-PT1H".parse().unwrap());
+        assert_eq!(expander().sequence(&e), Err(ExpandError::Lifespan));
+    }
+
+    #[test]
+    fn an_interval_with_an_absolute_start_is_not_a_cancellation() {
+        let mut e = event(
+            Some(IntervalPeriod {
+                start: Some(StartTime::Now),
+                duration: None,
+                randomize_start: None,
+            }),
+            vec![
+                Interval::new(0, vec![price(1)]).with_period(IntervalPeriod {
+                    start: Some(StartTime::At(ts("2026-03-01T00:00:00Z"))),
+                    duration: None,
+                    randomize_start: None,
+                }),
+            ],
+        );
+        assert_eq!(expander().expand(&e).unwrap().len(), 1);
+        e.intervals.as_mut().unwrap()[0].interval_period = None;
+        assert!(expander().sequence(&e).unwrap().is_cancelled());
+    }
+
+    /// `[UG §7.6]`: a programme's descriptors hold for its events.
+    #[test]
+    fn a_label_the_programme_declares_divides_as_its_type() {
+        let labelled = ValuesMap::new(
+            "import-price".parse().unwrap(),
+            vec![Value::Integer(1), Value::Integer(2)],
+        );
+        let e = event(
+            Some(IntervalPeriod::new(
+                StartTime::At(ts("2026-01-01T00:00:00Z")),
+                "PT2H".parse().unwrap(),
+            )),
+            vec![Interval::new(0, vec![labelled])],
+        );
+        let programme = vec![
+            EventPayloadDescriptor::new("PRICE".parse().unwrap())
+                .with_payload_label("import-price"),
+        ];
+        assert_eq!(expander().expand(&e).unwrap().len(), 1);
+        let knowing = expander().with_descriptors(programme);
+        assert_eq!(knowing.expand(&e).unwrap().len(), 2);
     }
 
     // -- randomizeStart (D-151) -------------------------------------------
@@ -1622,6 +1482,63 @@ mod tests {
         }
 
         #[test]
+        fn a_loop_does_not_drift_when_an_interval_has_its_own_window() {
+            let mut e = three_hours("PT10M");
+            e.intervals.as_mut().unwrap()[1].interval_period = Some(IntervalPeriod {
+                start: None,
+                duration: None,
+                randomize_start: Some("PT10M".parse().unwrap()),
+            });
+            e.duration = Some("P9999Y".parse().unwrap());
+            let later = ts("2027-02-11T18:00:00Z");
+            for seed in 0..32 {
+                let out = expander()
+                    .with_jitter(StartJitter::new(seed, "evt-1", ts(VERSION)))
+                    .expand_window(&e, later, later.checked_add_seconds(86_400).unwrap())
+                    .unwrap();
+                for iv in out {
+                    let since = iv.start.as_second() - later.as_second();
+                    let drift = (since + 1_800).rem_euclid(3_600) - 1_800;
+                    assert!(drift.abs() <= 600, "seed {seed}: {} moved {drift}s", iv.id);
+                }
+            }
+        }
+
+        #[test]
+        fn a_window_finds_an_interval_that_moved_into_it() {
+            let mut e = three_hours("PT10M");
+            e.intervals.as_mut().unwrap().truncate(1);
+            for seed in 0..32 {
+                let start = expand(&e, seed)[0].start;
+                let after = start.checked_add_seconds(1).unwrap();
+                let found = expander()
+                    .with_jitter(StartJitter::new(seed, "evt-1", ts(VERSION)))
+                    .expand_window(&e, start, after)
+                    .unwrap();
+                assert_eq!(found.len(), 1, "seed {seed}");
+            }
+        }
+
+        /// Ten years of `randomizeStart` over a two-second loop: the ten years are not walked.
+        #[test]
+        fn a_window_of_years_costs_no_more_than_one_of_seconds() {
+            let mut e = three_hours("P3650D");
+            e.interval_period.as_mut().unwrap().duration = Some("PT1S".parse().unwrap());
+            e.duration = Some("P9999Y".parse().unwrap());
+            let from = ts("2046-02-11T18:00:00Z");
+            let to = from.checked_add_seconds(60).unwrap();
+            let started = std::time::Instant::now();
+            for seed in 0..64 {
+                let out = expander()
+                    .with_jitter(StartJitter::new(seed, "evt-1", ts(VERSION)))
+                    .expand_window(&e, from, to)
+                    .unwrap();
+                assert_eq!(out.len(), 60, "seed {seed}");
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
+
+        #[test]
         fn a_hostile_window_neither_panics_nor_drops_the_event() {
             for window in ["P9999Y", "P7000000D", "PT0S"] {
                 let out = expand(&three_hours(window), 1);
@@ -1632,7 +1549,7 @@ mod tests {
             for index in 0..64 {
                 let o = jitter.offset(index, i64::MAX);
                 assert!((-(i64::MAX / 4)..=i64::MAX / 4).contains(&o));
-                assert_eq!(jitter.offset(index, -5), 0);
+                assert_eq!(jitter.offset(index, -5), jitter.offset(index, 5));
             }
         }
     }

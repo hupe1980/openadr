@@ -1,6 +1,6 @@
 +++
 title = "Status"
-description = "What is built and tested in openadr, what it does not do, and where the specification is ambiguous."
+description = "What openadr implements of OpenADR 3, how it is tested, what is not included, and the known limitations."
 weight = 110
 +++
 
@@ -23,29 +23,28 @@ weight = 110
 | Deployment — EMQX and Mosquitto configurations, Docker Compose and a broker integration test | — |
 | Local discovery — `_openadr3._tcp` advertised by the VTN, browsed by `openadr discover` | `mdns` |
 | VEN runtime — registration, conditional sync, timelines, reports, reporting by exception, payload labels, clock-skew guard, push hints | `ven` |
-| Command line — `openadr vtn`, `dev`, `trigger`, `conformance`, `discover`, `explain`, `hash-secret`, and `get`/`post`/`put`/`delete`/`watch` | `vtn`, `client`, `conformance`, `mdns`, `internal-auth` |
+| Command line — `openadr vtn`, `dev`, `trigger`, `conformance`, `discover`, `explain`, `hash-secret`, `completions`, and `get`/`post`/`put`/`delete`/`watch` | `cli` |
 | Inspector — timeline, who sees what, deliveries; `/_inspect` | `vtn` |
 | Observability — `GET /metrics`, dead-letter and subscriber-health views, retry | `vtn` |
 | Transport security — TLS 1.2+ with ALPN, and a client CA that gates the connection | `tls` |
 | OpenAPI — `GET /openapi.json`, narrowed to what this deployment serves, named by the mDNS record | `vtn` |
-| Conformance kit — black-box, 62 clause-citing checks against any VTN, 61 proven able to fail; HTML report, badge, GitHub Action | `conformance` |
+| Conformance kit — black-box, 76 checks against any VTN, each citing its clause and each seen failing; HTML report, badge, GitHub Action | `conformance` |
 | External auth — end-to-end against a real Keycloak: realm, client-credentials grant, token, write | `external-auth` |
 
 CI exercises the HTTP API, VEN runtime, TLS providers, storage backends, MQTT broker and Keycloak.
 
-## Traceability
+## How it is checked
 
-`cargo xtask trace` matches every `MUST`, `MUST NOT`, `SHALL` and `SHALL NOT` in the 1.1.0
-Definition against the citations in tests and conformance checks. All 87 sit in a cited section,
-and CI holds the number from falling.
+- **Every requirement is cited.** All 87 `MUST` and `SHALL` statements of the 1.1.0 Definition sit in a
+  section that a test or a conformance check cites (`cargo xtask trace`).
+- **The documentation runs.** Its commands run against a VTN, its Rust compiles, and its versions and
+  counts are compared with the source (`cargo xtask check-docs`, `check-claims`).
 
-## Generated messages and fuzzing
+### Generated messages and fuzzing
 
-`cargo xtask check-messages` derives messages from every object schema in the OpenAPI document, each
-known to be allowed or forbidden. Every wire type must give the document's verdict and write back
-what it read; the few intended departures are listed with their reasons. Each request body is also
-posted to a VTN, which must never answer `5xx`. The same messages seed four fuzz targets (messages,
-event expansion, MQTT packets, webhooks), which CI runs on every change.
+`cargo xtask check-messages` derives allowed and forbidden messages from every schema in the OpenAPI
+document. Every wire type must give the document's verdict and write back what it read, and a VTN must
+answer none of them with `5xx`. The same messages seed four fuzz targets that CI runs on every change.
 
 ## Not included
 
@@ -67,9 +66,8 @@ runs weekly against three other VTNs. No other project's VEN is run against this
 unspecified — list ordering, whether a no-op `PUT` bumps `modificationDateTime`, `problem.title`
 strings. Each is an isolated change if a run disagrees.
 
-**Delivery is at least once.** A dispatcher that dies after delivering redelivers when its lease
-expires. Notifications carry the object's id, `modificationDateTime` and `X-OpenADR-Attempt`, so a
-receiver can be idempotent.
+**Delivery is at least once.** A receiver may see a notification twice, and can tell by the object's id
+and `modificationDateTime`.
 
 **Fan-out is linear in recipients.** Each entitled VEN gets its own outbox row and, on MQTT, its own
 copy — that is what keeps object privacy on a shared broker. On PostgreSQL, `POST /events` takes
@@ -77,14 +75,3 @@ about 43 ms p50 with a thousand subscriptions and 72 ms with a thousand VENs on 
 Measure with `cargo test --all-features --test load -- --ignored --nocapture`.
 
 **Pre-1.0.** Breaking changes are possible on any release; there are no schema migrations.
-
-## Where the specification is ambiguous
-
-Each is resolved one way and documented. The ones most likely to matter:
-
-- `reportDescriptor.startInterval` means two different things in two §7.5 examples.
-- The specification is silent on single-object reads by a client that was granted nothing.
-- `?targets=` only narrows; read literally, it would let a VEN probe for targets it was not granted.
-- A subscription's `nestedTargets` has no filtering rule, so it is stored and not filtered on.
-
-All of them, with the reasoning, are in [Reading the specification](@/docs/spec-notes.md).

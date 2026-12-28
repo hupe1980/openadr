@@ -117,6 +117,12 @@ pub struct WebhookNotifier {
     clock: Arc<dyn Clock>,
 }
 
+/// Without the URL: it may carry the subscriber's secret in its path or query, and this text goes to
+/// the log and to `GET /admin/outbox`.
+fn unreachable(e: reqwest::Error) -> WebhookError {
+    WebhookError::Unreachable(e.without_url().to_string())
+}
+
 impl WebhookNotifier {
     /// Build a transport.
     pub fn new(config: WebhookConfig) -> Result<Self, WebhookError> {
@@ -132,6 +138,8 @@ impl WebhookNotifier {
             .dns_resolver(Arc::new(GuardedResolver {
                 allow_private: config.policy.allow_private_addresses,
             }))
+            // A proxy from the environment would resolve and connect in the guard's place.
+            .no_proxy()
             .user_agent(concat!("openadr-vtn/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| WebhookError::Unreachable(e.to_string()))?;
@@ -163,12 +171,7 @@ impl WebhookNotifier {
         let mut with_echo = url.clone();
         with_echo.query_pairs_mut().append_pair("echo", &challenge);
 
-        let mut response = self
-            .http
-            .get(with_echo)
-            .send()
-            .await
-            .map_err(|e| WebhookError::Unreachable(e.to_string()))?;
+        let mut response = self.http.get(with_echo).send().await.map_err(unreachable)?;
         if !response.status().is_success() {
             return Err(WebhookError::Status {
                 status: response.status().as_u16(),
@@ -180,11 +183,7 @@ impl WebhookNotifier {
         // memory exhaustion the subscription endpoint hands out for free. The challenge is 32 hex
         // characters, so anything past the cap is already not it.
         let mut body = Vec::with_capacity(ECHO_BODY_LIMIT);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| WebhookError::Unreachable(e.to_string()))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
             if body.len() + chunk.len() > ECHO_BODY_LIMIT {
                 return Err(WebhookError::EchoFailed);
             }
@@ -256,7 +255,7 @@ impl WebhookNotifier {
             Ok(response) => Err(WebhookError::Status {
                 status: response.status().as_u16(),
             }),
-            Err(e) => Err(WebhookError::Unreachable(e.to_string())),
+            Err(e) => Err(unreachable(e)),
         }
     }
 }
@@ -377,6 +376,57 @@ mod tests {
             let err = notifier.check_url(url).unwrap_err();
             assert!(matches!(err, WebhookError::Rejected(_)), "{url}: {err:?}");
         }
+    }
+
+    /// Re-runs itself as a child, because the environment is read when the client is built.
+    #[tokio::test]
+    async fn an_error_does_not_say_the_address() {
+        crate::crypto::install_crypto_provider().unwrap();
+        // A port nothing listens on.
+        let url = "http://127.0.0.1:1/hook?secret=hunter2";
+        let error = reqwest::get(url).await.unwrap_err();
+        assert!(error.to_string().contains("hunter2"), "{error}");
+        let told = unreachable(error).to_string();
+        assert!(!told.contains("hunter2"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_from_the_environment_is_not_used() {
+        const CHILD: &str = "OPENADR_TEST_WEBHOOK_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let notifier = WebhookNotifier::new(WebhookConfig {
+                policy: super::super::CallbackPolicy::permissive(),
+                timeout: std::time::Duration::from_secs(1),
+                ..Default::default()
+            })
+            .unwrap();
+            // Nothing listens there. Only a proxy could make this reach anything.
+            notifier
+                .echo_challenge("http://127.0.0.1:1/hook")
+                .await
+                .unwrap_err();
+            return;
+        }
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("vtn::notify::webhook::tests::a_proxy_from_the_environment_is_not_used")
+            .env(CHILD, "1")
+            .env(
+                "http_proxy",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        assert!(proxy.accept().is_err(), "the delivery went to the proxy");
     }
 
     #[test]

@@ -2,6 +2,9 @@
 title = "Getting started"
 description = "A working OpenADR 3 stack in one command, then a durable VTN with OAuth2, a programme, a price curve and a VEN reading it."
 weight = 10
+
+[extra]
+seo_title = "Run an OpenADR 3 VTN and VEN in one minute"
 +++
 
 If the words *VTN*, *VEN*, *programme* and *event* are new, read
@@ -14,10 +17,10 @@ $ brew install hupe1980/tap/openadr
 $ openadr dev
 ```
 
-`openadr dev` starts a VTN on `127.0.0.1:3000` with two clients — `bl-1` (business logic) and
-`ven-1` (a VEN) — and seeds it: a 24-hour price curve that rolls forward every quarter hour, a
-capacity limit two minutes out, and one aimed at a feeder `ven-1` is not granted. It prints the
-credentials and writes them to `.openadr-dev.env`, which every `openadr` command reads. Data is in
+`openadr dev` starts a VTN on `127.0.0.1:3000` with three clients — `bl-1` (business logic), `ven-1`
+and `ven-2` (VENs) — and seeds it: a 24-hour price curve that rolls forward every quarter hour, a
+capacity limit two minutes out, and one aimed at a feeder `ven-1` is not granted. It writes the
+credentials to `.openadr-dev.env`; `source` it, and every `openadr` command uses them. Data is in
 memory unless you add `--database`.
 
 In a second terminal:
@@ -25,9 +28,9 @@ In a second terminal:
 ```console
 $ source .openadr-dev.env
 $ openadr get events
-$ openadr watch events                      # prints only when something changes
-$ openadr trigger event                     # a 5 kW limit, one minute out; also: cancel, report
-$ openadr conformance --report report.html  # 62 checks against this VTN
+$ openadr watch events                      # what was added, changed or removed
+$ openadr trigger event                     # a 5 kW limit within a minute; also: cancel, report
+$ openadr conformance --report report.html  # 76 checks against this VTN
 ```
 
 The **Inspector** link in the banner shows the timeline against *now*, which events the VEN can
@@ -37,7 +40,8 @@ A VEN, from a checkout of the repository:
 
 ```console
 $ cargo run --features ven --example ven
-in force from 2026-11-21T10:15:00Z until 2026-11-21T10:30:00Z: PRICE 0.1785
+in force since 2026-11-21T10:15:00Z:
+  PRICE 0.1785
 ```
 
 ## A durable VTN, step by step
@@ -46,12 +50,11 @@ The same thing by hand: durable storage, an OAuth2 grant, a programme, a price c
 client resolving it into absolute time.
 
 ```console
-$ cargo install openadr --features vtn,client,internal-auth,sqlite
+$ cargo install openadr --features cli
 ```
 
-These features give the server, its own OAuth2 token endpoint, SQLite storage and the client
-commands. Other combinations are in the
-[feature matrix](@/docs/embedding.md#the-feature-matrix).
+This is the same binary that Homebrew and the container image carry. `curl` and `jq` are used below
+to show the requests.
 
 ### Start a VTN
 
@@ -123,14 +126,14 @@ $ curl -s -X POST localhost:3000/openadr3/1.1.0/events \
       -d '{
             "programID": "prg-00000001",
             "eventName": "today",
-            "intervalPeriod": { "start": "0001-01-01", "duration": "PT1H" },
+            "intervalPeriod": { "start": "0001-01-01T00:00:00Z", "duration": "PT1H" },
             "intervals": [
               { "id": 0, "payloads": [{ "type": "PRICE", "values": [0.17, 0.31, 0.11] }] }
             ]
           }'
 ```
 
-**`start: "0001-01-01"`** is the specification's sentinel for *now*: clients resolve it against
+**`start: "0001-01-01T00:00:00Z"`** is the specification's sentinel for *now*: clients resolve it against
 their own clock. In this crate it is `StartTime::Now`, an enum variant rather than a timestamp.
 
 **Three values in one `PT1H` interval**: `PRICE` is a *scalar* payload type, so several values
@@ -164,7 +167,7 @@ let timeline = Timeline::build(
     events.iter().map(|e| (&e.id, &e.content)),
     &IntervalExpander::at(now),
     now,
-    now.checked_add(std::time::Duration::from_hours(24))?,
+    now.checked_add(std::time::Duration::from_secs(24 * 3600))?,
 );
 
 if let Some(segment) = timeline.at(now) {
@@ -189,9 +192,9 @@ The same binary is a client and does the token grant itself:
 ```console
 $ export OPENADR_URL=http://localhost:3000/openadr3/1.1.0
 $ export OPENADR_CLIENT_ID=bl-1 OPENADR_CLIENT_SECRET=$BL_SECRET
-$ openadr post programs --data '{"programName":"day-ahead"}'
+$ openadr post programs --data '{"programName":"flexibility"}'
 $ openadr get events --program prg-00000001 --active
-$ openadr watch events --interval 10        # prints only when something changes
+$ openadr watch events --interval 10s       # what was added, changed or removed
 ```
 
 See **[the command line](@/docs/cli.md)**.

@@ -89,9 +89,7 @@ jobs:
   binaries:
     name: ${{ matrix.target }}
     # `create-release` as well as `verify`: `upload-rust-binary-action` runs
-    # `gh release upload <tag>`, which uploads *into* a release and does not create one. Without
-    # this edge every target builds for four minutes and then retries `release not found` eleven
-    # times, because the job that creates the release used to depend on this one.
+    # `gh release upload <tag>`, which uploads *into* a release and does not create one.
     needs: [verify, create-release]
     permissions:
       contents: write
@@ -128,14 +126,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
       # musl static, so the "one binary on a site controller" claim survives contact with whatever
-      # libc that controller has. The feature list is what a deployment uses; `conformance` is in it
-      # because `openadr conformance` is how somebody measures a VTN they did not build.
+      # libc that controller has.
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: openadr
           target: ${{ matrix.target }}
           build-tool: cargo
-          features: vtn,client,ven,conformance,internal-auth,external-auth,sqlite,postgres,webhook,mqtt,websocket,mdns,tls
+          features: cli
           archive: openadr-$tag-$target
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -276,8 +273,7 @@ jobs:
 
             ```console
             brew install hupe1980/tap/openadr && openadr dev
-            cargo install openadr --version ${{ needs.verify.outputs.version }} \
-                --features vtn,client,internal-auth,sqlite,conformance
+            cargo install openadr --version ${{ needs.verify.outputs.version }} --features cli
             docker pull ghcr.io/${{ github.repository }}:${{ needs.verify.outputs.version }}
             ```
 

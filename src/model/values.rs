@@ -39,6 +39,9 @@ impl Point {
     }
 }
 
+/// The longest string value, in characters `[CL API-04]`.
+const MAX_STRING_VALUE: usize = 8000;
+
 /// One entry of a `valuesMap.values` array.
 ///
 /// The specification types this as `anyOf: [number, integer, string, boolean, point]`. Which
@@ -215,9 +218,16 @@ impl<'de> Deserialize<'de> for Value {
                 decimal_from_f64::<E>(v).map(Value::Number)
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-                Ok(Value::String(v.to_string()))
+                self.visit_string(v.to_string())
             }
             fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+                let len = v.chars().count();
+                if len > MAX_STRING_VALUE {
+                    return Err(E::invalid_length(
+                        len,
+                        &"at most 8000 characters [CL API-04]",
+                    ));
+                }
                 Ok(Value::String(v))
             }
             fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Value, M::Error> {
@@ -833,6 +843,13 @@ mod tests {
         let v: Value = serde_json::from_str(json).unwrap();
         assert!(matches!(v, Value::Point(_)));
         assert_eq!(serde_json::to_string(&v).unwrap(), json);
+    }
+
+    #[test]
+    fn a_string_value_is_bounded_in_characters() {
+        let quoted = |n: usize| crate::std_shim::format!("\"{}\"", "\u{e9}".repeat(n));
+        assert!(serde_json::from_str::<Value>(&quoted(8000)).is_ok());
+        assert!(serde_json::from_str::<Value>(&quoted(8001)).is_err());
     }
 
     #[test]

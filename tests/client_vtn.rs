@@ -447,7 +447,9 @@ async fn errors_arrive_as_typed_problems() {
 
     let missing = ObjectId::new("prg-99999999").unwrap();
     match bl.programs().get(&missing).await {
-        Err(ClientError::Api { status, problem }) => {
+        Err(ClientError::Api {
+            status, problem, ..
+        }) => {
             assert_eq!(status, 404);
             assert_eq!(problem.status, Some(404));
             assert!(problem.detail.is_some());

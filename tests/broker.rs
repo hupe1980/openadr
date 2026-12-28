@@ -1,14 +1,15 @@
 //! Object privacy on a real broker, asserted rather than described.
 //!
 //! `deploy/` is not documentation *about* a broker; it is a configuration a broker has to accept.
-//! So this brings up `deploy/compose.yaml` — the shipped image, the shipped `emqx.conf`, EMQX — and
-//! puts the four claims `deploy/README.md` makes to a real MQTT client.
+//! So this puts the claims `deploy/README.md` makes to a real MQTT client, three times: against
+//! `deploy/compose.yaml` as shipped, and against EMQX and Mosquitto each running its shipped file in
+//! its own image with the VTN in this process.
 //!
 //! ```console
 //! $ cargo test --all-features --test broker -- --ignored --nocapture
 //! ```
 //!
-//! `#[ignore]`d: it builds a container image. `OPENADR_VTN_URL` and `OPENADR_BROKER` point it at a
+//! `#[ignore]`d: they need Docker, and the first builds an image. `OPENADR_VTN_URL` and `OPENADR_BROKER` point it at a
 //! stack you already have.
 //!
 //! Every wait is on an **event**, never a clock: a sleep long enough to be reliable is also long
@@ -18,12 +19,26 @@
 
 use std::time::Duration;
 
-use openadr::mqtt::{BrokerAddress, Connection, ConnectionConfig, Incoming, QoS};
+use openadr::mqtt::{
+    BrokerAddress, BrokerCredentials, Connection, ConnectionConfig, Incoming, Login, QoS,
+};
+use openadr::vtn::{
+    Vtn, VtnConfig,
+    api::broker::CallbackSecret,
+    auth::StaticTokenAuth,
+    notify::{MqttConfig, MqttNotifier},
+    store::MemoryStorage,
+};
 use openadr::{
     client::{BusinessLogic, Client},
     model::{EventRequest, Interval, IntervalPeriod, ProgramRequest, VenRequest},
 };
-use testcontainers::compose::DockerCompose;
+use testcontainers::{
+    ContainerAsync, GenericImage, ImageExt as _,
+    compose::DockerCompose,
+    core::{Host, IntoContainerPort as _},
+    runners::AsyncRunner as _,
+};
 
 const BL_TOKEN: &str = "bl-secret";
 const VEN_TOKEN: &str = "ven-secret";
@@ -31,10 +46,53 @@ const VEN_TOKEN: &str = "ven-secret";
 const VEN_CLIENT: &str = "ven";
 const PREFIX: &str = "openadr3/1.1.0";
 
+/// A broker `deploy/` ships a configuration for.
+#[derive(Clone, Copy)]
+enum Broker {
+    Emqx,
+    Mosquitto,
+}
+
+impl Broker {
+    /// Run it on the shipped file, with only the VTN's port changed.
+    async fn start(self, vtn_port: u16) -> ContainerAsync<GenericImage> {
+        let (image, tag, target, file, shipped, port) = match self {
+            Broker::Emqx => (
+                "emqx/emqx",
+                "5.8",
+                "/opt/emqx/etc/emqx.conf",
+                include_str!("../deploy/emqx.conf"),
+                "http://vtn:3000/",
+                format!("http://vtn:{vtn_port}/"),
+            ),
+            Broker::Mosquitto => (
+                "iegomez/mosquitto-go-auth",
+                "latest",
+                "/etc/mosquitto/mosquitto.conf",
+                include_str!("../deploy/mosquitto.conf"),
+                "auth_opt_http_port 3000",
+                format!("auth_opt_http_port {vtn_port}"),
+            ),
+        };
+        assert!(file.contains(shipped), "the shipped file names no VTN");
+        GenericImage::new(image, tag)
+            .with_exposed_port(1883.tcp())
+            .with_host("vtn", Host::HostGateway)
+            .with_copy_to(target, file.replace(shipped, &port).into_bytes())
+            .start()
+            .await
+            .expect("the broker accepts the shipped configuration")
+    }
+}
+
 /// The stack under test: either one this brought up, or one already running.
 struct Stack {
     /// Held so the containers outlive the test. `None` when somebody else owns them.
     _compose: Option<DockerCompose>,
+    _broker: Option<ContainerAsync<GenericImage>>,
+    /// Whether a refused publish reaches its publisher. EMQX disconnects it; MQTT 3.1.1 gives
+    /// Mosquitto no way to say so, and it acknowledges and drops.
+    refusals_are_said: bool,
     vtn: String,
     broker_host: String,
     broker_port: u16,
@@ -53,6 +111,8 @@ impl Stack {
             let (host, port) = broker.rsplit_once(':')?;
             let stack = Self {
                 _compose: None,
+                _broker: None,
+                refusals_are_said: true,
                 vtn,
                 broker_host: host.to_string(),
                 broker_port: port.parse().ok()?,
@@ -86,11 +146,69 @@ impl Stack {
 
         let stack = Self {
             _compose: Some(compose),
+            _broker: None,
+            refusals_are_said: true,
             vtn: format!("http://127.0.0.1:{vtn_port}"),
             broker_host: "127.0.0.1".to_string(),
             broker_port,
         };
         stack.wait_until_ready().await.then_some(stack)
+    }
+
+    /// A VTN in this process, and `broker` in its own image running the file `deploy/` ships.
+    async fn in_process(broker: Broker) -> Self {
+        openadr::install_crypto_provider().unwrap();
+        // Bound first, because the broker's file has to name the port. Every interface, because the
+        // broker calls from its container.
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let vtn_port = listener.local_addr().unwrap().port();
+        let container = broker.start(vtn_port).await;
+        let broker_port = container.get_host_port_ipv4(1883).await.unwrap();
+
+        let publisher = MqttConfig {
+            url: format!("mqtt://127.0.0.1:{broker_port}"),
+            username: Some("business-logic".into()),
+            password: Some(BL_TOKEN.into()),
+            ..Default::default()
+        };
+        let config = VtnConfig {
+            base_path: format!("/{PREFIX}"),
+            mqtt_topic_prefix: PREFIX.into(),
+            mqtt_business_logic_clients: vec!["business-logic".parse().unwrap()],
+            mqtt_publisher_client: Some("business-logic".parse().unwrap()),
+            mqtt_callback_secret: Some(CallbackSecret::new("demo-callback-secret").unwrap()),
+            ..Default::default()
+        };
+        let notifier = MqttNotifier::connect(publisher.clone()).unwrap();
+        let vtn = Vtn::builder()
+            .storage(MemoryStorage::shared())
+            .authenticator(std::sync::Arc::new(
+                StaticTokenAuth::new("http://vtn.test/auth/token")
+                    .with_business_logic(BL_TOKEN, "business-logic".parse().unwrap())
+                    .with_ven(VEN_TOKEN, VEN_CLIENT.parse().unwrap()),
+            ))
+            .config(config)
+            .mqtt(openadr::model::MqttNotifierBinding {
+                upstream_supported: true,
+                uris: vec![publisher.url.clone()],
+                serialization: openadr::model::Serialization::Json,
+                authentication: openadr::model::MqttAuthentication::Anonymous,
+            })
+            .notifier(notifier)
+            .mqtt_uploads(publisher)
+            .build();
+        tokio::spawn(async move { vtn.serve_on(listener).await });
+
+        let stack = Self {
+            _compose: None,
+            _broker: Some(container),
+            refusals_are_said: matches!(broker, Broker::Emqx),
+            vtn: format!("http://127.0.0.1:{vtn_port}"),
+            broker_host: "127.0.0.1".to_string(),
+            broker_port,
+        };
+        assert!(stack.wait_until_ready().await, "the broker never got ready");
+        stack
     }
 
     fn api(&self) -> String {
@@ -181,8 +299,10 @@ impl Stack {
             address,
             ConnectionConfig {
                 client_id: id.to_string(),
-                username: Some(username.to_string()),
-                password: Some(password.to_string()),
+                credentials: BrokerCredentials::Fixed(Login {
+                    username: Some(username.to_string()),
+                    password: Some(password.to_string()),
+                }),
                 keep_alive: Duration::from_secs(30),
                 ..Default::default()
             },
@@ -206,7 +326,7 @@ async fn connect_result(stack: &Stack, id: &str, username: &str, password: &str)
         // A refusal reaches the caller as a disconnect carrying the broker's own reason, which is
         // what `MqttError::Refused` renders.
         Ok(Some(Incoming::Disconnected(why))) => Some(why),
-        Ok(Some(Incoming::Message { .. })) => Some("a message before a CONNACK".to_string()),
+        Ok(Some(other)) => Some(format!("before a CONNACK: {other:?}")),
         Ok(None) => Some("the connection task stopped".to_string()),
         Err(_) => Some("the broker did not answer CONNECT within 20s".to_string()),
     }
@@ -227,9 +347,14 @@ async fn subscribe_result(
     password: &str,
     filter: &str,
 ) -> Result<(), String> {
-    let (connection, mut events) = stack.mqtt(id, username, password, Vec::new());
-    // Wait for the connection before asking, so a refusal is the broker's answer to the *filter*
-    // rather than to the credential.
+    let (_connection, mut events) = stack.mqtt(
+        id,
+        username,
+        password,
+        vec![(filter.to_string(), QoS::AtLeastOnce)],
+    );
+    // Connected first, so a refusal after it is the broker's answer to the *filter* rather than to
+    // the credential.
     match tokio::time::timeout(Duration::from_secs(20), events.recv()).await {
         Ok(Some(Incoming::Connected(ack))) if ack.is_accepted() => {}
         Ok(Some(Incoming::Connected(ack))) => return Err(ack.reason().to_string()),
@@ -238,20 +363,12 @@ async fn subscribe_result(
         Err(_) => return Err("the broker did not answer CONNECT within 20s".to_string()),
     }
 
-    let codes = tokio::time::timeout(
-        Duration::from_secs(20),
-        connection.subscribe(vec![(filter.to_string(), QoS::AtLeastOnce)]),
-    )
-    .await
-    .map_err(|_| "the broker neither granted nor refused within 20s".to_string())?
-    // With EMQX's `deny_action = disconnect` a refusal closes the connection rather than answering,
-    // which reaches us as an error. Both are the broker enforcing the VTN's decision.
-    .map_err(|e| e.to_string())?;
-
-    // `0x80` is the failure code `[MQTT 3.1.1 §3.9.3]`.
-    match codes.contains(&0x80) {
-        true => Err(format!("SUBACK refused: {codes:?}")),
-        false => Ok(()),
+    // Refused, the connection reports why it closed: the `SUBACK` said no, or the broker hung up.
+    match tokio::time::timeout(Duration::from_secs(20), events.recv()).await {
+        Ok(Some(Incoming::Subscribed)) => Ok(()),
+        Ok(Some(Incoming::Disconnected(why))) => Err(why),
+        Ok(other) => Err(format!("neither granted nor refused: {other:?}")),
+        Err(_) => Err("the broker neither granted nor refused within 20s".to_string()),
     }
 }
 
@@ -269,7 +386,7 @@ impl Subscriber {
     /// [`connect_result`] is the question, this is the consequence.
     ///
     /// The filter is handed to the connection, which sends it on connect and re-sends it on any
-    /// reconnect the broker did not restore a session for. Waiting for `Connected` before returning
+    /// reconnect. Waiting for `Subscribed` before returning
     /// is what makes "nothing arrived" mean the fan-out published nothing, rather than that the
     /// subscription had not landed yet — the difference between this and a `sleep`.
     async fn connect(
@@ -290,6 +407,11 @@ impl Subscriber {
             matches!(connected, Ok(Some(Incoming::Connected(ack))) if ack.is_accepted()),
             "the broker never accepted a connection for {filter}: {connected:?}"
         );
+        let subscribed = tokio::time::timeout(Duration::from_secs(20), events.recv()).await;
+        assert!(
+            matches!(subscribed, Ok(Some(Incoming::Subscribed))),
+            "the broker never granted {filter}: {subscribed:?}"
+        );
         Self {
             _connection: connection,
             events,
@@ -304,7 +426,12 @@ impl Subscriber {
         let deadline = tokio::time::Instant::now() + patience;
         loop {
             match tokio::time::timeout_at(deadline, self.events.recv()).await {
-                Ok(Some(Incoming::Message { topic, payload })) => {
+                Ok(Some(Incoming::Message {
+                    topic,
+                    payload,
+                    receipt,
+                })) => {
+                    receipt.acknowledge();
                     return Some((
                         topic,
                         serde_json::from_slice(&payload).unwrap_or(serde_json::Value::Null),
@@ -380,6 +507,24 @@ async fn object_privacy_holds_across_a_real_broker() {
     let stack = Stack::start()
         .await
         .expect("broker test requires a ready VTN and broker with reachable ports");
+    object_privacy_holds(&stack).await;
+}
+
+/// The same, with `deploy/emqx.conf` alone and no image to build.
+#[tokio::test]
+#[ignore = "runs EMQX in a container: run with --ignored --nocapture"]
+async fn emqx_enforces_the_vtns_answers() {
+    object_privacy_holds(&Stack::in_process(Broker::Emqx).await).await;
+}
+
+/// The same, with `deploy/mosquitto.conf`.
+#[tokio::test]
+#[ignore = "runs Mosquitto in a container: run with --ignored --nocapture"]
+async fn mosquitto_enforces_the_vtns_answers() {
+    object_privacy_holds(&Stack::in_process(Broker::Mosquitto).await).await;
+}
+
+async fn object_privacy_holds(stack: &Stack) {
     let bl = stack.business_logic();
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -408,7 +553,7 @@ async fn object_privacy_holds_across_a_real_broker() {
     // `Stack::start` has already proved a *good* credential is accepted, which is what stops this
     // from passing on a broker that simply cannot reach the VTN.
     assert!(
-        connect_result(&stack, "bad", VEN_CLIENT, "definitely-wrong")
+        connect_result(stack, "bad", VEN_CLIENT, "definitely-wrong")
             .await
             .is_some(),
         "the broker accepted a credential the VTN does not know"
@@ -417,7 +562,7 @@ async fn object_privacy_holds_across_a_real_broker() {
 
     // 2. A targeted event reaches the entitled VEN's private topic, carrying its own target.
     let mut entitled = Subscriber::connect(
-        &stack,
+        stack,
         "probe-a",
         VEN_CLIENT,
         VEN_TOKEN,
@@ -444,6 +589,18 @@ async fn object_privacy_holds_across_a_real_broker() {
     );
     println!("ok   a targeted event reached the entitled VEN, carrying its own target");
 
+    // Business logic reaches the VEN topics `GET /notifiers/mqtt/topics/vens/{venID}/…` names for it.
+    subscribe_result(
+        stack,
+        "utility",
+        "business-logic",
+        BL_TOKEN,
+        &format!("{PREFIX}/events/vens/{ven_a}/#"),
+    )
+    .await
+    .expect("business logic may read a VEN's topic");
+    println!("ok   business logic may read a VEN's topic");
+
     // 3. A VEN cannot see another VEN's private topic.
     //
     // Asserted as a *refusal* rather than as silence. Silence is also what an event that was never
@@ -455,7 +612,7 @@ async fn object_privacy_holds_across_a_real_broker() {
     // `clientID`), which is why the subscriber here is that VEN reaching for somebody else's topic
     // — the case that matters — rather than the other VEN reaching for its own.
     let refused = subscribe_result(
-        &stack,
+        stack,
         "eavesdropper",
         VEN_CLIENT,
         VEN_TOKEN,
@@ -495,25 +652,11 @@ async fn object_privacy_holds_across_a_real_broker() {
     // 5. Uploads `[Def §MQTT Upstream]` (SC-001): a VEN files reports on its own upload topic and on
     //    nobody else's.
     //
-    // The refusal first, asserted as a refusal: EMQX's `deny_action = disconnect` closes the
-    // connection of a client publishing where the VTN said no.
-    let other = publish_result(
-        &stack,
-        "upload-forger",
-        &format!("{PREFIX}/upload/reports/{ven_b}"),
-        upload_body(&program_event(&bl, &program, &run).await),
-    )
-    .await;
-    assert!(
-        other.is_err(),
-        "a VEN published on another VEN's upload topic and the broker let it"
-    );
-    println!("ok   the broker refused an upload on another VEN's topic");
-
-    // Then the VEN's own topic, observed as the notification business logic receives for the
-    // report it produced — an event, not a poll.
+    // Its own topic first, observed as the notification business logic receives for the report it
+    // produced. Tried again until then: the broker acknowledges an upload that comes before the
+    // VTN's first subscription and keeps it for nobody.
     let mut reports = Subscriber::connect(
-        &stack,
+        stack,
         "reports-watch",
         "business-logic",
         BL_TOKEN,
@@ -521,21 +664,58 @@ async fn object_privacy_holds_across_a_real_broker() {
     )
     .await;
     let event = program_event(&bl, &program, &run).await;
-    publish_result(
-        &stack,
-        "uploader",
-        &format!("{PREFIX}/upload/reports/{ven_a}"),
-        upload_body(&event),
-    )
-    .await
-    .expect("a VEN may publish on its own upload topic");
-    let (_, body) = reports
-        .next(Duration::from_secs(30))
-        .await
-        .expect("the uploaded report was never filed");
+    let own_topic = format!("{PREFIX}/upload/reports/{ven_a}");
+    let mut filed = None;
+    for _ in 0..12 {
+        publish_result(stack, "uploader", &own_topic, upload_body(&event))
+            .await
+            .expect("a VEN may publish on its own upload topic");
+        filed = reports.next(Duration::from_secs(5)).await;
+        if filed.is_some() {
+            break;
+        }
+    }
+    let (_, body) = filed.expect("no uploaded report was ever filed");
     assert_eq!(body["object"]["eventID"], event.as_str(), "{body}");
     assert_eq!(body["object"]["clientID"], VEN_CLIENT, "{body}");
     println!("ok   a VEN's own upload was filed under its clientID");
+
+    // Now that uploads are known to be read, another VEN's topic, asserted as a refusal: EMQX's
+    // `deny_action = disconnect` closes the connection of a client publishing where the VTN said no.
+    let forged = program_event(&bl, &program, &run).await;
+    let other = publish_result(
+        stack,
+        "upload-forger",
+        &format!("{PREFIX}/upload/reports/{ven_b}"),
+        upload_body(&forged),
+    )
+    .await;
+    assert_eq!(
+        other.is_err(),
+        stack.refusals_are_said,
+        "a VEN published on another VEN's upload topic: {other:?}"
+    );
+
+    // One more of its own: uploads are read in order, so once this is filed the forged one would be.
+    let last = program_event(&bl, &program, &run).await;
+    publish_result(stack, "uploader", &own_topic, upload_body(&last))
+        .await
+        .expect("a VEN may publish on its own upload topic");
+    loop {
+        let (_, body) = reports
+            .next(Duration::from_secs(30))
+            .await
+            .expect("the last upload was never filed");
+        if body["object"]["eventID"] == last.as_str() {
+            break;
+        }
+    }
+    let filed = bl.reports().list().await.expect("the reports are readable");
+    assert!(
+        filed.iter().all(|r| r.content.event_id.as_str() != forged),
+        "an upload on another VEN's topic was filed"
+    );
+    println!("ok   the broker refused an upload on another VEN's topic");
 }
 
 /// An untargeted event, which every VEN may report on.

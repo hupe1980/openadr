@@ -1,240 +1,335 @@
-//! `/internal/mqtt/auth` and `/internal/mqtt/acl`: the broker's HTTP authorization callbacks
-//! (EMQX HTTP backends, `mosquitto-go-auth`'s `http` backend).
+//! The broker's authorization callbacks: EMQX's HTTP backends at `/internal/mqtt/{auth,acl}`, and
+//! `mosquitto-go-auth`'s `http` backend at `/internal/mosquitto/{auth,acl}`.
 //!
 //! The VTN must stop a VEN subscribing to topics that expose objects it may not see, by means the
 //! spec leaves to the implementation `[Def §Targeted Objects]`.
 //!
-//! **`/auth`** checks the OpenADR token, sent as the MQTT password `[Def §Notifier Constants]`,
+//! **Who may ask.** Every call carries the [`CallbackSecret`], as `Authorization: Bearer <secret>`
+//! (EMQX) or as the password of HTTP Basic (Mosquitto, whose plug-in can only put it in the host).
+//! Without a configured secret the routes do not exist. A call without the right one gets the same
+//! refusal as everything else.
+//!
+//! **`auth`** checks the OpenADR token, sent as the MQTT password `[Def §Notifier Constants]`,
 //! through the REST API's [`Authenticator`](crate::vtn::auth::Authenticator). The username must be
-//! the caller's own `clientID`, so `/acl` can trust it without a token.
+//! the caller's own `clientID`, so `acl` can trust it without a token.
 //!
-//! **`/acl`** decides from the username and topic:
+//! **`acl`** decides from the username and topic:
 //!
-//! * `<prefix>/{collection}/vens/{venID}/{operation}`: allowed when that VEN's `clientID` is the
-//!   username (the rule [`ven_by_id`](super::notifiers::ven_by_id) applies).
-//! * any other topic is collection-wide: allowed only for a username in
+//! * any topic under the prefix, to read: a username in
 //!   [`mqtt_business_logic_clients`](crate::vtn::VtnConfig::mqtt_business_logic_clients) (empty by
-//!   default).
+//!   default). Uploads excepted.
+//! * `<prefix>/{collection}/vens/{venID}/{operation}`, to read: the VEN's own `clientID` (the rule
+//!   [`ven_by_id`](super::notifiers::ven_by_id) applies).
 //! * `<prefix>/upload/reports/{venID}` `[Def §MQTT Upstream]` `[Def §VEN PUSH]`: publish only by
-//!   that VEN; subscribe only by the VTN's publisher on the `+` filter. Denied when
-//!   `upstreamSupported` is off.
+//!   that VEN; read only by the VTN's publisher. Denied when `upstreamSupported` is off.
 //! * any other publish: refused, except by
 //!   [`mqtt_publisher_client`](crate::vtn::VtnConfig::mqtt_publisher_client) under the topic
 //!   prefix, since the VTN's own fan-out authenticates against the same broker.
 //!
-//! Answers are `{"result": "allow"}`, not `problem` bodies: this is a private contract with the
-//! broker, not an OpenADR endpoint. Expose it to the broker only.
+//! **Refusing.** The two brokers read a refusal differently, which is why each has its own paths.
+//! EMQX decides from the body of a `200`; any other status is *its* error, and it moves on to the
+//! next rule or to `no_match`. `mosquitto-go-auth` decides from the status by default. So EMQX gets
+//! `200 {"result":"deny"}` and Mosquitto `403 {"ok":false}`. Neither is told why: the reason goes
+//! to the VTN's log, since "belongs to another client" and "no such VEN" are answers about other
+//! clients.
 
 use axum::{
-    Json,
+    Json, Router,
+    body::Bytes,
     extract::State,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
+    routing::post,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::model::{ClientId, ObjectType};
+use crate::vtn::notify::Topics;
 
-use super::super::{AppState, auth::bearer_from_header};
+use super::super::{
+    AppState,
+    auth::{bearer_from_header, constant_time_eq},
+};
 
-/// What the broker asks when a client connects. Field names follow EMQX's default template;
-/// `mosquitto-go-auth` sends the same.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AuthRequest {
-    /// The MQTT username. Must be the caller's OpenADR `clientID`.
-    #[serde(default)]
-    pub username: String,
-    /// The MQTT password, which carries the OpenADR access token.
-    #[serde(default)]
-    pub password: String,
-    /// The MQTT client identifier, for logs.
-    #[serde(default, rename = "clientid")]
-    pub client_id: Option<String>,
-}
+/// The secret a broker proves itself with on every callback.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallbackSecret(String);
 
-/// What the broker asks before a subscription.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AclRequest {
-    /// The MQTT username, already proven by [`AuthRequest`].
-    #[serde(default)]
-    pub username: String,
-    /// `subscribe` or `publish`.
-    #[serde(default)]
-    pub action: String,
-    /// The topic filter the client asked for.
-    #[serde(default)]
-    pub topic: String,
-    /// The MQTT client identifier, for logs.
-    #[serde(default, rename = "clientid")]
-    pub client_id: Option<String>,
-}
+/// A [`CallbackSecret`] that is too short or cannot travel in a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a broker callback secret needs at least {} letters, digits, `-`, `_`, `.` or `~`; \
+     try `openssl rand -hex 32`",
+    CallbackSecret::MIN_LENGTH
+)]
+pub struct WeakCallbackSecret;
 
-/// The answer, in the shape EMQX expects. Always `200`: EMQX treats a non-2xx as a broker error and
-/// applies its own fallback, so a refusal must be a successful "deny".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Decision {
-    /// `allow` or `deny`.
-    pub result: &'static str,
-    /// Why, for the broker's log.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
+impl CallbackSecret {
+    /// The shortest secret accepted.
+    pub const MIN_LENGTH: usize = 16;
 
-impl Decision {
-    /// Permit.
-    pub fn allow() -> Self {
-        Self {
-            result: "allow",
-            reason: None,
+    /// Accept a secret. Only characters that need no escaping in a header or a URL, because
+    /// Mosquitto's plug-in carries it in one.
+    pub fn new(secret: impl Into<String>) -> Result<Self, WeakCallbackSecret> {
+        let secret = secret.into();
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+        if secret.len() < Self::MIN_LENGTH || !secret.bytes().all(plain) {
+            return Err(WeakCallbackSecret);
         }
+        Ok(Self(secret))
     }
 
-    /// Refuse, saying why.
-    pub fn deny(reason: impl Into<String>) -> Self {
-        Self {
-            result: "deny",
-            reason: Some(reason.into()),
+    /// Whether a request's `Authorization` header presents this secret.
+    fn presented_in(&self, headers: &HeaderMap) -> bool {
+        use base64::Engine as _;
+        let Some(value) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        if let Some(bearer) = bearer_from_header(Some(value)) {
+            return constant_time_eq(bearer, &self.0);
         }
+        value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
+            .and_then(|(_, encoded)| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
+                    .ok()
+            })
+            .and_then(|pair| String::from_utf8(pair).ok())
+            .and_then(|pair| {
+                pair.split_once(':')
+                    .map(|(_, password)| constant_time_eq(password, &self.0))
+            })
+            .unwrap_or(false)
     }
 }
 
-impl IntoResponse for Decision {
-    fn into_response(self) -> Response {
-        (axum::http::StatusCode::OK, Json(self)).into_response()
+impl std::fmt::Debug for CallbackSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallbackSecret(<redacted>)")
     }
 }
 
-/// `POST /internal/mqtt/auth`
-pub async fn authenticate(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    let Ok(request) = serde_json::from_slice::<AuthRequest>(&body) else {
-        return Decision::deny("unreadable authentication request").into_response();
-    };
-    decide_auth(&state, &request).await.into_response()
+/// The callback routes, mounted at the root only.
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/internal/mqtt/auth", post(emqx_auth))
+        .route("/internal/mqtt/acl", post(emqx_acl))
+        .route("/internal/mosquitto/auth", post(mosquitto_auth))
+        .route("/internal/mosquitto/acl", post(mosquitto_acl))
 }
 
-/// `POST /internal/mqtt/acl`
-pub async fn authorize(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    let Ok(request) = serde_json::from_slice::<AclRequest>(&body) else {
-        return Decision::deny("unreadable authorization request").into_response();
-    };
-    decide_acl(&state, &request).await.into_response()
+/// What either broker asks when a client connects.
+#[derive(Deserialize)]
+struct AuthRequest {
+    /// Must be the caller's OpenADR `clientID`.
+    username: String,
+    /// Carries the OpenADR access token.
+    password: String,
 }
 
-/// Refuse unless this VTN actually offers a broker.
-fn broker_configured(state: &AppState) -> Result<(), Decision> {
-    if state.config.mqtt.is_some() {
+/// What EMQX asks before a publish or a subscription.
+#[derive(Deserialize)]
+struct EmqxAcl {
+    username: String,
+    topic: String,
+    action: EmqxAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EmqxAction {
+    Subscribe,
+    Publish,
+}
+
+/// What `mosquitto-go-auth` asks before a subscription, a publish, and each delivery.
+#[derive(Deserialize)]
+struct MosquittoAcl {
+    username: String,
+    topic: String,
+    /// Mosquitto's access bits: 1 deliver, 2 publish, 3 both, 4 subscribe.
+    acc: u8,
+}
+
+/// What a client wants to do with a topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// Subscribe to a filter, or be handed a message that matched one.
+    Read,
+    Publish,
+}
+
+/// Why a callback was refused. For the VTN's log only.
+type Refusal = &'static str;
+
+async fn emqx_auth(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    emqx_answer(decide_auth(&state, &headers, &body).await)
+}
+
+async fn emqx_acl(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let decision = async {
+        let ask: EmqxAcl = read(&state, &headers, &body)?;
+        let action = match ask.action {
+            EmqxAction::Subscribe => Action::Read,
+            EmqxAction::Publish => Action::Publish,
+        };
+        decide_acl(&state, &ask.username, &ask.topic, action).await
+    };
+    emqx_answer(decision.await)
+}
+
+async fn mosquitto_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mosquitto_answer(decide_auth(&state, &headers, &body).await)
+}
+
+async fn mosquitto_acl(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let decision = async {
+        let ask: MosquittoAcl = read(&state, &headers, &body)?;
+        let actions: &[Action] = match ask.acc {
+            1 | 4 => &[Action::Read],
+            2 => &[Action::Publish],
+            3 => &[Action::Read, Action::Publish],
+            _ => return Err("an access type this VTN does not know"),
+        };
+        for action in actions {
+            decide_acl(&state, &ask.username, &ask.topic, *action).await?;
+        }
         Ok(())
+    };
+    mosquitto_answer(decision.await)
+}
+
+fn emqx_answer(decision: Result<(), Refusal>) -> Response {
+    let result = if allowed(decision) { "allow" } else { "deny" };
+    Json(serde_json::json!({ "result": result })).into_response()
+}
+
+fn mosquitto_answer(decision: Result<(), Refusal>) -> Response {
+    if allowed(decision) {
+        Json(serde_json::json!({ "ok": true, "error": "" })).into_response()
     } else {
-        Err(Decision::deny("this VTN offers no MQTT notifier"))
+        let body = Json(serde_json::json!({ "ok": false, "error": "denied" }));
+        (StatusCode::FORBIDDEN, body).into_response()
     }
 }
 
-async fn decide_auth(state: &AppState, request: &AuthRequest) -> Decision {
-    if let Err(denied) = broker_configured(state) {
-        return denied;
+fn allowed(decision: Result<(), Refusal>) -> bool {
+    decision
+        .inspect_err(|reason| tracing::info!(reason, "broker callback refused"))
+        .is_ok()
+}
+
+/// Check the broker's secret, then read what it asks.
+fn read<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<T, Refusal> {
+    let secret = state.config.mqtt_callback_secret.as_ref();
+    if !secret.is_some_and(|secret| secret.presented_in(headers)) {
+        return Err("the caller did not present --mqtt-callback-secret");
     }
+    if state.config.mqtt.is_none() {
+        return Err("this VTN offers no MQTT notifier");
+    }
+    serde_json::from_slice(body).map_err(|_| "unreadable request")
+}
+
+async fn decide_auth(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Result<(), Refusal> {
+    let ask: AuthRequest = read(state, headers, body)?;
     // The token arrives as the password; a `Bearer `-prefixed value is accepted too.
-    let principal = match state
+    let token = bearer_from_header(Some(&ask.password)).unwrap_or(ask.password.trim());
+    let principal = state
         .authenticator
-        .authenticate(bearer_from_header(Some(&request.password)).or(Some(request.password.trim())))
+        .authenticate(Some(token))
         .await
-    {
-        Ok(principal) => principal,
-        Err(e) => return Decision::deny(e.to_string()),
-    };
-
-    let Some(client_id) = principal.client_id else {
-        // An anonymous principal has no identity to confine, so there is no per-VEN privacy.
-        return Decision::deny("this credential identifies no client");
-    };
-    if client_id.as_str() != request.username {
-        // `/acl` sees only the username, so it must be the identity the token proved.
-        return Decision::deny(format!(
-            "the MQTT username must be the credential's clientID ({client_id})"
-        ));
+        .map_err(|e| {
+            tracing::debug!(error = %e, username = %ask.username, "broker credential refused");
+            "the credential was refused"
+        })?;
+    // An anonymous principal has no identity to confine, so there is no per-VEN privacy.
+    let client_id = principal
+        .client_id
+        .ok_or("the credential identifies no client")?;
+    // `acl` sees only the username, so it must be the identity the token proved.
+    if client_id.as_str() != ask.username {
+        return Err("the MQTT username is not the credential's clientID");
     }
-    Decision::allow()
+    Ok(())
 }
 
-async fn decide_acl(state: &AppState, request: &AclRequest) -> Decision {
-    if let Err(denied) = broker_configured(state) {
-        return denied;
-    }
-    let Ok(username) = ClientId::new(&request.username) else {
-        return Decision::deny("the MQTT username is not a valid clientID");
-    };
-
-    let topics = crate::vtn::notify::Topics::new(&state.config.mqtt_topic_prefix);
-    let subscribing = request.action.eq_ignore_ascii_case("subscribe");
-    let is_publisher = state
-        .config
-        .mqtt_publisher_client
-        .as_ref()
-        .is_some_and(|id| *id == username);
+async fn decide_acl(
+    state: &AppState,
+    username: &str,
+    topic: &str,
+    action: Action,
+) -> Result<(), Refusal> {
+    let config = &state.config;
+    let username = ClientId::new(username).map_err(|_| "the username is no valid clientID")?;
+    let is_publisher = config.mqtt_publisher_client.as_ref() == Some(&username);
 
     // Uploads `[Def §MQTT Upstream]`. The VTN never sees an MQTT publisher, so this is the only
     // identity check an upload gets: one VEN, its own topic.
-    if topics.is_upload(&request.topic) {
-        if !state.config.mqtt_uploads() {
-            return Decision::deny("this VTN takes no uploads over MQTT");
+    let topics = Topics::new(&config.mqtt_topic_prefix);
+    if topics.is_upload(topic) {
+        if !config.mqtt_uploads() {
+            return Err("this VTN takes no uploads over MQTT");
         }
-        if subscribing {
+        let ven_id = topics.upload_report_ven(topic);
+        return match action {
             // Only the VTN's ingest reads uploads; business logic reads reports over REST.
-            return if is_publisher && request.topic == topics.upload_reports_filter() {
-                Decision::allow()
-            } else {
-                Decision::deny("only the VTN subscribes to upload topics")
-            };
-        }
-        let Some(ven_id) = topics.upload_report_ven(&request.topic) else {
-            return Decision::deny("not an upload topic this VTN hands out");
-        };
-        return match state.storage.get_ven(&ven_id).await {
-            Ok(ven) if ven.client_id == username => Decision::allow(),
-            Ok(_) => Decision::deny("that upload topic belongs to another VEN"),
-            // Fail closed, as for subscriptions.
-            Err(_) => Decision::deny("no such VEN"),
+            Action::Read
+                if is_publisher
+                    && (ven_id.is_some() || topic == topics.upload_reports_filter()) =>
+            {
+                Ok(())
+            }
+            Action::Read => Err("only the VTN reads upload topics"),
+            Action::Publish => {
+                let ven_id = ven_id.ok_or("not an upload topic this VTN hands out")?;
+                require_ven_of(state, &ven_id, &username).await
+            }
         };
     }
 
-    // Publishing is the VTN's alone, since a publisher could forge a dispatch instruction. Its own
-    // fan-out authenticates here too, so the one configured identity may publish, under this
-    // VTN's prefix only.
-    if !subscribing {
-        let prefix = state.config.mqtt_topic_prefix.trim_end_matches('/');
-        let under_prefix = prefix.is_empty() || request.topic.starts_with(&format!("{prefix}/"));
-        return match (is_publisher, under_prefix) {
-            (true, true) => Decision::allow(),
-            (true, false) => Decision::deny(
-                "the VTN's publisher may only publish under this VTN's own topic prefix",
-            ),
-            (false, _) => Decision::deny("only the VTN publishes to these topics"),
-        };
+    let prefix = config.mqtt_topic_prefix.trim_end_matches('/');
+    let ours = prefix.is_empty() || topic.starts_with(&format!("{prefix}/"));
+    match action {
+        // A publisher could forge a dispatch instruction, so only the VTN's own fan-out may.
+        Action::Publish if is_publisher && ours => Ok(()),
+        Action::Publish => Err("only the VTN publishes, and only under its own prefix"),
+        // Before the per-VEN rule: discovery hands business logic every VEN's topics too.
+        Action::Read if config.mqtt_business_logic_clients.contains(&username) && ours => Ok(()),
+        Action::Read => {
+            let ven_id =
+                ven_scope(prefix, topic).ok_or("collection-wide topics are business logic's")?;
+            let ven_id = crate::model::ObjectId::new(&ven_id)
+                .map_err(|_| "the topic names no valid venID")?;
+            require_ven_of(state, &ven_id, &username).await
+        }
     }
+}
 
-    match ven_scope(&state.config.mqtt_topic_prefix, &request.topic) {
-        Some(ven_id) => {
-            // Same check as `GET /notifiers/mqtt/topics/vens/{venID}/…`, so a VEN can subscribe
-            // only to topics it could have discovered.
-            let Ok(id) = crate::model::ObjectId::new(&ven_id) else {
-                return Decision::deny("the topic names no valid venID");
-            };
-            match state.storage.get_ven(&id).await {
-                Ok(ven) if ven.client_id == username => Decision::allow(),
-                Ok(_) => Decision::deny("that VEN belongs to another client"),
-                // Fail closed.
-                Err(_) => Decision::deny("no such VEN"),
-            }
-        }
-        None => {
-            if state.config.mqtt_business_logic_clients.contains(&username) {
-                Decision::allow()
-            } else {
-                Decision::deny(
-                    "collection-wide topics carry every object's full target set and are business \
-                     logic's",
-                )
-            }
-        }
+/// The check `GET /notifiers/mqtt/topics/vens/{venID}/…` makes, so a VEN reaches only topics it
+/// could have discovered. A store that cannot answer refuses.
+async fn require_ven_of(
+    state: &AppState,
+    ven_id: &crate::model::ObjectId,
+    client_id: &ClientId,
+) -> Result<(), Refusal> {
+    match state.storage.get_ven(ven_id).await {
+        Ok(ven) if ven.client_id == *client_id => Ok(()),
+        Ok(_) => Err("that VEN belongs to another client"),
+        Err(_) => Err("no such VEN"),
     }
 }
 
@@ -277,6 +372,26 @@ fn ven_scope(prefix: &str, topic: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callback_secret_is_long_plain_and_never_printed() {
+        assert!(CallbackSecret::new("short").is_err());
+        assert!(CallbackSecret::new("has spaces in it, so no").is_err());
+        let secret = CallbackSecret::new("0123456789abcdef").unwrap();
+        assert!(!format!("{secret:?}").contains("0123"));
+
+        let presented = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            secret.presented_in(&headers)
+        };
+        assert!(presented("Bearer 0123456789abcdef"));
+        // `vtn:0123456789abcdef`, as Go's HTTP client sends the userinfo of a URL.
+        assert!(presented("Basic dnRuOjAxMjM0NTY3ODlhYmNkZWY="));
+        assert!(!presented("Bearer 0123456789abcdeX"));
+        assert!(!presented("0123456789abcdef"));
+        assert!(!secret.presented_in(&HeaderMap::new()));
+    }
 
     #[test]
     fn a_ven_scoped_topic_yields_its_ven() {

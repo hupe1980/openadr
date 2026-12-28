@@ -2,6 +2,9 @@
 title = "Authentication"
 description = "OAuth2 scopes, the VTN's own token endpoint, JWT validation against a JWKS, pre-shared tokens and anonymous mode — and how to choose between them."
 weight = 40
+
+[extra]
+seo_title = "OpenADR 3 authentication: OAuth2 scopes, JWT and tokens"
 +++
 
 Deployments differ: Belgian Fluvius' NetFlex profile authenticates through Microsoft Entra ID with a
@@ -24,10 +27,15 @@ and a set of scopes — and nothing else in the VTN depends on how.
 ## Scopes
 
 The specification never labels a token "business logic" or "VEN"; the role follows from the scopes.
-This crate treats any of `read_all`, `write_programs` or `write_events` as business logic.
+Here, reading and writing are decided separately:
 
-`read_bl` is **not** in that list. It grants only the five collection-wide MQTT topic listings; a
-token carrying only it is an ordinary identified client elsewhere, with object privacy in full.
+- **Reading everything takes `read_all`.** Every other token reads what its own client may see, over
+  REST, webhooks, MQTT and WebSocket alike. A token that may only write events does not read
+  anybody's reports.
+- **Writing as business logic** takes `read_all`, `write_programs` or `write_events`. Such a token may
+  name a VEN's `clientID` and `targets`.
+
+`read_bl` is neither. It grants the five collection-wide MQTT topic listings.
 
 | Scope | Grants |
 |---|---|
@@ -61,7 +69,7 @@ $ openadr vtn --database ./openadr.sqlite \
       --client bl-1:$BL_SECRET:bl \
       --client ven-1:$VEN_SECRET:ven \
       --token-key $SIGNING_KEY \
-      --token-ttl 3600
+      --token-ttl 1h
 ```
 
 ```rust
@@ -77,19 +85,15 @@ let auth = InternalAuth::builder("https://vtn.example.com/openadr3/1.1.0/auth/to
 
 - **Secrets are stored Argon2id-hashed**, as PHC strings. `InternalAuth::hash_secret` produces one;
   `client_hashed` takes it.
-- **An unknown `client_id` costs the same as a known one.** Verification runs against a fixed decoy
-  hash when no client matches, so response time does not enumerate clients. Because an
-  unauthenticated request pays a full Argon2id verification, the work runs on a blocking thread
-  behind a bound — `max_concurrent_verifications`, defaulting to the machine's parallelism capped at
-  eight — and a caller beyond it queues and eventually gets a `503`. See
-  [the security model](@/docs/security.md).
+- **An unknown `client_id` costs the same as a known one**, so response time does not enumerate clients.
+  How many verifications run at once is bounded: see [the security model](@/docs/security.md#authentication).
 - **A client may ask for fewer scopes than it holds, never more.** Requesting only scopes it does
   not hold is `invalid_scope`, not a token with an empty grant.
 - **Tokens are signed JWTs**, so several VTN instances sharing `--token-key` accept each other's
   tokens with no shared session store.
 
-`--token-key` must be at least 32 bytes (RFC 7518 §3.2). Without it each process generates a random key, so a restart invalidates outstanding
-tokens and clients fetch new ones. The binary warns.
+`--token-key` must be at least 32 bytes (RFC 7518 §3.2). Without it each process generates a random
+key, so a restart invalidates outstanding tokens and clients fetch new ones. The binary warns.
 
 Errors are RFC 6749 bodies with a `400`, except a `503`, which means the VTN could not attempt the
 check:
@@ -149,11 +153,12 @@ Validation rules:
   applies.
 - **Rotation is a cache miss, not a timer.** An unknown `kid` refetches the key set, rate-limited so
   tokens naming random key ids cannot turn the VTN into a load generator against your authorization
-  server. The cache also expires, which bounds how long a *withdrawn* key keeps working.
-  - Revocation runs from the last *successful* fetch; the rate limit from the last **attempt**, so
-    the limit holds while the authorization server is down.
-  - While the key set cannot be refreshed, a token whose key the VTN holds is accepted; one whose
-    key it does not hold is a `503`, not a `401`, because the VTN cannot tell whether it is good.
+  server. Requests that wait for the same set share one fetch.
+  - A key the VTN holds keeps answering while its set is refreshed behind it, up to
+    `JwtConfig::max_age` (an hour). That bounds how long a *withdrawn* key works, and how long the
+    VTN outlives its authorization server.
+  - A token whose key it does not hold while the set cannot be refreshed is a `503`, not a `401`,
+    because the VTN cannot tell whether it is good.
 - **`clientID` is a configurable claim.** Keycloak puts it in `azp`, many servers in `client_id`,
   some only in `sub`; the specification says the VTN discovers it "by means not specified here".
   The default order is `azp`, `client_id`, `sub`. A token with no recognisable client identity
@@ -167,11 +172,6 @@ Scopes are read from `scope` (a space-separated string) or `scp` (an array).
 `--audience` makes the claim **required**: a token carrying no `aud` is refused. Keycloak puts no
 `aud` on a `client_credentials` token until you add an audience mapper (*Clients → your client →
 Client scopes → dedicated → Add mapper → Audience*); without it, `--audience` refuses every token.
-
-Tests mint real tokens with a real key against a real JWKS — a forged signature, the wrong issuer,
-the wrong audience, *no* issuer, *no* audience, a missing `exp`, an `nbf` in the future, an
-encryption key, a symmetric key, and twenty-five unknown key ids producing one fetch — and one test
-runs end to end against a real Keycloak.
 
 ## Pre-shared tokens
 
@@ -207,13 +207,13 @@ use async_trait::async_trait;
 use openadr::vtn::auth::{AuthError, Authenticator, Principal, Scope, Scopes};
 
 #[derive(Debug)]
-struct MyAuth { /* … */ }
+struct MyAuth;
 
 #[async_trait]
 impl Authenticator for MyAuth {
     async fn authenticate(&self, bearer: Option<&str>) -> Result<Principal, AuthError> {
         let token = bearer.ok_or(AuthError::Missing)?;
-        let record = self.lookup(token).await.ok_or(AuthError::Invalid)?;
+        let record = lookup(token).await.ok_or(AuthError::Invalid)?;
         Ok(Principal {
             client_id: Some(record.client_id),
             scopes: Scopes::new(Scope::VEN),

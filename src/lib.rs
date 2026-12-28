@@ -63,15 +63,15 @@
 //! # }
 //! ```
 //!
-//! [`core::Timeline`] then merges a programme's concurrent events by priority, splitting the loser
-//! *around* the winner so a long price curve resumes when a short curtailment ends.
+//! [`core::Timeline`] then merges a programme's concurrent events, for each payload type by
+//! priority, so a long price curve resumes when a short curtailment ends.
 //! `ven::VenRuntime` is that loop with registration, conditional polling and reporting around it.
 //!
 //! ## Spec version
 //!
-//! [`SPEC_VERSION`] is the release this crate is written from. There is no 3.0 compatibility in the
-//! wire model — 3.1 is not backwards compatible with it — and peers that bend the schema are served
-//! by request/response adapters at the edge instead (see [`model::adapt`]).
+//! [`SPEC_VERSION`] is the release this crate is written from. There is no 3.0 or
+//! 3.1 compatibility in the wire model, because 1.1.0 is not backwards compatible with either. Peers
+//! that bend the schema are served by request/response adapters at the edge instead (see [`model::adapt`]).
 //!
 //! ## `no_std`
 //!
@@ -135,6 +135,8 @@ pub mod mqtt;
     feature = "mqtt",
 ))]
 mod crypto;
+#[cfg(any(feature = "mqtt", feature = "ven"))]
+mod pace;
 
 #[cfg(any(
     feature = "client",

@@ -1,35 +1,29 @@
-//! `openadr explain` — what a problem type or a conformance check means, at the terminal.
+//! `openadr explain`: what a problem type or a conformance check means, at the terminal.
 //!
 //! The text is compiled in: the problem table is the one the published registry page is held to by
 //! `cargo xtask check-problems`, and the checks are the suite's own list. Nothing is fetched, so it
 //! works on the machine where the error happened.
 
+use openadr::conformance::{Needs, checks};
 use openadr::model::problem::{PROBLEM_TYPE_BASE, PROBLEMS, problem_type};
 
-/// Print the usage.
-pub fn print_help() {
-    println!(
-        "openadr explain — what a problem type or a conformance check means\n\n\
-         USAGE:\n    \
-         openadr explain <problem-type | check-id>\n    \
-         openadr explain                  list everything that can be explained\n\n\
-         EXAMPLES:\n    \
-         openadr explain not-found\n    \
-         openadr explain ven-cannot-change-a-foreign-ven"
-    );
+use super::args::{Result, usage};
+
+/// Say what a problem type or a conformance check means.
+///
+/// Without a name it lists everything that has an explanation.
+#[derive(Debug, clap::Args)]
+pub struct Explain {
+    /// A problem type, as a name or as the URI in a problem's `type`, or the id of a check
+    name: Option<String>,
 }
 
-/// Run the command. Exit status 2 for a name nothing answers to.
-pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(name) = args.first().map(String::as_str) else {
+pub fn run(args: Explain) -> Result {
+    let Some(name) = args.name.as_deref() else {
         list();
         return Ok(());
     };
-    if name == "--help" {
-        print_help();
-        return Ok(());
-    }
-    // A full `type` URI pasted from a problem body is accepted as well as its slug.
+    // A `type` URI pasted from a problem body works as well as its last part.
     let name = name.strip_prefix(PROBLEM_TYPE_BASE).unwrap_or(name);
     if let Some(problem) = problem_type(name) {
         let status = problem
@@ -47,9 +41,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{text}");
         return Ok(());
     }
-    let hint = nearest(name).map_or_else(String::new, |n| format!(" — did you mean `{n}`?"));
-    eprintln!("nothing called `{name}`{hint}\nRun `openadr explain` for the list.");
-    std::process::exit(2);
+    let hint = nearest(name).map_or_else(String::new, |n| format!("; did you mean `{n}`?"));
+    Err(usage(format!(
+        "nothing is called `{name}`{hint}\nRun `openadr explain` for the list."
+    )))
 }
 
 fn list() {
@@ -60,23 +55,19 @@ fn list() {
             .map_or_else(|| "   ".to_string(), |s| s.to_string());
         println!("  {status}  {}", p.slug);
     }
-    #[cfg(feature = "conformance")]
-    {
-        println!("\nConformance checks:");
-        for c in openadr::conformance::checks() {
-            println!("  {:<11}  {}", c.severity.to_string(), c.id);
-        }
+    println!("\nConformance checks:");
+    for c in checks() {
+        println!("  {:<11}  {}", c.severity.to_string(), c.id);
     }
 }
 
-#[cfg(feature = "conformance")]
 fn check(id: &str) -> Option<String> {
-    use openadr::conformance::{Needs, checks};
     let c = checks().iter().find(|c| c.id == id)?;
     let needs = match c.needs {
         Needs::Nothing => "no credentials",
         Needs::BusinessLogic => "a business-logic credential",
-        Needs::BothRoles => "a business-logic credential, and a VEN credential with its clientID",
+        Needs::BothRoles => "a business-logic credential and a VEN credential",
+        Needs::TwoVens => "a business-logic credential and the credentials of two VENs",
     };
     Some(format!(
         "{}  ·  {}\n\n{}.\n\nTests  {}\nNeeds  {needs}\n\nhttps://hupe1980.github.io/openadr/docs/conformance/",
@@ -84,17 +75,10 @@ fn check(id: &str) -> Option<String> {
     ))
 }
 
-#[cfg(not(feature = "conformance"))]
-fn check(_: &str) -> Option<String> {
-    None
-}
-
 /// Every name `explain` answers to.
 fn names() -> Vec<&'static str> {
-    #[allow(unused_mut)]
     let mut names: Vec<&'static str> = PROBLEMS.iter().map(|p| p.slug).collect();
-    #[cfg(feature = "conformance")]
-    names.extend(openadr::conformance::checks().iter().map(|c| c.id));
+    names.extend(checks().iter().map(|c| c.id));
     names
 }
 
@@ -149,10 +133,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "conformance")]
     #[test]
     fn every_check_is_explainable() {
-        for c in openadr::conformance::checks() {
+        for c in checks() {
             let text = check(c.id).unwrap();
             assert!(text.contains(c.clause), "{}", c.id);
         }

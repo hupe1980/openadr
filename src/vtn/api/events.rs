@@ -12,8 +12,8 @@ use crate::schema::PayloadGroup;
 
 use super::super::{ApiError, AppState, auth::Scope, store::EventQuery};
 use super::{
-    Ctx, JsonBody, check_labelled_payloads, created, fanout, hide_targets, ok, ok_page, params,
-    parse_id, require_visible,
+    Ctx, JsonBody, check_labelled_payloads, created, fanout, hide_targets, ok, ok_page_at, params,
+    parse_id, require_visible, written,
 };
 
 /// `GET /events`
@@ -29,10 +29,7 @@ pub async fn list(
 
     // `?active=true` is resolved against each event's stored window, inside the query, so that it
     // narrows the set *before* pagination cuts a page from it.
-    let active_at = match p.active()? {
-        Some(true) => Some(state.clock.now()),
-        _ => None,
-    };
+    let active_at = p.active_at(state.clock.now())?;
 
     let access = ctx.list_access(p.targets()?).await;
     let mut events = state
@@ -47,7 +44,7 @@ pub async fn list(
 
     // Storage already applied `access`; this only narrows the targets each object shows.
     hide_targets(&access, &mut events);
-    ok_page(&state, &headers, &p, "events", page, events)
+    ok_page_at(&state, &headers, &p, "events", page, active_at, events)
 }
 
 /// `POST /events`
@@ -57,14 +54,14 @@ pub async fn create(
     body: JsonBody,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteEvents)?;
-    let request: EventRequest = body.parse()?;
+    let request: EventRequest = body.parse(&ctx)?;
     validate_event(&state, &request)?;
-    let fanout = fanout(&state, ObjectType::Event).await;
+    let fanout = fanout(&state);
     let event = state
         .storage
         .create_event(request, state.stamp(), &fanout)
         .await?;
-    created(&event)
+    created(&state, ObjectType::Event, &event.id, &event)
 }
 
 /// `GET /events/{id}`
@@ -94,14 +91,14 @@ pub async fn update(
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteEvents)?;
     let id = parse_id(&id)?;
-    let request: EventRequest = body.parse()?;
+    let request: EventRequest = body.parse(&ctx)?;
     validate_event(&state, &request)?;
-    let fanout = fanout(&state, ObjectType::Event).await;
+    let fanout = fanout(&state);
     let event = state
         .storage
         .update_event(&id, request, state.stamp(), &fanout)
         .await?;
-    ok(&state, &HeaderMap::new(), &event)
+    Ok(written(&event))
 }
 
 /// `DELETE /events/{id}`
@@ -113,10 +110,10 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteEvents)?;
-    let fanout = fanout(&state, ObjectType::Event).await;
+    let fanout = fanout(&state);
     let id = parse_id(&id)?;
     let event = state.storage.delete_event(&id, &fanout).await?;
-    ok(&state, &HeaderMap::new(), &event)
+    Ok(written(&event))
 }
 
 /// Refuse an event whose intervals cannot be resolved to absolute time.
@@ -143,10 +140,11 @@ fn validate_event(state: &AppState, request: &EventRequest) -> Result<(), ApiErr
             .conditions()
             .map_err(|e| ApiError::BadRequest(format!("reportDescriptors[{index}]: {e}")))?;
     }
-    // The sequence rather than one pass: it resolves the implied interval structure as well, so an
-    // `intervalPeriod` whose duration cannot be added to its start is caught here too.
-    IntervalExpander::at(state.clock.now())
+    // The sequence resolves what the event only implies, one pass what its payloads divide.
+    let expander = IntervalExpander::at(state.clock.now());
+    expander
         .sequence(request)
+        .and_then(|_| expander.expand(request))
         .map_err(|e| {
             ApiError::BadRequest(format!("the event's intervals are not resolvable: {e}"))
         })?;

@@ -32,7 +32,7 @@ use openadr::{
     vtn::{
         DispatchConfig, Vtn, VtnConfig,
         auth::StaticTokenAuth,
-        notify::{Notifiers, RecordingNotifier},
+        notify::{Notifiers, RecordingNotifier, SubscriberLimits},
         store::{MemoryStorage, SharedStorage, SqliteStorage},
     },
 };
@@ -100,6 +100,8 @@ impl Harness {
             .config(VtnConfig {
                 base_path: "/openadr3/1.1.0".into(),
                 mqtt_topic_prefix: "openadr3".into(),
+                // One client holds every subscription, which the default bound exists to refuse.
+                subscriber_limits: SubscriberLimits::NONE,
                 ..Default::default()
             });
         if mqtt {
@@ -420,7 +422,8 @@ async fn drain_rate_by_concurrency() {
                 Arc::new(FixedClock::new(now())),
                 DispatchConfig {
                     concurrency,
-                    batch: 128,
+                    // Every subscription here belongs to one client, whose share is then the lot.
+                    per_client: concurrency,
                     ..Default::default()
                 },
             );
@@ -457,7 +460,7 @@ async fn report_ingest_rate() {
         //
         // * unrelated *subscriptions*: the fan-out query is narrowed by object type, so an event
         //   subscription costs a report write nothing (D-116);
-        // * unrelated *VENs*, with a broker configured: the snapshot is narrowed by owner, so the
+        // * unrelated *VENs*, with a broker configured: the grants read are the owner's alone, so the
         //   fleet costs a report write nothing either. That row is the one this harness could not
         //   see for as long as it measured report ingest only on a VTN with no broker — where the
         //   grant sweep it would have caught is skipped entirely (D-124).
@@ -527,6 +530,61 @@ async fn report_ingest_rate() {
             );
             h.vtn.dispatcher().drain().await;
             let _ = h.notifier.delivered();
+        }
+    }
+}
+
+/// Report ingest from a fleet that files at once, which is how a fleet files.
+///
+/// One writer at a time says nothing about it: an id allocator that locks one row until the write
+/// commits looks free to a lone writer and makes every other wait for the one before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, not an assertion: run with --ignored --nocapture"]
+async fn report_ingest_by_concurrent_writers() {
+    let _measuring = measuring().await;
+    println!("\n== POST /reports, 1 600 reports, by concurrent writers ==");
+    println!("{:<10} {:>8} {:>14}", "backend", "writers", "reports/sec");
+
+    const REPORTS: usize = 1_600;
+    for (name, backend) in backends().await {
+        for writers in [1usize, 4, 16] {
+            let h = Arc::new(Harness::new(backend.fresh().await, false).await);
+            let program = h.program().await;
+            let (status, event) = h
+                .send(Method::POST, "/events", Some(event_body(&program)))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{event}");
+            let body = json!({
+                "programID": program,
+                "eventID": event["id"],
+                "clientName": "fleet",
+                "resources": [{
+                    "resourceName": "meter",
+                    "intervals": [{ "id": 0, "payloads": [{ "type": "USAGE", "values": [1.5] }] }],
+                }],
+            });
+
+            let started = Instant::now();
+            let mut fleet = tokio::task::JoinSet::new();
+            for writer in 0..writers {
+                let (h, body) = (h.clone(), body.clone());
+                fleet.spawn(async move {
+                    for _ in 0..REPORTS / writers {
+                        let token = format!("ven-token-{writer}");
+                        let (status, answer) = h
+                            .send_as(&token, Method::POST, "/reports", Some(body.clone()))
+                            .await;
+                        assert_eq!(status, StatusCode::CREATED, "{answer}");
+                    }
+                });
+            }
+            while let Some(done) = fleet.join_next().await {
+                done.expect("a writer finished");
+            }
+            println!(
+                "{name:<10} {writers:>8} {:>14.0}",
+                REPORTS as f64 / started.elapsed().as_secs_f64()
+            );
         }
     }
 }

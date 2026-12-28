@@ -2,6 +2,9 @@
 title = "The client"
 description = "A typed OpenADR 3 client whose role is a type parameter: token handling, conditional reads, pagination and profile adapters."
 weight = 90
+
+[extra]
+seo_title = "OpenADR 3 client for Rust"
 +++
 
 ```console
@@ -29,7 +32,7 @@ features so the crate installs none of its own:
 
 ```toml
 [dependencies]
-openadr = { version = "0.15", default-features = false, features = ["ven"] }
+openadr = { version = "0.16", default-features = false, features = ["ven"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ```
 
@@ -46,11 +49,12 @@ Without a provider, building a client fails with `MissingCryptoProvider` before 
 is not a dependency; `cargo tree -i ring` in your application shows whether something else brings it.
 
 For a VTN with a private CA, call `.trust_root_pem(ca_pem)?` on the builder: the CA is added to the
-platform roots and the hostname is still verified.
+platform roots and the hostname is still verified. The MQTT connections of [the VEN
+runtime](@/docs/ven-runtime.md#push-as-a-hint) trust the same roots.
 
 ## The role is a type parameter
 
-```rust
+```rust,compile_fail
 let ven = Client::<VirtualEndNode>::builder(url)?.build()?;
 ven.events().create(&request);   // ← does not compile
 ```
@@ -62,7 +66,7 @@ the compiler rather than by a `403` at runtime.
 |---|---|---|
 | `programs()`, `events()` | read, create, update, delete | read only |
 | `reports()` | read, **delete** | read, create, update, delete |
-| `subscriptions()` | read | read, create, update, delete |
+| `subscriptions()` | read, create, update, delete | read, create, update, delete |
 | `vens()`, `resources()` | read, create, update, delete | read, create, update, delete |
 
 Business logic deletes reports through the `delete_reports` scope `[CL API-05]`; only VENs create
@@ -71,19 +75,28 @@ them.
 ## Credentials
 
 ```rust
-// The OAuth2 client-credentials grant. The token endpoint is discovered from
-// GET /auth/server unless you pin it.
-.credentials(Credentials::new("client-id", &secret))
-.credentials(Credentials::new("client-id", &secret).with_token_url(url))
-.credentials(Credentials::new("client-id", &secret).with_scopes("read_targets"))
-
-// Or a pre-shared token: a gateway that already authenticated you, or a
-// deployment that authenticates with mutual TLS and issues no tokens.
-.bearer_token(token)
+// The OAuth2 client-credentials grant.
+let credentials = Credentials::new("client-id", &secret);
+let bl = Client::<BusinessLogic>::builder(url)?.credentials(credentials).build()?;
 ```
 
-Tokens are cached and refreshed at 90 % of the stated lifetime. `Credentials` redacts the secret in
-its `Debug` output.
+The token endpoint is the one `GET /auth/server` names; `with_token_url` pins another, and
+`with_scopes` asks for particular scopes.
+
+```rust
+// Or a pre-shared token: a gateway that already authenticated you, or a
+// deployment that authenticates with mutual TLS and issues no tokens.
+let bl = Client::<BusinessLogic>::builder(url)?.bearer_token(token).build()?;
+```
+
+Tokens are cached and refreshed at 90 % of the stated lifetime. Requests that need one at the same time
+share one token request. A token the VTN refuses with `401`, because it was revoked or the VTN's key
+changed, is replaced and the request sent once more. `Credentials` redacts the secret in its `Debug`
+output.
+
+**A credential goes only where you sent it.** The client follows no redirects and refuses a path or a
+`next` link to another origin. If an `https` VTN names an `http` token server, it refuses to send the
+secret there; `with_token_url` overrides that.
 
 `auth_server()` bypasses token acquisition, because the endpoint is unauthenticated: it is how a
 client learns where to get a token.
@@ -111,8 +124,9 @@ let maybe = bl.events().try_get(&id).await?;
 ```
 
 `list_all` fetches pages sequentially, following the VTN's `Link: <…>; rel="next"` header
-`[CL API-15]`. A link is followed only to the VTN's own origin — the request carries the bearer
-token — and only if it moves on. The end of a collection is the absence of a `next` link.
+`[CL API-15]`. The end of a collection is the absence of a `next` link. The answer is the whole
+collection or an error: an unreadable link, one to another origin, a ring, more than 10,000 pages or
+a body over 64 MiB fails the call.
 
 **A short page is not the end.** `limit` defaults to 50, and a VTN caps a larger one rather than
 refusing it `[CL API-16]`, so a page of any size may have a successor. Paging by hand with
@@ -152,10 +166,10 @@ Query::new()
     .limit(20)
     .skip(40);
 
-Query::new().program_name(&name);       // GET /programs
-Query::new().ven_name(&name);           // GET /vens
-Query::new().ven(&ven_id).resource_name(&name);   // GET /resources
-Query::new().event(&event_id).client_name(&name); // GET /reports
+Query::new().program_name(&program_name); // GET /programs
+Query::new().ven_name(&ven_name);       // GET /vens
+Query::new().ven(&ven_id).resource_name(&resource_name); // GET /resources
+Query::new().event(&event_id).client_name(&client_name); // GET /reports
 Query::new().watching(ObjectType::Event);         // GET /subscriptions
 Query::new().param("x-vendor-flag", "1");         // anything else
 ```
@@ -169,18 +183,20 @@ targets the VEN can see. See [Object privacy](@/docs/object-privacy.md).
 
 ```rust
 match ven.events().get(&id).await {
-    Ok(event) => …,
-    Err(ClientError::Api { status, problem }) => {
+    Ok(event) => apply(&event),
+    Err(ClientError::Api { status, problem, .. }) => {
         eprintln!("{status}: {}", problem.detail.as_deref().unwrap_or("no detail"));
         // problem.instance is the request id — quote it to the VTN's operator.
     }
-    Err(ClientError::TokenRefused { status, error }) => …, // the token endpoint said no, and why
-    Err(ClientError::Auth(why)) => …,     // the token exchange failed some other way
-    Err(ClientError::Transport(e)) => …,  // it never reached the VTN
-    Err(e) => …,
+    // The token endpoint said no, and why.
+    Err(ClientError::TokenRefused { status, error }) => eprintln!("{status}: {error:?}"),
+    Err(ClientError::Transport(e)) => eprintln!("the VTN did not answer: {e}"),
+    Err(e) => eprintln!("{e}"),
 }
 ```
 
+- `error.is_retriable()` says whether waiting may help: the VTN was unreachable, overloaded or failing.
+  `error.retry_after()` is the time it asked for.
 - `ClientError::Api` carries the full `problem` body; a peer that returns something else gets a
   synthetic one.
 - `ClientError::TokenRefused` carries the token endpoint's RFC 6749 `authError` body and its status.
@@ -246,60 +262,19 @@ refused. It refuses an `http://` base, because the bearer token rides the upgrad
 said `allow_insecure_websocket()` (for a VTN on `localhost`). A refused upgrade is
 `ClientError::Api`; a broken socket is `ClientError::WebSocket`.
 
+A connection that has been silent for 45 seconds is pinged, and ends with an error if nothing comes back
+in another 45.
+
 There is no replay: re-read over REST after reconnecting, or let
 [`WebSocketPush`](@/docs/ven-runtime.md#push-as-a-hint) do it. Needs
 `features = ["client", "websocket"]`.
 
 ## A VEN loop
 
-The shape of a VEN, written by hand:
-
-```rust
-let mut etag = None;
-let mut timeline = Timeline::default();
-
-loop {
-    let now = Timestamp::now();
-    let query = Query::new().program(&program.id).active(true);
-
-    if let Some(fresh) = client.events().list_if_changed(&query, etag.as_deref()).await? {
-        etag = fresh.etag;
-        timeline = Timeline::build(
-            fresh.value.iter().map(|e| (&e.id, &e.content)),
-            &IntervalExpander::at(now),
-            now,
-            now.checked_add(std::time::Duration::from_hours(48))?,
-        );
-        for (id, why) in timeline.skipped() {
-            eprintln!("skipped event {id}: {why}");
-        }
-    }
-
-    match timeline.at(now) {
-        Some(segment) => apply(&segment.payloads),
-        None => release(),
-    }
-
-    // Wake when the schedule changes, not on a fixed timer — capped, because the
-    // VTN may publish a new event before then.
-    let sleep = timeline.next_change(now)
-        .and_then(|next| Duration::try_from(next - now).ok())
-        .unwrap_or(MAX_SLEEP)
-        .min(MAX_SLEEP);
-    tokio::time::sleep(sleep).await;
-}
-```
-
-Run it against the bundled server:
-
-```console
-$ cargo run --features vtn --example vtn
-$ cargo run --features ven --example ven
-```
-
-Idempotent registration, resource reconciliation, report scheduling, `randomizeStart`, a clock-skew
-guard and restart-safe state are provided by **[the VEN runtime](@/docs/ven-runtime.md)**, which
-`examples/ven` uses. Write the loop by hand only for something the runtime does not do.
+A VEN that polls, follows a schedule, files reports and survives an outage is
+**[the VEN runtime](@/docs/ven-runtime.md)**: one call, `run`. Write a loop on this client only for
+something the runtime does not do; `list_if_changed` and [the timeline](@/docs/domain-core.md) are the
+parts to start from.
 
 ## Talking to a VTN this crate does not model
 

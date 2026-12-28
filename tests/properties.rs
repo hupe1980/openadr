@@ -5,7 +5,10 @@
 //! response. Each of those is a statement about *all* inputs, so each is stated as one here.
 
 use openadr::{
-    core::{Access, Grant, IntervalExpander, ReportSchedule, Role, Timeline, active_window},
+    core::{
+        Access, Activity, Grant, IntervalExpander, ReportDue, ReportSchedule, Role, StartJitter,
+        Timeline, aggregate,
+    },
     model::{
         ClientId, Duration, EventRequest, Interval, IntervalPeriod, ObjectId, Priority, StartTime,
         Target, Targeting, Timestamp, Value, ValuesMap,
@@ -139,11 +142,11 @@ proptest! {
                 .collect(),
         );
 
-        let (start, end) = active_window(&event, epoch()).unwrap().unwrap();
-        let expected_start = at(*offsets.iter().min().unwrap());
-        let expected_end = at(offsets.iter().max().unwrap() + seconds);
-        prop_assert_eq!(start, expected_start, "the window must start at the earliest interval");
-        prop_assert_eq!(end, Some(expected_end), "and end at the latest");
+        let expected = Activity::Window {
+            from: at(*offsets.iter().min().unwrap()),
+            to: Some(at(offsets.iter().max().unwrap() + seconds)),
+        };
+        prop_assert_eq!(Activity::of(&event, epoch()).unwrap(), expected);
     }
 }
 
@@ -185,7 +188,7 @@ proptest! {
             at(1_000 * 3600),
         );
 
-        let segments = timeline.segments();
+        let segments: Vec<_> = timeline.segments().collect();
         for w in segments.windows(2) {
             let end = w[0].end.unwrap_or(Timestamp::MAX);
             prop_assert!(
@@ -269,13 +272,13 @@ proptest! {
 
         match (timeline.at(instant), best) {
             (Some(segment), Some(expected)) => {
-                prop_assert_eq!(segment.priority.value(), Some(expected));
+                prop_assert_eq!(segment.payloads[0].priority.value(), Some(expected));
             }
             (None, None) => {}
             (found, expected) => prop_assert!(
                 false,
                 "timeline says {:?} at {probe}h, events say priority {:?}",
-                found.map(|s| s.priority.value()), expected
+                found.map(|s| s.payloads[0].priority.value()), expected
             ),
         }
     }
@@ -480,15 +483,13 @@ fn looping_event(count: usize, secs: i64, total_secs: i64) -> EventRequest {
 
 proptest! {
     // The arithmetic these two check replaced a walk, so a brute-force walk is the only reference
-    // that is not the implementation restated. Both were written after the audit found that
-    // `expand_window` and `ReportSchedule` share `IntervalSequence` precisely so a looping tariff
-    // cannot mean one thing to a timeline and another to a report — a claim nothing was testing
-    // across a *window*.
+    // that is not the implementation restated. `expand_window` and `ReportSchedule` share
+    // `IntervalSequence`, so a looping tariff means the same to a timeline and to a report.
     #![proptest_config(ProptestConfig::with_cases(200))]
 
     /// `expand_window` returns exactly the intervals a brute-force walk would.
     ///
-    /// `IntervalSequence::indices_overlapping` skips straight to the first repetition that can
+    /// `expand_window` skips straight to the first repetition that can
     /// reach the window rather than counting there, and an off-by-one in that arithmetic drops a
     /// whole repetition — silently, because the result is still a well-formed list of intervals.
     #[test]
@@ -511,7 +512,7 @@ proptest! {
         let sequence = expander.sequence(&event).unwrap();
         let mut walked = Vec::new();
         for index in 0..(count as u64 * repeats as u64 + count as u64) {
-            match sequence.get(index).unwrap() {
+            match sequence.window(index) {
                 Some(interval) => {
                     let ends_after = interval.end.is_none_or(|e| e > from);
                     if ends_after && interval.start < to {
@@ -553,7 +554,7 @@ proptest! {
 
         let mut previous_end: Option<Timestamp> = None;
         for index in 0..(count as u64 * repeats as u64) {
-            let interval = sequence.get(index).unwrap().expect("inside the event's own duration");
+            let interval = sequence.window(index).expect("inside the event's own duration");
             if let Some(end) = previous_end {
                 prop_assert_eq!(
                     interval.start,
@@ -567,7 +568,7 @@ proptest! {
         // And the event stops exactly when its duration says.
         prop_assert_eq!(previous_end, Some(at(total)));
         prop_assert!(
-            sequence.get(count as u64 * repeats as u64).unwrap().is_none(),
+            sequence.window(count as u64 * repeats as u64).is_none(),
             "the sequence ran past its own duration"
         );
     }
@@ -576,6 +577,10 @@ proptest! {
 // ---------------------------------------------------------------------------
 // Report scheduling
 // ---------------------------------------------------------------------------
+
+fn ids(due: &ReportDue) -> Vec<i32> {
+    due.interval_ids().collect()
+}
 
 fn descriptor(
     start_interval: i32,
@@ -645,7 +650,7 @@ proptest! {
                 prop_assert_eq!(same.due_at, due.due_at, "report {} moved", due.sequence);
                 prop_assert_eq!(same.covers_from, due.covers_from);
                 prop_assert_eq!(same.covers_to, due.covers_to);
-                prop_assert_eq!(&same.interval_ids, &due.interval_ids);
+                prop_assert_eq!(ids(same), ids(due));
             }
         }
     }
@@ -683,14 +688,298 @@ proptest! {
                 prop_assert!(at_ >= epoch() && at_ <= at(total));
             }
             // The ids are the event's, and there is at least one.
-            prop_assert!(!due.interval_ids.is_empty());
-            for id in &due.interval_ids {
-                prop_assert!((0..count as i32).contains(id), "unknown interval id {}", id);
+            prop_assert!(due.interval_ids().len() > 0);
+            for id in due.interval_ids() {
+                prop_assert!((0..count as i32).contains(&id), "unknown interval id {}", id);
             }
         }
         // Sequence numbers are strictly increasing, which is what makes "the last one filed" a
         // number a VEN can store.
         let numbers: Vec<u64> = schedule.due().iter().map(|d| d.sequence).collect();
         prop_assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{:?}", numbers);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Against a slow, obvious reference
+// ---------------------------------------------------------------------------
+
+/// An interval in seconds from the epoch, and how many values each payload type has.
+#[derive(Debug, Clone)]
+struct Slot {
+    start: i64,
+    len: i64,
+    values: Vec<(&'static str, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct Plan {
+    priority: u32,
+    slots: Vec<Slot>,
+    /// `event.duration` in seconds.
+    duration: Option<i64>,
+}
+
+fn plan() -> impl Strategy<Value = Plan> {
+    let values = prop::collection::vec(
+        (prop::sample::select(vec!["PRICE", "GHG"]), 1usize..5),
+        1..3,
+    )
+    .prop_map(|mut values| {
+        values.sort();
+        values.dedup_by_key(|(kind, _)| *kind);
+        values
+    });
+    let slot =
+        (0i64..60, 0i64..25, values).prop_map(|(start, len, values)| Slot { start, len, values });
+    (
+        0u32..3,
+        prop::collection::vec(slot, 1..5),
+        prop::option::of(1i64..300),
+    )
+        .prop_map(|(priority, slots, duration)| Plan {
+            priority,
+            slots,
+            duration,
+        })
+}
+
+/// A value that says which interval and which part of it it belongs to.
+fn mark(slot: usize, part: i64) -> Value {
+    Value::Integer(slot as i64 * 100 + part)
+}
+
+impl Plan {
+    fn event(&self) -> EventRequest {
+        let mut event = EventRequest::new(ObjectId::new("p").unwrap());
+        event.priority = Priority::new(self.priority);
+        event.duration = self.duration.map(|d| Duration::from_secs(d).unwrap());
+        event.intervals = Some(
+            self.slots
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let payloads = slot.values.iter().map(|(kind, n)| {
+                        let values = (0..*n as i64).map(|part| mark(i, part)).collect();
+                        ValuesMap::new(kind.parse().unwrap(), values)
+                    });
+                    Interval::new(i as i32, payloads.collect()).with_period(IntervalPeriod::new(
+                        StartTime::At(at(slot.start)),
+                        Duration::from_secs(slot.len).unwrap(),
+                    ))
+                })
+                .collect(),
+        );
+        event
+    }
+
+    /// Every interval of the event as (start, end, slot), in time order, by walking.
+    fn walk(&self) -> Vec<(i64, i64, usize)> {
+        let mut order: Vec<usize> = (0..self.slots.len()).collect();
+        order.sort_by_key(|i| self.slots[*i].start);
+        let first = self.slots[order[0]].start;
+        let last = self.slots.iter().map(|s| s.start + s.len).max().unwrap();
+        if self.slots.iter().all(|s| s.len == 0) {
+            return Vec::new();
+        }
+        let period = last - first;
+        let stop = self.duration.map_or(i64::MAX, |d| first + d);
+        let mut out = Vec::new();
+        for repetition in 0.. {
+            let shift = repetition * period;
+            if repetition > 0 && (self.duration.is_none() || first + shift >= stop) {
+                break;
+            }
+            for i in &order {
+                let start = self.slots[*i].start + shift;
+                if start < stop {
+                    out.push((start, (start + self.slots[*i].len).min(stop), *i));
+                }
+            }
+        }
+        out
+    }
+
+    /// The value of a type in force at a second, by looking at every interval.
+    fn value(&self, kind: &str, when: i64) -> Option<Value> {
+        self.walk()
+            .iter()
+            .filter(|(start, end, _)| *start <= when && when < *end)
+            .find_map(|(start, _, i)| {
+                let slot = &self.slots[*i];
+                let (_, n) = slot.values.iter().find(|(k, _)| *k == kind)?;
+                Some(mark(*i, (when - start) * *n as i64 / slot.len))
+            })
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// At every second, for every payload type, the timeline holds what the most important event
+    /// setting it says: with loops, truncation, unequal value counts and lists out of order.
+    #[test]
+    fn a_timeline_says_what_the_events_say(plans in prop::collection::vec(plan(), 1..5)) {
+        let events: Vec<(ObjectId, EventRequest)> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("e{i}").parse().unwrap(), p.event()))
+            .collect();
+        let timeline =
+            Timeline::build(events.iter().map(|(id, e)| (id, e)), &expander(), at(0), at(200));
+        prop_assert!(timeline.skipped().is_empty());
+        let mut order: Vec<&Plan> = plans.iter().collect();
+        order.sort_by_key(|p| p.priority);
+
+        for second in 0..200 {
+            let segment = timeline.at(at(second));
+            for kind in ["PRICE", "GHG"] {
+                let expected = order.iter().find_map(|p| p.value(kind, second));
+                let found = segment
+                    .as_ref()
+                    .and_then(|s| s.payload(kind))
+                    .map(|p| p.values[0].clone());
+                prop_assert_eq!(found, expected, "{} at {}", kind, second);
+            }
+        }
+        // No stretch is cut without cause; a repetition is one.
+        let loops = plans.iter().any(|p| p.duration.is_some());
+        let segments: Vec<_> = timeline.segments().collect();
+        for pair in segments.windows(2) {
+            let touch = pair[0].end == Some(pair[1].start);
+            prop_assert!(pair[0].end.unwrap() <= pair[1].start);
+            prop_assert!(loops || !touch || pair[0].payloads != pair[1].payloads);
+        }
+    }
+
+    /// A schedule is the one a walk over every interval gives, and asks for nothing twice.
+    #[test]
+    fn a_schedule_is_what_counting_intervals_gives(
+        plan in plan(),
+        start_interval in -1i32..8,
+        num in -1i32..6,
+        historical in any::<bool>(),
+        frequency in prop::sample::select(vec![-1i32, 1, 2, 3]),
+        repeat in -1i32..6,
+        (from, span) in (0i64..300, 0i64..300),
+    ) {
+        let walked = plan.walk();
+        let sequence = expander().sequence(&plan.event()).unwrap();
+        prop_assert_eq!(sequence.is_cancelled(), walked.is_empty());
+        if walked.is_empty() {
+            return Ok(());
+        }
+        let d = descriptor(start_interval, num, historical, frequency, repeat);
+
+        let declared = sequence.declared_len() as i64;
+        let last = walked.len() as i64 - 1;
+        let num = if num < 0 { declared } else { i64::from(num).max(1) };
+        let anchor = match start_interval {
+            -1 if historical => declared - 1,
+            -1 => 0,
+            n => i64::from(n),
+        }
+        .min(last);
+        let step = if frequency < 0 { num } else { i64::from(frequency) };
+        let mut expected = Vec::new();
+        for k in 0..if repeat < 0 { i64::MAX } else { i64::from(repeat) } {
+            let at_ = anchor + k * step;
+            let previous = at_ - step;
+            // Past the end only for what is left over.
+            if at_ > last && !(historical && previous < last && k > 0) {
+                break;
+            }
+            let (a, b) = if historical { (at_ - num + 1, at_) } else { (at_, at_ + num - 1) };
+            let (a, b) = (a.max(0), b.min(last));
+            if a > b {
+                break;
+            }
+            let covered = &walked[a as usize..=b as usize];
+            let to = covered.iter().map(|w| w.1).max().unwrap();
+            let due = if historical { to } else { covered[0].0 };
+            let ids: Vec<i32> = covered.iter().map(|w| w.2 as i32).collect();
+            if (from..=from + span).contains(&due) {
+                expected.push((k as u64, Some(at(due)), at(covered[0].0), Some(at(to)), ids));
+            }
+        }
+        let schedule = ReportSchedule::compute(&d, &sequence, at(from), at(from + span));
+        prop_assert!(!schedule.is_truncated());
+        let found: Vec<_> = schedule
+            .due()
+            .iter()
+            .map(|r| (r.sequence, r.due_at, r.covers_from, r.covers_to, ids(r)))
+            .collect();
+        prop_assert_eq!(&found, &expected);
+
+        let mut asked: Vec<_> = found.iter().map(|r| (r.1, r.2, r.3, &r.4)).collect();
+        let len = asked.len();
+        asked.dedup();
+        prop_assert_eq!(asked.len(), len, "asked twice for the same intervals at one instant");
+    }
+
+    /// `randomizeStart` moves an interval by its window at most, however long the event has run.
+    #[test]
+    fn a_random_start_never_leaves_its_window(
+        seed in any::<u64>(),
+        windows in prop::collection::vec(prop::option::of(-30i64..30), 1..5),
+        day in 0i64..2_000,
+    ) {
+        let mut event = looping_event(windows.len(), 60, 1);
+        event.duration = Some("P9999Y".parse().unwrap());
+        for (interval, window) in event.intervals.iter_mut().flatten().zip(&windows) {
+            interval.interval_period = window.map(|w| IntervalPeriod {
+                start: None,
+                duration: None,
+                randomize_start: Some(Duration::from_secs(w).unwrap()),
+            });
+        }
+        let jitter = StartJitter::new(seed, "e", epoch());
+        let from = at(day * 86_400);
+        let to = at(day * 86_400 + 600);
+        for interval in expander().with_jitter(jitter).expand_window(&event, from, to).unwrap() {
+            let nominal = (interval.occurrence as i64 * windows.len() as i64
+                + interval.index as i64)
+                * 60;
+            let moved = interval.start.as_second() - at(nominal).as_second();
+            prop_assert!(moved.abs() <= 30, "moved by {moved}s");
+            prop_assert_eq!(interval.end.unwrap().as_second() - interval.start.as_second(), 60);
+        }
+    }
+
+    /// Aggregation loses no reading and adds none.
+    #[test]
+    fn an_aggregate_keeps_every_reading(
+        rows in prop::collection::vec((0i32..4, -1_000i64..1_000), 1..12),
+        meters in 1usize..5,
+    ) {
+        let resource = |n: usize| openadr::model::ReportResource {
+            resource_name: format!("m{n}").parse().unwrap(),
+            interval_period: None,
+            intervals: rows
+                .iter()
+                .map(|(id, value)| Interval::new(*id, vec![price(value + n as i64)]))
+                .collect(),
+        };
+        let out = aggregate((0..meters).map(resource).collect()).unwrap();
+        prop_assert_eq!(out.len(), 1);
+        prop_assert!(out[0].resource_name.is_aggregated());
+        prop_assert_eq!(out[0].intervals.len(), rows.len());
+        for (interval, (id, value)) in out[0].intervals.iter().zip(&rows) {
+            let sum: i64 = (0..meters as i64).map(|n| value + n).sum();
+            prop_assert_eq!(interval.id, *id);
+            prop_assert_eq!(interval.payloads[0].values[0].as_decimal(), Some(sum.into()));
+        }
+    }
+
+    /// Whatever reads as an instant can be written, and reads back as the same one.
+    #[test]
+    fn an_instant_that_parses_can_be_written(
+        text in "[0-9]{4}-(0[1-9]|1[0-2])-[0-3][0-9][Tt ][0-2][0-9]:?[0-5][0-9]:?[0-6][0-9](\\.[0-9]{1,3})?(Z|z|[+-][0-2][0-9]:?[0-6][0-9]?)?",
+    ) {
+        if let Ok(instant) = text.parse::<Timestamp>() {
+            let json = serde_json::to_string(&instant)
+                .map_err(|e| TestCaseError::fail(format!("{text}: {e}")))?;
+            prop_assert_eq!(serde_json::from_str::<Timestamp>(&json).unwrap(), instant);
+        }
     }
 }

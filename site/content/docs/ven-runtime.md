@@ -1,7 +1,10 @@
 +++
 title = "The VEN runtime"
-description = "Registration, conditional event sync, a maintained timeline, report scheduling and MQTT or WebSocket push hints — the VEN loop, with only the meter left to write."
+description = "Write an OpenADR 3 VEN in Rust: registration, polling, a schedule that survives outages, and reports. You supply the meter and the reaction."
 weight = 95
+
+[extra]
+seo_title = "Write an OpenADR 3 VEN in Rust"
 +++
 
 ```console
@@ -14,28 +17,41 @@ to it; see [TLS provider](@/docs/client.md#tls-provider).
 
 ```rust
 use openadr::client::{Client, VirtualEndNode};
-use openadr::ven::{VenConfig, VenRuntime};
+use openadr::ven::{StateFile, VenConfig, VenRuntime};
 
 let client = Client::<VirtualEndNode>::builder("https://vtn.example.com/openadr3/1.1.0")?
     .bearer_token(&token)
     .build()?;
 
 let config = VenConfig::new("water-heater-7".parse()?)
-    .with_resources(["water-heater".parse()?])
-    .with_poll_interval(Duration::from_secs(60));
+    .with_resources(["water-heater".parse()?]);
 
-let ven = VenRuntime::with_meter(client, config, HouseMeter);
-ven.register().await?;
+let ven = VenRuntime::with_meter(client, config, HouseMeter)
+    .with_state(StateFile::new("ven-state.json"))?;
 
-loop {
-    ven.sync().await?;
-    if let Some(segment) = ven.active_at(ven.now()) {
+ven.run(|in_force| {
+    for segment in in_force {
         act_on(&segment.payloads);
     }
-    ven.submit_due_reports().await?;
-    ven.wait_for_work().await;
-}
+})
+.await?;
 ```
+
+`run` registers, polls, files reports, and calls the closure whenever what is in force changes: once
+when the schedule is first known, then at each transition. An empty slice means nothing is in force.
+
+**The schedule outlives the VTN.** Transitions happen on time while the VTN is slow, away, or refusing
+the credential. `run` retries with backoff, honours a `Retry-After` of up to an hour, and carries on. It
+returns only if the VTN refuses this VEN before accepting it once, for a wrong URL, credential or grant.
+
+**The closure must not block.** Send to a channel if acting takes time. Dropping the future stops the
+VEN; its state is already saved.
+
+### Your own loop
+
+`run` is made of `register()`, `sync()` and `submit_due_reports()`, all public. A program that calls
+them itself owns the pacing: wait until `next_change()`, the next poll or `waker().woken()`, and do
+not poll at a transition, because a whole fleet has the same transitions.
 
 ## Registration is idempotent
 
@@ -45,6 +61,9 @@ because the first exists.
 `register()` looks the VEN up by name, creates it only if absent, and reconciles the configured
 resources: missing ones are created, existing ones are left alone, and **extra ones are not
 deleted**, since another operator may have created them.
+
+`run` does it again after every outage and once an hour, so a VTN that was restored from a backup or
+replaced gets its VEN back.
 
 It writes no targets, no `venID` and no `clientID`: a VEN that names any of them is refused with
 `403` `[CL API-02]`, and the VTN fills them in. See [object privacy](@/docs/object-privacy.md).
@@ -60,16 +79,29 @@ anything else.
 
 ```rust
 let outcome = ven.sync().await?;
-if outcome.changed {
+if outcome.changed() {
     println!("+{} ~{} -{}", outcome.added.len(), outcome.updated.len(), outcome.removed.len());
 }
 ```
 
-One `GET /events` carrying the previous `ETag`. A cycle in which nothing changed is a **`304` with
-no body**, so polling a 48-hour window every minute is cheap.
+`GET /programs` and `GET /events`, each carrying the previous `ETag`. A cycle in which nothing changed
+is two **`304`s with no body**, so polling every minute is cheap. `run` adds up to a tenth to each
+`poll_interval`, so a fleet does not poll in step.
 
-`SyncOutcome` reports `added`, `updated` (by `modificationDateTime`) and `removed`. **Deleting an
-event is how OpenADR cancels one**, so `removed` is the one a VEN must not miss.
+| `SyncOutcome` | Meaning |
+|---|---|
+| `added` | Events that appeared |
+| `updated` | Events whose content changed |
+| `ended` | Over, so the VTN stopped listing them. Kept while a report may be owed |
+| `removed` | Gone before their end: **deleting an event is how OpenADR cancels one** |
+
+An event missing from a listing before its end is looked up by id before it counts as removed. A
+deletion can shift the pages of a listing while they are read, and hide an event that still exists.
+
+A failed `sync` changes nothing: the schedule held before stays in force.
+
+**`VenConfig::with_programs` limits what is followed.** A name the VTN does not know, or does not show
+this VEN, matches nothing and is logged.
 
 Timelines reach 48 hours ahead of the moment they were built. They are rebuilt when something
 changed, and also once half their horizon has elapsed — on the `304` path too, from events already
@@ -84,35 +116,24 @@ now" curtailment ends an hour after it arrived, not an hour after the last timel
 not enough the runtime follows the links and drops the `ETag`, because a tag belongs to the page it
 came from.
 
-`sync_programs()` is separate because programmes change far less often than events.
-
 ## The timeline answers the question a VEN actually asks
 
 ```rust
 match ven.active_at(ven.now()) {
-    Some(segment) => act_on(&segment.payloads),   // priority already resolved
+    Some(segment) => act_on(&segment.payload("PRICE")),   // priority already resolved
     None => idle(),
 }
 ```
 
-`Timeline` merges a programme's concurrent events by priority and splits the loser *around* the
-winner, so a long price curve resumes when a short curtailment ends — see
-[the domain core](@/docs/domain-core.md).
+`Timeline` merges a programme's concurrent events for each payload type by priority, so a long price
+curve resumes when a short curtailment ends, and a curtailment that sets no price leaves the price in
+force. See [the domain core](@/docs/domain-core.md).
 
 A VEN enrolled in several programmes holds one timeline per programme; the specification does not
-define how to choose between them. `active_at` returns the highest-priority segment across all of
-them; `active_segments` returns them all.
+define how to choose between them. `active_at` returns the segment with the highest-priority payload;
+`active_segments` returns them all.
 
-### The wake-up is driven by the schedule
-
-```rust
-ven.wait_for_work().await;
-```
-
-`wait_for_work` sleeps until the next transition, bounded by the poll interval;
-`time_to_next_wakeup()` is that duration. The transition bound acts on a 13:00 price change at
-13:00, and the poll bound picks up events created in the meantime. A [push hint](#push-as-a-hint)
-also ends the wait; a loop that awaits a bare sleep instead never notices one.
+`next_change` says when that answer next changes.
 
 ### `randomizeStart` is applied here, and applied deterministically
 
@@ -120,7 +141,7 @@ The specification puts `randomizeStart` on the VEN so that a fleet does not all 
 second.
 
 The offset moves **the instant the VEN acts**: it is applied while the event's intervals are
-expanded, so `active_at`, `next_change` and the wake-up all see the shifted schedule.
+expanded, so `active_at`, `next_change` and `run` all see the shifted schedule.
 
 - Contiguous intervals move together and keep their length.
 - An interval that declares its own `randomizeStart` draws a new offset for itself and the intervals
@@ -133,7 +154,7 @@ The offset is derived from `VenConfig::randomization_seed`, the event's id and i
 edited event gets a new draw. `openadr::core::StartJitter` is the same draw for anything else that
 expands events.
 
-Give every unit in a fleet a different seed; one image with one seed randomizes identically.
+The seed is derived from the VEN name, so two units differ without being told to.
 
 ## Reporting
 
@@ -141,18 +162,13 @@ The runtime decides *when* a report is due and *which* intervals it covers. The 
 one trait:
 
 ```rust
+struct HouseMeter;
+
 #[async_trait]
 impl Meter for HouseMeter {
     async fn read(&self, due: &DueReport) -> Result<Vec<ReportResource>, VenError> {
-        Ok(vec![ReportResource {
-            resource_name: "water-heater".parse().unwrap(),
-            interval_period: None,
-            intervals: due.interval_ids.iter()
-                .map(|id| Interval::new(*id, vec![
-                    ValuesMap::new(due.payload_type.clone(), vec![read_register(*id)])
-                ]))
-                .collect(),
-        }])
+        let name = "water-heater".parse().unwrap();
+        Ok(vec![due.resource(name, |interval| vec![read_register(interval)])])
     }
 }
 ```
@@ -174,9 +190,10 @@ their `type` `[CL API-17]`. `due.payload_label` has it, and `due.wire_type()` is
 without one, the payload type. Readings typed with plain `due.payload_type` are relabelled before
 filing, and the report's `payloadDescriptor` carries both the label and the payload type.
 
-`submit_due_reports` returns what it filed: `FiledReport::Created(report)`, with the VTN's id, or
-`FiledReport::Uploaded(request)` when the report went [over MQTT](#reports-over-mqtt) and there is
-no reply to carry one.
+`submit_due_reports` returns a `Filing`: what was `filed`, and what `failed` with the reason. One
+broken meter does not hold up the other reports, and a failed one stays due. A filed report is
+`FiledReport::Created(report)`, with the VTN's id, or `FiledReport::Uploaded(request)` when it went
+[over MQTT](#reports-over-mqtt) and there is no reply to carry one.
 
 ### Aggregate reports are summed for you
 
@@ -196,8 +213,7 @@ whenever the sum is not a sum of the numbers the VEN can see.
 Two of the User Guide's scenarios ask for reports against intervals no event lists:
 
 - **A looping tariff** — twenty-four hourly intervals with `duration: P9999Y` and `repeat: -1` —
-  produces a report every day. `due.sequence` counts from the event's first interval, so the report
-  owed on day 365 is number 364 whichever cycle finds it.
+  produces a report every day, for as long as it runs.
 - **A capability forecast** (§8.7) — an `intervalPeriod` with a start and a tick, no `intervals`,
   and a descriptor asking for `numIntervals: 48` — produces an hourly rolling forty-eight-hour
   forecast. The interval structure is implied by the period; the descriptor supplies the count. The
@@ -206,9 +222,8 @@ Two of the User Guide's scenarios ask for reports against intervals no event lis
 A forecast becomes due when the window it covers **opens**, not when it closes. See
 [the domain core](@/docs/domain-core.md#two-ambiguities-named).
 
-`VenConfig::report_catchup` is how far back a cycle looks — 24 hours by default. It only has to
-cover downtime; a report stays on offer until filed, and the filed-report memory below prevents a
-refile.
+`VenConfig::report_catchup` is how long after its end an event may still be reported on: 24 hours by
+default. Set it to the longest downtime whose reports are still wanted.
 
 ### Reporting by exception
 
@@ -239,18 +254,19 @@ with a `400`. An unknown condition type is ignored rather than refused.
 
 ### Each window is filed once, across restarts
 
-The VTN does not deduplicate reports, so the VEN remembers what it has sent:
+The VTN does not deduplicate reports, so the VEN remembers what it has sent. A report is identified by
+its event, what it measures and the window it covers. An edit that leaves a window alone does not file
+it again; an event moved to another time owes new reports.
 
-```rust
-// after each cycle
-std::fs::write("ven-state.json", serde_json::to_vec(&ven.exported_state())?)?;
+`with_state` keeps that, and the events held, in a `StateStore`. `StateFile` is a JSON file that is
+replaced atomically; implement the trait for flash or a database. After a restart the schedule is in
+force before the VTN has answered, a "now" event keeps its first "now", and a report on an event that
+ended meanwhile is still filed. **State that exists but cannot be read is an error**, not an empty
+start.
 
-// on the next start, before register()
-ven.restore(serde_json::from_str(&std::fs::read_to_string("ven-state.json")?)?);
-```
-
-`VenState` holds the VEN object's id and which reports have been filed. Events, timelines and the
-schedule are re-derived from the VTN on the first sync.
+A filing with no answer may have arrived. The runtime then asks the VTN for the event's reports and
+looks for the `reportName` it had chosen, which is the same on every try. It does the same the first
+time it files for an event after a restart.
 
 ### Reports over MQTT
 
@@ -258,15 +274,13 @@ A VTN that says `upstreamSupported` takes reports through its broker, for exampl
 telemetry from a VEN that already holds a broker connection `[Def §MQTT Upstream]`:
 
 ```rust
-// None on a VTN that takes no uploads: the runtime keeps using REST.
-if let Some(upload) = MqttUpload::connect(&ven).await? {
-    ven.upload_over(upload);
-}
+let config = config.with_reports_over_mqtt();   // REST where the VTN takes no uploads
 ```
 
-`submit_due_reports` then publishes to the topic `GET /notifiers/mqtt/topics/upload/report` handed
-out, instead of posting. **There is no reply**: a report the VTN refuses is dropped there and
-counted. Use REST when a refusal must reach the VEN. Needs `features = ["ven", "mqtt"]`.
+Reports are then published to the topic `GET /notifiers/mqtt/topics/upload/report` handed out. **There
+is no reply**: a report the VTN refuses is dropped there and counted. Use REST when a refusal must
+reach the VEN. Needs `features = ["ven", "mqtt"]`. With your own loop, call `MqttUpload::connect` and
+`upload_over`.
 
 ## Push, as a hint
 
@@ -275,23 +289,24 @@ WebSocket instead. The runtime subscribes to either and treats what arrives as a
 data:
 
 ```rust
-let push = MqttPush::connect(&ven, Default::default()).await?;   // None if the VTN has no broker
-loop {
-    ven.sync().await?;
-    ven.submit_due_reports().await?;
-    ven.wait_for_work().await;    // returns early when a notification arrives
-}
+let config = config.with_push(Push::Mqtt);      // or Push::WebSocket
 ```
 
-`MqttPush` reads `GET /notifiers` for the broker and `/notifiers/mqtt/topics/vens/{venID}/…` for the
-topic names, connects with the OpenADR access token as the broker password, and calls
-`Waker::wake` on every message. **The payload is never deserialised**; the conditional sync re-reads
-from the VTN.
+A VTN that offers neither is polled. After an outage `run` asks again what the VTN offers, for push and
+for uploads.
+
+With `Push::Mqtt` the runtime reads `GET /notifiers` for the broker and `/notifiers/mqtt/topics/vens/{venID}/…` for the topic names, and connects with a current
+OpenADR access token as the broker password on every connect. The token goes to an `mqtts://` broker
+only; `ClientBuilder::allow_insecure_broker` permits `mqtt://` for a test on one machine. Every message
+brings the next poll forward. **The payload is never deserialised**; the conditional sync re-reads from the VTN.
+
+One notification reaches a whole fleet at once, so each VEN waits its own part of
+`VenConfig::push_spread`, 2 seconds by default. Raise it with the size of the fleet.
 
 - **The broker is a third party.** Re-reading takes instructions from the VTN over an authenticated
   channel; the worst a compromised broker achieves is a VEN that polls too often.
 - **A missed message is not a missed event.** The poll loop still runs, so a broker that is down or
-  absent costs latency, not correctness. `connect` returns `Ok(None)` when the VTN offers no broker.
+  absent costs latency, not correctness.
 - **A spurious hint costs a `304`**, because the sync is `ETag`-conditional.
 
 `Waker` is a plain handle: anything that learns about a change sooner — your own webhook endpoint, a
@@ -299,16 +314,10 @@ building controller, a front-panel button — can call `wake()`.
 
 Needs `features = ["ven", "mqtt"]`. `mqtt` does not pull in the server.
 
-**Or over a WebSocket,** with no broker and one outbound HTTPS connection:
-
-```rust
-let push = WebSocketPush::connect(&ven).await?;   // None if GET /notifiers says WEBSOCKET: false
-```
-
-It finds or creates this VEN's `WEBSOCKET` subscription — events, programmes and its own VEN and
-resource objects — opens the socket, and wakes the runtime on every frame, including one it cannot
+**`Push::WebSocket`** needs no broker, only one outbound HTTPS connection. It finds or creates this VEN's
+`WEBSOCKET` subscription — events, programmes and its own VEN and resource objects — opens the socket, and wakes the runtime on every frame, including one it cannot
 decode. After a close it wakes once (there is no replay, so the next sync reads what was missed) and
-reconnects with backoff from 250 ms to 30 s. On close code `4009` — another process holding this
+reconnects with backoff from 250 ms to a minute. On close code `4009` — another process holding this
 `clientID` replaced the connection — it stops reconnecting and the poll loop carries on. Needs
 `features = ["ven", "websocket"]`.
 
@@ -318,15 +327,15 @@ Every interval in OpenADR is an **absolute instant**, so a VEN with a wrong cloc
 wrong time. Fluvius' NetFlex profile requires NTP drift within five seconds.
 
 `check_clock()` compares the VTN's `Date` header with the local clock and refuses beyond
-`VenConfig::max_clock_skew`. `register()` calls it first.
+`VenConfig::max_clock_skew`. `register()` calls it first. `run` waits for the clock to be right before
+it starts, looks again every hour, and logs an error if it has drifted since.
 
 A VTN behind a proxy that strips `Date` cannot be checked; that reads as "unknown", not as a
 failure.
 
 ## What is deliberately not in it
 
-**A webhook receiver.** A VEN that can accept inbound HTTP can be reached without a broker in the first place. `Waker` is
-public, so wiring your own handler to it is three lines.
+**A webhook receiver.** `Waker` is public, so your own handler can wake the runtime.
 
 **Anything that acts on a notification's payload.** See [Push, as a hint](#push-as-a-hint).
 

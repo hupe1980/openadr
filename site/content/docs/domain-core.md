@@ -2,10 +2,13 @@
 title = "The domain core"
 description = "Interval expansion, timelines and report scheduling: the deterministic, I/O-free layer that turns OpenADR's declarative timing into absolute windows."
 weight = 80
+
+[extra]
+seo_title = "OpenADR 3 intervals, priorities and report schedules"
 +++
 
 `openadr::core` holds the specification's time semantics. It is pure: no I/O, no clock of its own,
-no `std`. Time comes from an injected `Clock`, so a schedule can be replayed exactly.
+no `std`. The caller says what time it is, so a schedule can be replayed exactly.
 
 It is available without the server:
 
@@ -21,7 +24,7 @@ An event states its timing in a compressed, inheriting form. `IntervalExpander` 
 use openadr::core::IntervalExpander;
 
 let expander = IntervalExpander::at(now);
-let intervals = expander.expand(&event)?;      // one pass
+let intervals = expander.expand(&event.content)?;      // one pass
 ```
 
 Each `ExpandedInterval` carries an absolute `start`, an `end` (or `None` for open-ended), the
@@ -34,11 +37,15 @@ Rules applied:
 - **A missing start means "right after the previous interval".** An interval with no duration is
   closed by the next interval's explicit start. If the next one has none either, the event is
   refused.
-- **`0001-01-01` is `StartTime::Now`**, resolved against the injected clock.
+- **`0001-01-01` is `StartTime::Now`**, resolved against the instant given to `at`.
 - **`P9999Y` is `Duration::Forever`**, and yields an interval with `end: None`.
 - **A scalar payload carrying several values subdivides its interval.** Three prices in a `PT3H`
   interval are three hourly sub-intervals, each carrying one price. Whether a payload type is scalar
-  comes from the Alliance's enumeration files, compiled into `openadr::schema`.
+  comes from the Alliance's enumeration files, compiled into `openadr::schema`. Payloads with
+  different numbers of values each divide the interval on their own: two prices and three limits in
+  an hour change at :20, :30 and :40.
+- **A start of "now" without any duration is a cancellation** `[CL API-07]`, and so is `PT0S`
+  `[UG §7.9]`. Nothing of the event is in force.
 
 Boundaries are computed from the parent (`start + total·k/n`), not by accumulating a divided
 duration, so an hour split three ways ends exactly on the hour. A property test covers every count
@@ -52,7 +59,7 @@ one month from 31 January 2024 ends on 29 February.
 ### Windows and repetition
 
 ```rust
-let intervals = expander.expand_window(&event, from, to)?;
+let intervals = expander.expand_window(&event.content, from, to)?;
 ```
 
 `event.duration` longer than the sum of the intervals **loops** the sequence; shorter **truncates**
@@ -75,7 +82,7 @@ its own `intervalPeriod`, or only the event's interval ids `[UG §7.6]`; for the
 event:
 
 ```rust
-let readings = expander.expand_report(&resource, Some(&event))?;
+let readings = expander.expand_report(&resource, Some(&event.content))?;
 ```
 
 An id takes its event interval's whole window, however the event subdivided it. Expansion refuses,
@@ -115,14 +122,16 @@ carry a compiled converter: capacity limits with units, and usage as a series.
 ## `Timeline` — many events, one schedule
 
 A VEN may hold several concurrent events, e.g. a day-ahead price curve and a short emergency
-curtailment. `event.priority` settles the conflict — **lower wins** — and the loser is split
-*around* the winner rather than dropped, so the long event resumes when the short one ends.
+curtailment. Two events conflict when they set the same payload type. `event.priority` then decides,
+**lower wins**, and the loser resumes when the winner ends. What the winner does not set stays in
+force: a curtailment that only limits import does not switch the price off.
 
 ```text
-input   |------------------ day-ahead prices (priority 10) ------------------|
-                   |-- curtailment (priority 0) --|
+prices (priority 10)      |------ PRICE ---------------------------------------|
+curtailment (priority 0)          |-- IMPORT_CAPACITY_LIMIT, PRICE --|
 
-result  |--prices--|-------- curtailment ---------|-------- prices ----------|
+PRICE                     |--10---|---------------- 0 ---------------|---10----|
+IMPORT_CAPACITY_LIMIT             |---------------- 0 ---------------|
 ```
 
 ```rust
@@ -132,14 +141,21 @@ let timeline = Timeline::build(
     events.iter().map(|e| (&e.id, &e.content)),
     &IntervalExpander::at(now),
     now,
-    now.checked_add(std::time::Duration::from_hours(48))?,
+    now.checked_add(std::time::Duration::from_secs(48 * 3600))?,
 );
 
 if let Some(segment) = timeline.at(now) {
-    apply(&segment.payloads);
+    if let Some(price) = segment.payload("PRICE") {
+        apply(&price.values);
+    }
 }
 let wake_at = timeline.next_change(now);
 ```
+
+A `Segment` is a stretch of time over which nothing changes. Each of its `payloads` names the event,
+the interval and the priority it comes from. A payload whose `type` is a label is found by its label
+or by the payload type behind it; give the expander the programme's descriptors with
+`with_descriptors` if the label is explained there `[UG §7.6]`.
 
 Sleep until `next_change`: a price change at 13:00 is then acted on at 13:00, not up to one poll
 interval later.
@@ -148,11 +164,11 @@ Two diagnostics, neither a failure:
 
 - **`skipped()`** lists events that could not be expanded, with the reason. One malformed event does
   not hide the others.
-- **`overlaps_at_equal_priority()`** lists pairs that collided at the same priority. The
+- **`overlaps_at_equal_priority()`** lists pairs that set the same payload type at the same priority. The
   specification does not say which wins, so the result is deterministic (lowest id) and reported.
 
 Property tests state the invariants: segments never overlap, are never empty, cover only time some
-event claimed, and the highest-priority event wins at every probed instant.
+event claimed, and for each payload type the highest-priority event wins at every probed instant.
 
 ## `IntervalSequence` — the intervals an event has, including the ones it does not list
 
@@ -169,16 +185,18 @@ Two kinds of event, both in the User Guide, do not list all their intervals:
 ```rust
 use openadr::core::IntervalExpander;
 
-let sequence = IntervalExpander::at(now).sequence(&event)?;
+let sequence = IntervalExpander::at(now).sequence(&event.content)?;
 
-sequence.declared();       // one repetition, as written
-sequence.repeats();        // does it continue past the list?
-sequence.get(50_000)?;     // interval 50 000, if it exists
+sequence.declared_len();    // intervals in one repetition
+sequence.repeats();         // does it continue past the list?
+sequence.window(50_000);    // interval 50 000 in time order, if it exists
+sequence.activity();        // Always, Never (cancelled) or a Window
 ```
 
 Indexing is arithmetic: interval `n` is position `n % len` of repetition `n / len`, shifted by that
-many periods. Truncation by the event's own `duration` happens here too, so the timeline, the report
-schedule and the VTN's `?active=` window all see the same shortened last interval.
+many periods. A loop whose length is whole months repeats in months, so a monthly tariff starts on
+the same day every month. Truncation by the event's own `duration` happens here too, so the
+timeline, the report schedule and the VTN's `?active=` window all see the same shortened last interval.
 
 `expand_window` is this indexing plus a filter.
 
@@ -193,10 +211,10 @@ use openadr::core::ReportSchedule;
 
 let schedule = ReportSchedule::compute(&descriptor, &sequence, from, to);
 
-for due in schedule.overdue(now, /* skip_stale */ false) {
-    submit(due.covers_from, due.covers_to, &due.interval_ids);
+for due in schedule.overdue(now) {
+    let ids: Vec<i32> = due.interval_ids().collect();
+    submit(due.covers_from, due.covers_to, &ids);
 }
-let next = schedule.next_after(now);
 ```
 
 Each `ReportDue` carries the instant it becomes due, the range it covers, and the **event's own
@@ -206,8 +224,10 @@ The window bounds the *result*, not the schedule. `due.sequence` counts from the
 interval and is the same whichever window found it, so a VEN can track what it has filed across
 restarts and resyncs.
 
-- `overdue(at, skip_stale)` lets a VEN that was offline catch up. With `skip_stale`, only the most
-  recent window is returned.
+- `overdue(at)` lets a VEN that was offline catch up.
+- `is_truncated()` says that more reports were due than `ScheduleOptions::max_reports` (10 000). The
+  newest are kept.
+- When an event ends between two batches, the last historical report covers what is left.
 - `is_ad_hoc()` is true for `frequency: 0`, where the VEN decides, and for an event that places
   nothing in time.
 
@@ -264,12 +284,6 @@ private payload types legal. An unknown type is `Unknown`, never an error.
 
 ## Determinism
 
-Everything here takes its time from a `Clock`. Tests use `FixedClock`; the VTN uses `SystemClock`.
-No test sleeps to make an assertion true — the outbox is drained with an explicit `drain()` that
-runs until nothing is due — so retry counts and schedules are exact.
-
-Tests can also *move* an injected clock, to check anything derived, cached or aged — a timeline
-built over a horizon, or a `0001-01-01` start that must not be re-resolved when recomputed.
-
-With no clock of its own and no I/O, `core` needs nothing but an allocator, which makes it
-`no_std`-capable. See [Embedding](@/docs/embedding.md).
+Everything here takes its time from a `Clock`: `SystemClock` in the VTN, `FixedClock` in a test. With no
+clock of its own and no I/O, `core` needs nothing but an allocator. See
+[Embedding](@/docs/embedding.md).

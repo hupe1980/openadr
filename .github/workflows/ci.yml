@@ -59,11 +59,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
 
-      # Run in parallel, as a developer does. This used to be `--test-threads=1`, because every
-      # Postgres test shared one database and emptied it with `TRUNCATE … CASCADE` between
-      # behaviours — which does not merely interfere with a concurrent test, it deadlocks with it.
-      # Each of them now creates a database named after itself (D-125), so serialising here would
-      # only mean CI exercising a concurrency the developers running this command do not.
+      # Run in parallel, as a developer does: each Postgres test creates its own database (D-125).
       #
       # Two suites reach for Docker. The Postgres backend uses `OPENADR_TEST_POSTGRES` above rather
       # than starting a container of its own — a service container is already here — and
@@ -96,18 +92,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # A downstream crate never sees our lockfile: its resolver picks versions for its own
       # rust-version. So each floor is checked against a lockfile resolved for that floor.
-      - name: Every feature but the SQL backends on the declared minimum Rust version
+      - name: Every library feature but the SQL backends on the declared minimum Rust version
         run: |
           meta=$(cargo metadata --locked --no-deps --format-version 1)
           msrv=$(jq -er '.packages[] | select(.name == "openadr") | .rust_version' <<< "$meta")
-          features=$(jq -er '.packages[] | select(.name == "openadr") | .features | keys - ["default", "sqlite", "postgres"] | join(",")' <<< "$meta")
+          features=$(jq -er '.packages[] | select(.name == "openadr") | .features | keys - ["default", "sqlite", "postgres", "cli"] | join(",")' <<< "$meta")
           rustup toolchain install "$msrv" --profile minimal
           cargo +"$msrv" generate-lockfile
           cargo +"$msrv" check -p openadr --lib --no-default-features
           cargo +"$msrv" check -p openadr --lib --no-default-features --features std
-          cargo +"$msrv" check -p openadr --lib --bins --features "$features"
+          cargo +"$msrv" check -p openadr --lib --features "$features"
           git checkout Cargo.lock
-      - name: The SQL backends on Rust 1.94, which sqlx 0.9 requires
+      - name: The SQL backends and the binary on Rust 1.94, which sqlx 0.9 requires
         run: |
           rustup toolchain install 1.94 --profile minimal
           sed -i 's/^rust-version = .*/rust-version = "1.94"/' Cargo.toml
@@ -174,42 +170,56 @@ jobs:
       # our own binary proves the suite works; running it against somebody else's is the point, and
       # is what turns interoperability from an assertion into a number. See ROADMAP H-3.
       - name: Build
-        run: cargo build --all-features
+        run: cargo build --features cli --bin openadr
 
-      # No `--mqtt-broker`: pointing the VTN at a broker that is not running would advertise a
-      # binding it cannot publish to, which is a configuration the suite is entitled to complain
-      # about. The MQTT checks therefore *skip* here, and are exercised against a configured VTN in
-      # `tests/conformance.rs`; the publisher itself is exercised against a real broker in
-      # `tests/mqtt.rs`.
-      - name: Start a VTN
+      # A VTN in use: a VEN that is already enrolled, with targets, and more programmes than fit on a
+      # page. A suite that only works against an empty VTN says nothing about a real one.
+      #
+      # No `--mqtt-broker`: a VTN pointed at a broker that is not there offers a transport it does
+      # not have. Those checks run in `tests/conformance.rs`, and the publisher in `tests/mqtt.rs`.
+      - name: Start a VTN and fill it
         run: |
-          ./target/debug/openadr vtn \
-            --listen 127.0.0.1:3000 \
-            --bl-token ci-bl --ven-token ci-ven \
-            --webhooks --webhook-key ci \
+          set -euo pipefail
+          export PATH="$PWD/target/debug:$PATH"
+          openadr vtn --listen 127.0.0.1:3000 \
+            --client bl-1:ci-bl:bl --client ven-1:ci-ven:ven --client ven-2:ci-ven2:ven \
+            --webhook-key ci \
             --websocket --websocket-without-tls &
           for _ in $(seq 1 60); do
             curl -sf http://127.0.0.1:3000/health >/dev/null && break
             sleep 0.5
           done
+          {
+            echo OPENADR_URL=http://127.0.0.1:3000/openadr3/1.1.0
+            echo OPENADR_CLIENT_ID=bl-1
+            echo OPENADR_CLIENT_SECRET=ci-bl
+            echo OPENADR_VEN_CLIENT_ID=ven-1
+            echo OPENADR_VEN_CLIENT_SECRET=ci-ven
+            echo OPENADR_VEN2_CLIENT_ID=ven-2
+            echo OPENADR_VEN2_CLIENT_SECRET=ci-ven2
+          } >> "$GITHUB_ENV"
+          set -a; source "$GITHUB_ENV"; set +a
+          openadr post vens --data '{"clientID":"ven-1","venName":"household-1","targets":["feeder-7"]}'
+          for n in $(seq 1 60); do
+            openadr post programs --data "{\"programName\":\"tariff-$n\"}" > /dev/null
+          done
+          for c in programs events vens resources subscriptions reports; do
+            openadr get "$c" --all > "before-$c.json"
+          done
 
-      # `--strict` so a *recommended* or *extension* check failing also fails the job. Against our
-      # own VTN there is no excuse for either; against a third party there would be, which is why
-      # the flag exists rather than the severities being collapsed.
+      # `--strict`: against our own VTN a failed recommended or extension check has no excuse.
       - name: Run the suite
         run: |
-          ./target/debug/openadr conformance \
-            --url http://127.0.0.1:3000/openadr3/1.1.0 \
-            --bl-token ci-bl --ven-token ci-ven --ven-client-id ven \
-            --strict
+          ./target/debug/openadr conformance --strict --json \
+            --report conformance.html --badge conformance-badge.json > conformance.json \
+            || { jq '.findings[] | select(.outcome == "failed")' conformance.json; exit 1; }
 
-      - name: Publish the result
+      - name: The VTN is as it was
         if: always()
         run: |
-          ./target/debug/openadr conformance \
-            --url http://127.0.0.1:3000/openadr3/1.1.0 \
-            --bl-token ci-bl --ven-token ci-ven --ven-client-id ven \
-            --json --report conformance.html --badge conformance-badge.json > conformance.json || true
+          for c in programs events vens resources subscriptions reports; do
+            ./target/debug/openadr get "$c" --all | diff "before-$c.json" -
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -245,13 +255,25 @@ jobs:
           openadr trigger report
           openadr conformance --strict > /dev/null
           "$GITHUB_WORKSPACE/target/debug/examples/ven" > ven.log 2>&1 &
-          for _ in $(seq 1 225); do grep -q "in force from" ven.log && break; sleep 0.2; done
+          for _ in $(seq 1 225); do grep -q "in force since" ven.log && break; sleep 0.2; done
           cat ven.log
-          grep -q "in force from" ven.log
+          grep -q "in force since" ven.log
           elapsed=$(( $(date +%s) - start ))
           echo "openadr dev to a VEN reading a price: ${elapsed}s"
           echo "### First five minutes: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
           [ "$elapsed" -lt 60 ]
+
+  # The commands and snippets a reader copies, run and compiled, and the versions and counts the
+  # documents state.
+  documentation:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo xtask check-docs
+      - run: cargo xtask check-claims
 
   spec-drift:
     name: Specification drift

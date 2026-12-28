@@ -23,7 +23,7 @@
   "downloadUrl": {{ config.extra.crate | json_encode | safe }},
   "programmingLanguage": "Rust",
   "runtimePlatform": "Rust 1.88+, no_std + alloc, WebAssembly",
-  "license": "Apache-2.0 OR MIT",
+  "license": ["https://spdx.org/licenses/Apache-2.0.html", "https://spdx.org/licenses/MIT.html"],
   "isAccessibleForFree": true,
   "keywords": "OpenADR, OpenADR 3, OpenADR 3 1.1.0, demand response, smart grid, VTN server, VEN runtime, Rust, energy flexibility, grid-aware charging, object privacy, MQTT, webhooks, WebSocket, mDNS, post-quantum TLS"
 }
@@ -70,10 +70,9 @@
     point, a battery, a heat pump, a building controller — reads them, acts, and reports back.
   </p>
   <p>
-    Version 3 replaced 2.0b's SOAP with REST and JSON. Version 3.1, released in 2025, added push
-    over MQTT, <em>object privacy</em>, and plain string targets; release 1.1.0, in December 2026,
-    made targeting a matter of the grant, added WebSocket push, report upload over MQTT and reporting
-    by exception, and tightened the wire. This crate implements both ends of 1.1.0.
+    OpenADR 3 is REST and JSON, with push over webhooks, MQTT or a WebSocket, and <em>object
+    privacy</em>: a VEN sees only what is meant for it. This crate implements both ends of the current
+    release, 1.1.0.
     <a href="{{ get_url(path='@/docs/what-is-openadr.md') | safe }}">The protocol in fifteen minutes →</a>
   </p>
 </section>
@@ -98,26 +97,26 @@
     </article>
     <article class="card">
       <h3>Conformance testing</h3>
-      <p>Run 62 checks against any VTN, in CI or by hand, and share the HTML report. Measured weekly against three other VTNs.</p>
+      <p>Run 76 checks against any VTN, in CI or by hand, and share the HTML report. Measured weekly against three other VTNs.</p>
       <a href="{{ get_url(path='@/docs/conformance.md') | safe }}">Run the suite →</a>
     </article>
   </div>
 </section>
 
 <section class="wrap prose">
-  <h2>Running in under a minute</h2>
+  <h2>Run an OpenADR 3 VTN in under a minute</h2>
   {%- filter markdown(inline=false) | safe %}
 ```console
-$ brew install hupe1980/tap/openadr      # or: cargo install openadr --features vtn,client,internal-auth,conformance
+$ brew install hupe1980/tap/openadr      # or: cargo install openadr --features cli
 $ openadr dev
-  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory — gone when you stop it)
+  VTN        http://127.0.0.1:3000/openadr3/1.1.0   (in memory: gone when you stop it)
   Inspector  http://127.0.0.1:3000/_inspect#…
-  Seeded     dynamic-price   24 h price curve, rolls forward every 15 minutes
-             capacity-limit  an event in 2 minutes, and one for feeder-7 that ven-1 cannot see
+  Data       dynamic-price   a 24-hour price curve that moves every 15 minutes
+             capacity-limit  an event in 2 minutes, and one for feeder-7, which ven-1 cannot see
 
 $ source .openadr-dev.env
-$ openadr watch events                   # prints only when something changes
-$ openadr trigger event                  # a capacity limit, one minute out
+$ openadr watch events                   # what was added, changed or removed
+$ openadr trigger event                  # a 5 kW limit within a minute
 $ openadr conformance --report report.html
 ```
   {% endfilter %}
@@ -129,20 +128,19 @@ $ openadr conformance --report report.html
 </section>
 
 <section class="wrap prose">
-  <h2>And a VEN that acts on what it reads</h2>
+  <h2>Write a VEN in Rust</h2>
   {%- filter markdown(inline=false) | safe %}
 ```rust
-let ven = VenRuntime::with_meter(client, config, HouseMeter);
-ven.register().await?;                     // idempotent, and checks the VTN's clock
+let ven = VenRuntime::with_meter(client, config, HouseMeter)
+    .with_state(StateFile::new("ven-state.json"))?;   // a restart files nothing twice
 
-loop {
-    ven.sync().await?;                     // conditional: a quiet cycle is a 304
-    if let Some(segment) = ven.active_at(ven.now()) {
-        act_on(&segment.payloads);         // priority already resolved
+ven.run(|in_force| {
+    // Called at the instant the schedule changes, with priority already resolved.
+    for segment in in_force {
+        act_on(&segment.payloads);
     }
-    ven.submit_due_reports().await?;       // each window filed exactly once
-    ven.wait_for_work().await;             // wakes early on an MQTT or WebSocket notification
-}
+})
+.await?;
 ```
   {% endfilter %}
   <p>

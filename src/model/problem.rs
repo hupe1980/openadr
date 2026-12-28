@@ -98,7 +98,7 @@ pub const PROBLEMS: &[ProblemType] = &[
     },
     ProblemType {
         slug: "storage-unavailable",
-        status: Some(500),
+        status: Some(503),
         meaning: "The database could not be reached. Transient; retry with backoff.",
     },
     ProblemType {
@@ -177,9 +177,17 @@ impl Problem {
         }
     }
 
-    /// Attach an occurrence-specific explanation.
+    /// The longest `detail` the schema admits, in characters.
+    pub const MAX_DETAIL: usize = 256;
+
+    /// Attach an occurrence-specific explanation, cut to [`Problem::MAX_DETAIL`] characters.
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
+        let mut detail = detail.into();
+        if detail.chars().nth(Self::MAX_DETAIL).is_some() {
+            detail = detail.chars().take(Self::MAX_DETAIL - 1).collect();
+            detail.push('\u{2026}');
+        }
+        self.detail = Some(detail);
         self
     }
 
@@ -208,6 +216,16 @@ impl core::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_detail_fits_the_schema() {
+        let long =
+            Problem::new(400, "bad-request", "Bad Request").with_detail("\u{e9}".repeat(300));
+        assert_eq!(long.detail.unwrap().chars().count(), 256);
+        let exact = "x".repeat(256);
+        let kept = Problem::new(400, "bad-request", "Bad Request").with_detail(exact.clone());
+        assert_eq!(kept.detail, Some(exact));
+    }
 
     #[test]
     fn problem_serialises_only_what_is_set() {

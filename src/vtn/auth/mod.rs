@@ -172,16 +172,20 @@ impl Scopes {
             .join(" ")
     }
 
-    /// Whether these scopes make the holder business logic.
+    /// Whether the holder reads every object, whatever its targets and owner.
+    ///
+    /// `read_all` and nothing else. A token narrowed to `write_events` may write events; it was not
+    /// given every VEN's reports. `read_bl` gates the collection-wide MQTT topic listings only,
+    /// though its name suggests more.
+    pub fn reads_everything(&self) -> bool {
+        self.contains(Scope::ReadAll)
+    }
+
+    /// Whether the holder *writes* as business logic: names a VEN's `clientID` and `targets`, and
+    /// is refused what only VENs do.
     ///
     /// The specification never labels a token "BL" or "VEN"; the distinction falls out of the
-    /// scopes. Anything that can write programmes or events, or read everything, is business logic.
-    ///
-    /// `read_bl` is deliberately **not** in that list, though its name suggests otherwise. It gates
-    /// exactly five endpoints — the collection-wide MQTT topic listings — and nothing else
-    /// `[API listAllMqttNotifierTopics*]`. Reading it as an identity rather than as a permission
-    /// made a credential minted to enumerate broker topics into one that read every VEN's reports,
-    /// because business logic is the role object privacy does not apply to (D-121).
+    /// scopes. It says nothing about reading: see [`Scopes::reads_everything`].
     pub fn is_business_logic(&self) -> bool {
         self.contains_any(&[Scope::ReadAll, Scope::WritePrograms, Scope::WriteEvents])
     }
@@ -212,7 +216,12 @@ impl Principal {
         }
     }
 
-    /// Whether this principal is business logic.
+    /// Whether this principal reads every object. See [`Scopes::reads_everything`].
+    pub fn reads_everything(&self) -> bool {
+        self.scopes.reads_everything()
+    }
+
+    /// Whether this principal writes as business logic. See [`Scopes::is_business_logic`].
     pub fn is_business_logic(&self) -> bool {
         self.scopes.is_business_logic()
     }
@@ -403,6 +412,29 @@ impl StaticTokenAuth {
     }
 }
 
+/// Check a verified token's validity window against the injected clock.
+///
+/// Here rather than in `jsonwebtoken`, which reads the host clock itself: a VTN whose clock is
+/// injected must not judge a token it minted by another one. `exp` is required; `nbf` is optional.
+#[cfg(any(feature = "internal-auth", feature = "external-auth"))]
+fn check_validity(
+    exp: Option<f64>,
+    nbf: Option<f64>,
+    now: crate::model::Timestamp,
+    leeway: std::time::Duration,
+) -> Result<(), AuthError> {
+    let now = now.as_second() as f64;
+    let leeway = leeway.as_secs_f64();
+    let exp = exp.ok_or(AuthError::Invalid)?;
+    if exp + leeway < now {
+        return Err(AuthError::Expired);
+    }
+    if nbf.is_some_and(|nbf| nbf > now + leeway) {
+        return Err(AuthError::Invalid);
+    }
+    Ok(())
+}
+
 /// Compare two secrets without leaking their common prefix through timing.
 pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -483,19 +515,18 @@ mod tests {
         assert!(!Scopes::none().is_business_logic());
     }
 
-    /// `read_bl` is a permission on five endpoints, not the business-logic identity.
-    ///
-    /// Reading it as an identity is an escalation rather than a widening, because business logic is
-    /// precisely the role object privacy does not apply to: a token minted to enumerate broker
-    /// topics would read every VEN's reports and every targeted event in the VTN (D-121).
+    /// Only `read_all` lifts object privacy; a write scope or `read_bl` does not.
     #[test]
-    fn read_bl_alone_is_not_business_logic() {
-        let only_read_bl = Scopes::new([Scope::ReadBl]);
-        assert!(!only_read_bl.is_business_logic());
-        // And it is still what the collection-topic endpoints ask for.
-        assert!(only_read_bl.contains(Scope::ReadBl));
-        // A real business-logic credential carries both, and is unaffected.
-        assert!(Scopes::new([Scope::ReadAll, Scope::ReadBl]).is_business_logic());
+    fn only_read_all_reads_everything() {
+        for scope in Scope::ALL {
+            assert_eq!(
+                Scopes::new([scope]).reads_everything(),
+                scope == Scope::ReadAll,
+                "{scope}"
+            );
+        }
+        assert!(Scopes::new([Scope::WriteEvents]).is_business_logic());
+        assert!(!Scopes::new([Scope::ReadBl]).is_business_logic());
     }
 
     #[test]

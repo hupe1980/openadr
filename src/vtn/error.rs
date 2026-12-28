@@ -107,7 +107,9 @@ impl ApiError {
                 // A body that references a non-existent object is a bad request, not a 404: the
                 // URL resolved fine, the payload did not.
                 StorageError::DanglingReference { .. } => StatusCode::BAD_REQUEST,
-                StorageError::Unavailable(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                StorageError::LimitReached { .. } => StatusCode::FORBIDDEN,
+                // The same request may well work in a moment.
+                StorageError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             },
         }
     }
@@ -132,6 +134,7 @@ impl ApiError {
                 StorageError::NotFound { .. } => "not-found",
                 StorageError::Conflict { .. } => "conflict",
                 StorageError::DanglingReference { .. } => "dangling-reference",
+                StorageError::LimitReached { .. } => "forbidden",
                 StorageError::Unavailable(_) => "storage-unavailable",
             },
         }
@@ -142,9 +145,17 @@ impl ApiError {
         let status = self.status();
         let title = status.canonical_reason().unwrap_or("Error");
         let detail = match self {
-            // Internal failures are logged in full but described in general terms: the client
-            // cannot act on a database message, and it may reveal internals.
-            ApiError::Internal(_) => "an unexpected internal error occurred".to_string(),
+            // Logged in full by `into_response` and described in general terms here: a client
+            // cannot act on a database message or a key server's URL, and either is a map of the
+            // deployment. By status, so a new variant is covered; `501` is about the request.
+            _ if status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED => {
+                match status {
+                    StatusCode::SERVICE_UNAVAILABLE => {
+                        "the VTN cannot answer right now; try again shortly".to_string()
+                    }
+                    _ => "an unexpected internal error occurred".to_string(),
+                }
+            }
             ApiError::InvalidPayload(violations) => violations
                 .iter()
                 .map(|v| v.to_string())
@@ -203,7 +214,50 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ObjectId, ObjectType};
+    use crate::model::{ObjectId, ObjectType, problem::PROBLEMS};
+
+    #[test]
+    fn every_error_has_the_status_the_registry_publishes() {
+        let text = String::new;
+        let (object_type, id) = (ObjectType::Event, ObjectId::new("e1").unwrap());
+        let errors = [
+            ApiError::BadRequest(text()),
+            ApiError::UnsupportedMediaType(text()),
+            ApiError::PayloadTooLarge(text()),
+            ApiError::InvalidPayload(Vec::new()),
+            ApiError::Unauthorized(AuthError::Missing),
+            ApiError::Unauthorized(AuthError::Unavailable(text())),
+            ApiError::MissingScope(Scope::ReadAll),
+            ApiError::Forbidden(text()),
+            ApiError::NotFound {
+                object_type,
+                id: id.clone(),
+            },
+            ApiError::NoSuchRoute,
+            ApiError::NotImplemented(text()),
+            ApiError::Internal(text()),
+            ApiError::Unavailable(text()),
+            ApiError::Storage(StorageError::NotFound { object_type, id }),
+            ApiError::Storage(StorageError::Conflict {
+                object_type,
+                field: "eventName",
+                value: text(),
+            }),
+            ApiError::Storage(StorageError::DanglingReference {
+                field: "venID",
+                value: text(),
+            }),
+            ApiError::Storage(StorageError::LimitReached {
+                object_type,
+                limit: 1,
+            }),
+            ApiError::Storage(StorageError::Unavailable(text())),
+        ];
+        for error in errors {
+            let published = PROBLEMS.iter().find(|p| p.slug == error.slug()).unwrap();
+            assert_eq!(published.status, Some(error.status().as_u16()), "{error:?}");
+        }
+    }
 
     #[test]
     fn a_rejected_token_is_told_so_and_an_outage_is_not_a_rejection() {
@@ -260,14 +314,34 @@ mod tests {
             value: "nope".into(),
         });
         assert_eq!(dangling.status(), StatusCode::BAD_REQUEST);
+
+        // Retriable, and told without quoting the database.
+        let unavailable = ApiError::Storage(StorageError::Unavailable("host=db.internal".into()));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !unavailable
+                .problem()
+                .detail
+                .unwrap()
+                .contains("db.internal")
+        );
     }
 
     #[test]
-    fn internal_errors_do_not_leak_their_detail() {
-        let e = ApiError::Internal("connection string: postgres://user:hunter2@db".into());
-        let problem = e.problem();
-        assert_eq!(problem.status, Some(500));
-        assert!(!problem.detail.unwrap().contains("hunter2"));
+    fn a_server_error_never_says_what_broke() {
+        let cause = "postgres://user:hunter2@db";
+        for e in [
+            ApiError::Internal(cause.into()),
+            ApiError::Unavailable(cause.into()),
+            ApiError::Unauthorized(AuthError::Unavailable(cause.into())),
+            ApiError::Storage(StorageError::Unavailable(cause.into())),
+        ] {
+            let detail = e.problem().detail.unwrap();
+            assert!(!detail.contains("hunter2"), "{e:?}: {detail}");
+        }
+        // What the VTN does not implement is the caller's to know.
+        let missing = ApiError::NotImplemented("no webhook transport".into()).problem();
+        assert_eq!(missing.detail.as_deref(), Some("no webhook transport"));
     }
 
     #[test]
@@ -318,6 +392,10 @@ mod tests {
             ApiError::Storage(StorageError::DanglingReference {
                 field: "f",
                 value: "v".into(),
+            }),
+            ApiError::Storage(StorageError::LimitReached {
+                object_type: ObjectType::Subscription,
+                limit: 1,
             }),
             ApiError::Storage(StorageError::Unavailable("x".into())),
         ];

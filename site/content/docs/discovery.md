@@ -2,6 +2,9 @@
 title = "Finding a local VTN"
 description = "mDNS/DNS-SD discovery: a VTN on a customer site advertises _openadr3._tcp, and a VEN on the same network finds it without being told a URL."
 weight = 75
+
+[extra]
+seo_title = "Find a local OpenADR 3 VTN with mDNS"
 +++
 
 ```console
@@ -71,13 +74,16 @@ Writing is exact; reading tolerates other implementations:
 ## `discover` returns everything
 
 Not the first answer, and not a "best" one: which local VTN to enrol with is a decision about the
-site.
+site. `local_url()` is the URL the VTN advertised.
+
+**The answers are not authenticated.** Anything on the network can advertise a VTN. Use `https`, and
+enrol only with a VTN whose certificate you trust.
 
 ```rust
 use openadr::discovery::discover;
 use std::time::Duration;
 
-for vtn in discover(Duration::from_secs(3))? {
+for vtn in discover(Duration::from_secs(3)).await? {
     println!("{} — auth: {}", vtn.local_url(), vtn.requires_auth);
 }
 ```

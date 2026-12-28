@@ -202,8 +202,13 @@ impl Interval {
 }
 
 /// The first payload of a type. Shared by [`Interval::payload`] and the core's expanded intervals.
-pub(crate) fn find_payload<'a>(payloads: &'a [ValuesMap], wanted: &str) -> Option<&'a ValuesMap> {
-    payloads.iter().find(|p| p.value_type.as_str() == wanted)
+pub(crate) fn find_payload<'a>(
+    payloads: impl IntoIterator<Item = &'a ValuesMap>,
+    wanted: &str,
+) -> Option<&'a ValuesMap> {
+    payloads
+        .into_iter()
+        .find(|p| p.value_type.as_str() == wanted)
 }
 
 // ---------------------------------------------------------------------------

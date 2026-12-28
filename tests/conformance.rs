@@ -1,416 +1,868 @@
-//! The conformance suite, run against this VTN.
+//! The conformance suite, run against this VTN, and against VTNs that are wrong on purpose.
 //!
-//! Two things are being tested here at once, and only one of them is the VTN.
-//!
-//! The obvious one: this implementation should pass its own suite. If it does not, either the
-//! implementation is wrong or the check is, and both are worth knowing before the suite is pointed
-//! at somebody else's server and used to tell them their VTN is broken.
-//!
-//! The less obvious one, and the reason the negative cases below exist: a suite that passes
-//! everything is indistinguishable from a suite that checks nothing. So a deliberately weakened
-//! VTN is run through it as well, and the checks that ought to catch each weakening are named. A
-//! check that cannot fail is not a check.
+//! Three things are tested. This VTN passes its own suite. The suite changes nothing it did not
+//! create, whatever the VTN holds and however the run ends. And every check can fail: a suite that
+//! passes everything looks the same as one that checks nothing, so each check is seen failing
+//! against a VTN with a known defect, and no other check may fail with it.
 
-// `internal-auth` as well, so the harness VTN runs a real `POST /auth/token`. The suite exercises
-// the client-credentials exchange rather than a pre-shared token, and the token endpoint's own
-// checks have an endpoint to inspect instead of a `501` — a skip against a VTN this file calls
-// "fully configured" would be exactly the absence of evidence the suite exists to refuse.
-#![cfg(all(feature = "vtn", feature = "conformance", feature = "internal-auth"))]
+#![cfg(all(
+    feature = "conformance",
+    feature = "internal-auth",
+    feature = "webhook",
+    feature = "websocket",
+    feature = "mqtt"
+))]
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode, header};
 use futures_util::StreamExt as _;
 use openadr::{
-    conformance::{Credential, Outcome, Runner, Severity, Target, checks},
+    client::{BusinessLogic, Client, Credentials, Query},
+    conformance::{Credential, Outcome, Report, Runner, Severity, Target, checks},
     vtn::{
         Vtn, VtnConfig,
         auth::{InternalAuth, Scope, Scopes},
-        notify::{Notifiers, RecordingNotifier},
+        notify::{Notifier, Notifiers, RecordingNotifier, WebhookConfig, WebhookNotifier},
         store::MemoryStorage,
     },
 };
+use serde_json::{Value, json};
 
-const BL: &str = "bl-secret";
-const VEN: &str = "ven-secret";
+const BASE_PATH: &str = "/openadr3/1.1.0";
+const SECRET: &str = "a-test-secret";
 const BL_CLIENT: &str = "bl-client-1";
 const VEN_CLIENT: &str = "ven-client-1";
+const OTHER_VEN_CLIENT: &str = "ven-client-2";
 
-/// Start a VTN and return its base URL. `configure` bends it.
-///
-/// The broker binding is advertised so the MQTT checks *run* rather than skipping. Nothing
-/// publishes to it in these tests — the checks are about the discovery endpoints and their access
-/// control, which is what a peer's client actually has to interoperate with.
-async fn start(configure: impl FnOnce(VtnConfig) -> VtnConfig) -> String {
-    // Bind first: the token endpoint this VTN issues from is the one it *advertises* through
-    // `GET /auth/server`, and a client following that link has to reach a listener that exists. An
-    // authenticator built before the port is known can only advertise a guess.
+// ---------------------------------------------------------------------------
+// The VTN
+// ---------------------------------------------------------------------------
+
+/// A VTN with everything on, so that every check runs. `configure` bends it.
+async fn start(
+    configure: impl FnOnce(VtnConfig) -> VtnConfig,
+    webhooks: Option<Arc<dyn Notifier>>,
+    broker: bool,
+) -> String {
+    // Bound first: the token endpoint this VTN advertises has to be the one it serves.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}/openadr3/1.1.0");
+    let base = format!("http://{}{BASE_PATH}", listener.local_addr().unwrap());
 
-    let config = configure(VtnConfig {
-        base_path: "/openadr3/1.1.0".into(),
-        mqtt_topic_prefix: "openadr3".into(),
-        ..Default::default()
-    });
-    let builder = Vtn::builder()
+    let scopes = |client: &str| match client {
+        BL_CLIENT => Scopes::new(Scope::BUSINESS_LOGIC),
+        _ => Scopes::new(Scope::VEN),
+    };
+    let mut auth = InternalAuth::builder(format!("{base}/auth/token"));
+    for client in [BL_CLIENT, VEN_CLIENT, OTHER_VEN_CLIENT] {
+        auth = auth.client(client, SECRET, scopes(client)).unwrap();
+    }
+    let mut notifiers = Notifiers::new();
+    if let Some(webhooks) = webhooks {
+        notifiers = notifiers.with(webhooks);
+    }
+    let mut builder = Vtn::builder()
         .storage(MemoryStorage::shared())
-        .authenticator(Arc::new(
-            InternalAuth::builder(format!("{base}/auth/token"))
-                .client(BL_CLIENT, BL, Scopes::new(Scope::BUSINESS_LOGIC))
-                .unwrap()
-                .client(VEN_CLIENT, VEN, Scopes::new(Scope::VEN))
-                .unwrap()
-                .build(),
-        ))
-        // A webhook transport, so subscriptions are accepted; the suite reads them.
-        .notifier(Notifiers::new().with(RecordingNotifier::shared()).shared())
-        .config(config)
-        .mqtt(openadr::model::MqttNotifierBinding {
-            upstream_supported: false,
-            uris: vec!["mqtts://broker.test:8883".into()],
-            serialization: openadr::model::Serialization::Json,
-            authentication: openadr::model::MqttAuthentication::Oauth2BearerToken {
-                username: "{clientID}".into(),
-            },
-        });
-    // 1.1.0's optional features on, so their checks run rather than skip. The upload ingest is
-    // spawned only by `serve`, so nothing here dials the made-up broker.
-    #[cfg(feature = "mqtt")]
-    let builder = builder.mqtt_uploads(openadr::vtn::notify::MqttConfig {
-        url: "mqtts://broker.test:8883".into(),
-        ..Default::default()
-    });
-    #[cfg(feature = "websocket")]
-    let builder = builder.websocket(openadr::vtn::WebSocketPolicy::without_tls());
-    let vtn = builder.build();
-
-    let router = vtn.router();
+        .authenticator(Arc::new(auth.build()))
+        .notifier(notifiers.shared())
+        .config(configure(VtnConfig {
+            base_path: BASE_PATH.into(),
+            ..Default::default()
+        }))
+        .websocket(openadr::vtn::WebSocketPolicy::without_tls());
+    if broker {
+        // Advertised, never dialled: the checks are about the discovery endpoints and who may
+        // read them, and only `serve` starts the upload ingest.
+        builder = builder
+            .mqtt(openadr::model::MqttNotifierBinding {
+                upstream_supported: false,
+                uris: vec!["mqtts://broker.test:8883".into()],
+                serialization: openadr::model::Serialization::Json,
+                authentication: openadr::model::MqttAuthentication::Oauth2BearerToken {
+                    username: "{clientID}".into(),
+                },
+            })
+            .mqtt_uploads(openadr::vtn::notify::MqttConfig {
+                url: "mqtts://broker.test:8883".into(),
+                ..Default::default()
+            });
+    }
+    let router = builder.build().router();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     base
 }
 
-fn bl_credential() -> Credential {
+fn real_webhooks() -> Arc<dyn Notifier> {
+    WebhookNotifier::shared(WebhookConfig::default()).unwrap()
+}
+
+async fn vtn() -> String {
+    start(|c| c, Some(real_webhooks()), true).await
+}
+
+fn credential(client: &str) -> Credential {
     Credential::ClientCredentials {
-        id: BL_CLIENT.into(),
-        secret: BL.into(),
+        id: client.into(),
+        secret: SECRET.into(),
     }
 }
 
-fn ven_credential() -> Credential {
-    Credential::ClientCredentials {
-        id: VEN_CLIENT.into(),
-        secret: VEN.into(),
-    }
-}
-
-fn full_target(base: &str) -> Target {
+fn target(base: &str) -> Target {
     Target::new(base)
-        .with_business_logic(bl_credential())
-        .with_ven(ven_credential(), VEN_CLIENT)
+        .with_business_logic(credential(BL_CLIENT))
+        .with_ven(credential(VEN_CLIENT), VEN_CLIENT)
+        .with_other_ven(credential(OTHER_VEN_CLIENT))
+}
+
+async fn run(target: Target) -> Report {
+    Runner::new(target).unwrap().run().await
+}
+
+fn failed(report: &Report) -> BTreeSet<&'static str> {
+    report.failures().map(|f| f.check.id).collect()
+}
+
+fn skipped(report: &Report) -> BTreeSet<&'static str> {
+    let findings = report.findings.iter();
+    findings
+        .filter(|f| f.outcome.is_skipped())
+        .map(|f| f.check.id)
+        .collect()
+}
+
+/// Nothing failed, and nothing was left behind.
+fn assert_clean(report: &Report) {
+    assert!(failed(report).is_empty(), "{report}");
+    assert!(report.left_behind.is_empty(), "{report}");
 }
 
 #[tokio::test]
 async fn this_vtn_passes_its_own_suite() {
-    let base = start(|c| c).await;
-    let report = Runner::new(full_target(&base)).unwrap().run().await;
+    let report = run(target(&vtn().await)).await;
+    assert_clean(&report);
+    // Everything is configured, so nothing has an excuse to skip.
+    assert!(skipped(&report).is_empty(), "{report}");
+    assert_eq!(report.findings.len(), checks().len());
+    assert_eq!(report.tally(Severity::Extension).1, 0, "{report}");
 
-    assert!(
-        report.is_conformant(),
-        "this VTN failed its own conformance suite:\n{report}"
-    );
-
-    // Nothing may be skipped: a fully-credentialled run against a fully-featured VTN has no excuse,
-    // and a suite whose checks quietly skip is a suite that measures nothing.
-    let skipped: Vec<&str> = report
-        .findings
-        .iter()
-        .filter(|f| f.outcome.is_skipped())
-        .map(|f| f.check.id)
-        .collect();
-    assert!(
-        skipped.is_empty(),
-        "checks skipped against a fully-configured VTN: {skipped:?}\n{report}"
-    );
-
-    // Including the extensions, which this implementation is where they come from.
-    let (passed, failed, _) = report.tally(Severity::Extension);
-    assert_eq!(failed, 0, "an extension check failed:\n{report}");
-    assert!(passed > 0);
-}
-
-#[tokio::test]
-async fn the_suite_cleans_up_after_itself() {
-    // A suite that leaves `oadr-conformance-*` objects behind is a suite nobody runs twice, and one
-    // whose second run fails on its own uniqueness constraints.
-    let base = start(|c| c).await;
-    let runner = Runner::new(full_target(&base)).unwrap();
-    runner.run().await;
-
-    let client = openadr::client::Client::<openadr::client::BusinessLogic>::builder(&base)
-        .unwrap()
-        .credentials(openadr::client::Credentials::new(BL_CLIENT, BL))
-        .build()
-        .unwrap();
-
-    // Reports and resources included: the suite writes both, and a report is the one object a VTN
-    // never deletes on its own — nothing cascades to it once its event is gone if the event's
-    // delete came first.
-    for collection in ["programs", "events", "vens", "resources", "reports"] {
-        let remaining: serde_json::Value = client
-            .get_json(collection, &openadr::client::Query::new().limit(50))
-            .await
-            .unwrap();
-        let litter: Vec<String> = remaining
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|o| o.to_string().contains("oadr-conformance-"))
-                    .map(|o| o["id"].as_str().unwrap_or("?").to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(
-            litter.is_empty(),
-            "the suite left {} object(s) behind in /{collection}: {litter:?}",
-            litter.len()
-        );
-    }
-
-    // And a second run on the same VTN still passes, which is the property cleanup exists for.
-    let second = Runner::new(full_target(&base)).unwrap().run().await;
-    assert!(second.is_conformant(), "the second run failed:\n{second}");
-}
-
-/// Every `PUT` and `DELETE` the suite sends addresses an object the same run created.
-///
-/// The suite writes, and it is pointed at VTNs whose data matters to somebody. Against a VTN broken
-/// in the way the write-side privacy checks look for, a `DELETE` succeeds — so the only thing that
-/// keeps the suite from destroying data it did not create is that it never names such an id
-/// (write-side-privacy/SR-004). A recording proxy sits in front of a VTN for a whole run and holds
-/// every write target against the ids the run's own `POST`s were given.
-#[tokio::test]
-async fn the_suite_writes_only_to_objects_it_created() {
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct Seen {
-        created: std::collections::BTreeSet<String>,
-        writes: Vec<(String, String)>,
-    }
-
-    let upstream = start(|c| c).await;
-    let root = upstream.trim_end_matches("/openadr3/1.1.0").to_string();
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let recorder = seen.clone();
-    let app = axum::Router::new().fallback(axum::routing::any(
-        move |request: axum::extract::Request| {
-            let (root, seen) = (root.clone(), recorder.clone());
-            async move {
-                use axum::response::IntoResponse as _;
-                let (parts, body) = request.into_parts();
-                let bytes = axum::body::to_bytes(body, usize::MAX)
-                    .await
-                    .unwrap_or_default();
-                let target = parts
-                    .uri
-                    .path_and_query()
-                    .map(|p| p.to_string())
-                    .unwrap_or_default();
-                let mut outbound = reqwest::Client::new()
-                    .request(parts.method.clone(), format!("{root}{target}"))
-                    .body(bytes);
-                for (name, value) in parts.headers.iter() {
-                    if name != axum::http::header::HOST {
-                        outbound = outbound.header(name, value);
-                    }
-                }
-                let response = outbound.send().await.unwrap();
-                let status = response.status();
-                let headers = response.headers().clone();
-                let body = response.bytes().await.unwrap_or_default().to_vec();
-                let path = parts.uri.path().to_string();
-                let mut seen = seen.lock().unwrap();
-                if parts.method == axum::http::Method::POST
-                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
-                    && let Some(id) = json["id"].as_str()
-                {
-                    seen.created.insert(id.to_string());
-                }
-                if parts.method == axum::http::Method::PUT
-                    || parts.method == axum::http::Method::DELETE
-                {
-                    seen.writes.push((parts.method.to_string(), path));
-                }
-                let mut headers = headers;
-                headers.remove(axum::http::header::CONTENT_LENGTH);
-                headers.remove(axum::http::header::TRANSFER_ENCODING);
-                (status, headers, body).into_response()
-            }
-        },
-    ));
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let base = format!("http://{addr}/openadr3/1.1.0");
-    Runner::new(full_target(&base)).unwrap().run().await;
-
-    let seen = seen.lock().unwrap();
-    assert!(
-        !seen.writes.is_empty(),
-        "the run sent no PUT or DELETE, so this proves nothing"
-    );
-    let strays: Vec<&(String, String)> = seen
-        .writes
-        .iter()
-        .filter(|(_, path)| {
-            let id = path.rsplit('/').next().unwrap_or_default();
-            !seen.created.contains(id)
-        })
-        .collect();
-    assert!(
-        strays.is_empty(),
-        "the suite wrote to {} object(s) it did not create: {strays:?}",
-        strays.len()
-    );
+    let json = report.to_json();
+    assert_eq!(json["findings"].as_array().unwrap().len(), checks().len());
+    assert_eq!(json["leftBehind"], json!([]));
 }
 
 #[tokio::test]
 async fn a_run_without_ven_credentials_skips_rather_than_passes() {
-    // The failure mode a conformance suite has to avoid: reporting "all green" for a run that never
-    // attempted the half that matters.
-    let base = start(|c| c).await;
-    let target = Target::new(&base).with_business_logic(bl_credential());
-    let report = Runner::new(target).unwrap().run().await;
+    let base = vtn().await;
+    let report = run(Target::new(&base).with_business_logic(credential(BL_CLIENT))).await;
+    assert!(failed(&report).is_empty(), "{report}");
+    assert!(skipped(&report).contains("target-hiding-on-reads"));
+    let text = report.to_string();
+    assert!(text.contains("no VEN credential was supplied"), "{text}");
+    assert!(text.contains("not attempted"), "{text}");
 
-    let skipped: Vec<&str> = report
-        .findings
-        .iter()
-        .filter(|f| f.outcome.is_skipped())
-        .map(|f| f.check.id)
-        .collect();
-    assert!(
-        skipped.contains(&"target-hiding-on-reads"),
-        "object privacy was not skipped without a VEN credential: {skipped:?}"
+    // One VEN is enough for all but the checks on reports, which only a VEN can file.
+    let mut one_ven = target(&base);
+    one_ven.other_ven = None;
+    let report = run(one_ven).await;
+    assert_clean(&report);
+    assert_eq!(
+        skipped(&report),
+        BTreeSet::from([
+            "ven-cannot-change-a-foreign-report",
+            "ven-reads-only-its-own-reports"
+        ]),
+        "{report}"
     );
-    assert!(report.is_conformant(), "{report}");
 
-    // And the report says so out loud rather than only in the total.
-    let rendered = report.to_string();
-    assert!(rendered.contains("skip"));
-    assert!(rendered.contains("no VEN credential was supplied"));
+    // The same credential twice has no foreign report to offer, and must not pass for want of one.
+    let twice = target(&base).with_other_ven(credential(VEN_CLIENT));
+    let report = run(twice).await;
+    assert!(skipped(&report).contains("ven-reads-only-its-own-reports"));
 }
 
 #[tokio::test]
-async fn a_run_with_no_credentials_at_all_still_checks_what_it_can() {
-    let base = start(|c| c).await;
-    let report = Runner::new(Target::new(&base)).unwrap().run().await;
-
-    let attempted: Vec<&str> = report
-        .findings
+async fn a_run_with_no_credentials_at_all_checks_what_it_can() {
+    let base = vtn().await;
+    let report = run(Target::new(&base)).await;
+    let attempted: BTreeSet<&str> = checks()
         .iter()
-        .filter(|f| !f.outcome.is_skipped())
-        .map(|f| f.check.id)
+        .map(|c| c.id)
+        .filter(|id| !skipped(&report).contains(id))
         .collect();
-    assert!(
-        attempted.contains(&"auth-server-unauthenticated"),
-        "the unauthenticated endpoint was not checked: {attempted:?}"
-    );
-    assert!(
-        attempted.contains(&"unauthenticated-write-refused"),
-        "{attempted:?}"
-    );
-    // Everything a run with no credentials can reach, and nothing else: the three unauthenticated
-    // endpoints plus the two challenges a refusal has to carry. Asserting the exact set is what stops a
-    // check that *should* need a credential from quietly running without one.
-    let mut attempted = attempted;
-    attempted.sort_unstable();
     assert_eq!(
         attempted,
-        [
+        BTreeSet::from([
             "auth-server-unauthenticated",
             "invalid-token-is-named",
-            "token-response-is-not-stored",
             "unauthenticated-write-refused",
             "unauthorized-names-the-scheme",
-        ],
+        ]),
         "{report}"
     );
 }
 
+#[tokio::test]
+async fn a_vtn_with_no_broker_is_not_measured_for_mqtt() {
+    let base = start(|c| c, Some(real_webhooks()), false).await;
+    let report = run(target(&base)).await;
+    assert_clean(&report);
+    let mqtt: BTreeSet<&str> = checks()
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| id.starts_with("mqtt-") || *id == "upload-topics-are-ven-only")
+        .collect();
+    let findings = report.findings.iter();
+    let not_applicable: BTreeSet<&str> = findings
+        .filter(|f| f.outcome.is_not_applicable())
+        .map(|f| f.check.id)
+        .collect();
+    assert_eq!(not_applicable, mqtt, "{report}");
+    // MQTT is optional, so its absence costs nothing: every check that applies was attempted.
+    assert!(skipped(&report).is_empty(), "{report}");
+}
+
 // ---------------------------------------------------------------------------
-// A suite that cannot fail is not a suite
+// The run changes nothing it did not create
+// ---------------------------------------------------------------------------
+
+const COLLECTIONS: [&str; 6] = [
+    "programs",
+    "events",
+    "reports",
+    "vens",
+    "resources",
+    "subscriptions",
+];
+
+fn client(base: &str, id: &str) -> Client<BusinessLogic> {
+    Client::builder(base)
+        .unwrap()
+        .credentials(Credentials::new(id, SECRET))
+        .build()
+        .unwrap()
+}
+
+/// Everything the VTN holds, by path.
+async fn snapshot(base: &str) -> BTreeMap<String, Value> {
+    let bl = client(base, BL_CLIENT);
+    let mut all = BTreeMap::new();
+    for collection in COLLECTIONS {
+        let objects: Vec<Value> = bl.get_all_json(collection, &Query::new()).await.unwrap();
+        for object in objects {
+            let path = format!("{collection}/{}", object["id"].as_str().unwrap());
+            all.insert(path, object);
+        }
+    }
+    all
+}
+
+/// Fill a VTN with somebody's data: more than four pages of programmes and events, and an
+/// enrolled VEN, with targets and attributes, that uses the credential the suite is given.
+async fn populate(base: &str) -> BTreeMap<String, Value> {
+    let (bl, ven) = (client(base, BL_CLIENT), client(base, VEN_CLIENT));
+    let create = async |who: &Client<BusinessLogic>, collection: &str, body: Value| -> String {
+        let answer = who
+            .exchange("POST", collection, &Query::new(), Some(&body), &[])
+            .await
+            .unwrap();
+        assert_eq!(answer.status, StatusCode::CREATED, "{collection}: {body}");
+        answer.json().unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let mut event = String::new();
+    for n in 0..210 {
+        let program = json!({ "programName": format!("tariff-{n}"), "targets": ["feeder-7"] });
+        let program = create(&bl, "programs", program).await;
+        let body = json!({
+            "programID": program,
+            "targets": ["feeder-7"],
+            "intervalPeriod": { "start": "2026-02-11T12:00:00Z", "duration": "PT1H" },
+            "intervals": [{ "id": 0, "payloads": [{ "type": "PRICE", "values": [0.25] }] }],
+        });
+        event = create(&bl, "events", body).await;
+    }
+    let ven_id = create(
+        &bl,
+        "vens",
+        json!({
+            "clientID": VEN_CLIENT,
+            "venName": "household-1",
+            "targets": ["feeder-7"],
+            "attributes": [{ "type": "LOCATION", "values": ["7.0,50.9"] }],
+        }),
+    )
+    .await;
+    let resource = json!({
+        "clientID": VEN_CLIENT,
+        "venID": ven_id,
+        "resourceName": "heat-pump",
+        "targets": ["feeder-7"],
+        "attributes": [{ "type": "MAX_POWER_CONSUMPTION", "values": [9.0] }],
+    });
+    create(&bl, "resources", resource).await;
+    let subscription = json!({
+        "clientName": "household-1",
+        "objectOperations": [
+            { "objects": ["EVENT"], "operations": ["CREATE"], "mechanism": "WEBSOCKET" }
+        ],
+    });
+    create(&ven, "subscriptions", subscription).await;
+    let report = json!({ "eventID": event, "clientName": "household-1", "resources": [] });
+    create(&ven, "reports", report).await;
+    snapshot(base).await
+}
+
+#[tokio::test]
+async fn a_vtn_in_use_is_measured_and_left_exactly_as_it_was() {
+    let base = vtn().await;
+    let before = populate(&base).await;
+    for _ in 0..2 {
+        let report = run(target(&base)).await;
+        assert_clean(&report);
+        // These need a VEN without a `ven` object, and the suite will not delete the one there is.
+        assert_eq!(
+            skipped(&report),
+            BTreeSet::from([
+                "resource-needs-a-ven",
+                "ven-cannot-grant-itself-targets",
+                "ven-cannot-name-its-identity",
+            ]),
+            "{report}"
+        );
+        assert_eq!(snapshot(&base).await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_broken_vtn_in_use_is_left_as_it_was_too() {
+    // The VTN that needs measuring most is one where a VEN's `DELETE` works on anything.
+    let upstream = vtn().await;
+    let before = populate(&upstream).await;
+    let how: &'static Break = &Break::AsBusinessLogic(|x| x.ven);
+    let proxy = behind(&upstream, how).await;
+    let report = run(target(&proxy.base)).await;
+    assert!(failed(&report).len() > 10, "{report}");
+    assert_eq!(report.left_behind, Vec::<String>::new());
+    assert_eq!(snapshot(&upstream).await, before);
+}
+
+#[tokio::test]
+async fn a_vtn_that_asks_for_no_credential_is_cleaned_up_without_one() {
+    use axum::{Json, Router, routing};
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = deleted.clone();
+    let app = Router::new()
+        .route(
+            "/programs",
+            routing::post(async || (StatusCode::CREATED, Json(json!({ "id": "p1" })))),
+        )
+        .route(
+            "/programs/{id}",
+            routing::delete(
+                async move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    seen.lock().unwrap().push(id);
+                    Json(json!({}))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let report = run(Target::new(base)).await;
+    assert_eq!(report.left_behind, Vec::<String>::new());
+    assert!(!deleted.lock().unwrap().is_empty(), "{report}");
+}
+
+#[tokio::test]
+async fn an_interrupted_run_deletes_what_it_created() {
+    let base = vtn().await;
+    let before = populate(&base).await;
+    for created in [1, 4, 30, 70] {
+        let runner = Runner::new(target(&base)).unwrap();
+        let interrupt = async {
+            while runner.created().len() < created {
+                tokio::task::yield_now().await;
+            }
+            runner.stop();
+        };
+        let (report, ()) = tokio::join!(runner.run(), interrupt);
+        let last = &report.findings.last().unwrap().outcome;
+        assert_eq!(last, &Outcome::Skipped("the run was interrupted".into()));
+        assert!(report.left_behind.is_empty(), "{report}");
+        assert_eq!(snapshot(&base).await, before, "after {created} objects");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every check can fail
 // ---------------------------------------------------------------------------
 
 /// How a VTN is broken for one run.
 ///
-/// Five shapes, because that is what it takes to reach the behaviours from outside. A conformance
-/// suite has no vantage point inside the server, so a defect has to be *simulated* on the wire —
-/// and a simulation that reaches only the behaviours with a configuration switch would measure the
-/// switches rather than the checks.
+/// The first group makes a VTN that really misbehaves: it stores, deletes, orders or discloses the
+/// wrong thing. The second changes a right VTN's answer on its way out. Both show that a check
+/// notices, and only the first shows that it notices the behaviour rather than the bytes; the test
+/// at the end counts them apart.
 enum Break {
-    /// A switch the VTN itself has.
+    // -- it does the wrong thing --
+    /// A switch the VTN has.
     Config(fn(VtnConfig) -> VtnConfig),
-    /// The request, on its way in: what a VTN that ignores a parameter or a header looks like.
-    Request(fn(&str, &mut String, &mut axum::http::HeaderMap)),
-    /// The status, on its way out.
-    Status(fn(&axum::http::Method, &str, StatusCode) -> StatusCode),
+    /// A webhook transport that is absent, or that accepts any callback.
+    Webhooks(Option<fn() -> Arc<dyn Notifier>>),
+    /// The request on its way in: a VTN that ignores a parameter or a header.
+    Request(fn(&mut String, &mut axum::http::HeaderMap)),
+    /// Requests carried out with business logic's rights although a VEN sent them: authorization
+    /// by role, or none at all, for the requests the function names.
+    AsBusinessLogic(fn(&Exchange) -> bool),
+    /// Children outlive the parent they were deleted with.
+    KeepsOrphans,
+    /// Events are listed in most-recently-changed order, so a change moves objects between pages.
+    NewestFirst,
+    // -- it says the wrong thing --
+    /// The status on its way out.
+    Status(fn(&Exchange, StatusCode) -> StatusCode),
     /// The response headers.
-    Header(fn(&str, StatusCode, &mut axum::http::HeaderMap)),
-    /// The JSON body, parsed and re-serialised. The *request* body comes too, because the
-    /// interesting defects here are the ones where a VTN believes what a client told it.
-    Body(fn(&axum::http::Method, &str, StatusCode, &serde_json::Value, &mut serde_json::Value)),
-    /// Every credential is read as business logic.
-    ///
-    /// A variant of its own rather than a `Request` rewrite, because it needs something no `fn`
-    /// pointer can carry: a real business-logic token, fetched from the VTN before the proxy
-    /// starts. This is D-121 as an outsider sees it — the defect this project shipped, where a
-    /// scope was read as an *identity* and a monitoring credential became the one role object
-    /// privacy does not apply to.
-    EveryCredentialIsBusinessLogic,
-    /// A `PUT` or `DELETE` carrying any credential is executed as business logic.
-    ///
-    /// The peer advisory of October 2026 from the outside: writes authorized by *role* — "a VEN may
-    /// write VEN objects" — and never by *owner*, so one VEN deletes another's. Reads stay correct,
-    /// which is why every read-side privacy check passes against it.
-    WritesRunAsBusinessLogic,
-    /// A VEN sees a targeted programme or event only when it names one of its targets — 3.1.0's
-    /// rule (D-045's gate), which 1.1.0 replaced with "the grant decides" (D-153).
-    ///
-    /// A variant because the proxy has to know who is asking: it reads the caller's scope from the
-    /// fixture VTN's own token.
-    VenMustNameTargets,
+    Header(fn(&Exchange, StatusCode, &mut axum::http::HeaderMap)),
+    /// The JSON body.
+    Body(fn(&Exchange, StatusCode, &mut Value)),
 }
 
-/// One way a VTN can be wrong, and the checks that must catch it.
+impl Break {
+    fn is_behaviour(&self) -> bool {
+        !matches!(self, Break::Status(_) | Break::Header(_) | Break::Body(_))
+    }
+}
+
+/// A request as the proxy sees it.
+struct Exchange {
+    method: Method,
+    path: String,
+    /// The bearer token is not business logic's.
+    ven: bool,
+    sent: Value,
+    /// The path names an object that was created and not deleted.
+    exists: bool,
+}
+
+impl Exchange {
+    /// Whether this is `method` on a path ending with, or containing, `part`.
+    fn is(&self, method: Method, part: &str) -> bool {
+        self.method == method && self.path.contains(part)
+    }
+}
+
+/// One way a VTN can be wrong, and exactly the checks that must fail.
 ///
-/// `caught_by` is exact in both directions. A check missing from it is a check that did not notice
-/// the defect it exists for; a check listed that also fires on some *other* fault is a check whose
-/// failure does not mean what its title says. Both are worth failing the build over, and the second
-/// is the one nobody looks for.
+/// A check missing from the list did not notice the defect it is there for. A check that fails and
+/// is not on the list means something other than its title says.
 struct Fault {
-    /// What is broken, in the words an operator would use.
     name: &'static str,
-    /// How the break is made.
     how: Break,
-    /// Exactly the checks that must fail.
     caught_by: &'static [&'static str],
 }
 
-/// The defects this suite has been shown to catch.
-///
-/// Every entry is a real implementation mistake rather than an invented one: five of them were
-/// found in a *peer* VTN by running this suite against it, and the rest are shapes this project has
-/// made itself and recorded in its decision records.
+fn is_read(x: &Exchange) -> bool {
+    x.method == Method::GET
+}
+
+fn lists(x: &Exchange, collection: &str) -> bool {
+    is_read(x) && x.path == format!("{BASE_PATH}/{collection}")
+}
+
+/// A VEN's request to an endpoint about one kind of object.
+fn ven_on(x: &Exchange, method: &Method, collection: &str) -> bool {
+    x.ven && x.method == method && x.path.contains(collection)
+}
+
+/// Turn `from` into `201` for a `POST` to a collection.
+fn accept(x: &Exchange, status: StatusCode, from: StatusCode, collection: &str) -> StatusCode {
+    if x.is(Method::POST, collection) && status == from {
+        StatusCode::CREATED
+    } else {
+        status
+    }
+}
+
+fn set(headers: &mut axum::http::HeaderMap, name: header::HeaderName, value: &'static str) {
+    headers.insert(name, axum::http::HeaderValue::from_static(value));
+}
+
 const FAULTS: &[Fault] = &[
-    // -- switches the VTN has ------------------------------------------------
+    // -- who may do what -----------------------------------------------------
+    Fault {
+        name: "every VEN is treated as business logic",
+        how: Break::AsBusinessLogic(|x| x.ven),
+        caught_by: &[
+            "ven-cannot-claim-a-client",
+            "client-has-one-ven",
+            "event-delete-takes-its-reports",
+            "foreign-objects-look-missing",
+            "foreign-objects-refuse-every-verb",
+            "hidden-object-is-404-not-403",
+            "mqtt-collection-topics-are-business-logic-only",
+            "mqtt-foreign-ven-topics-refused",
+            "nested-targets-match-whole-lists",
+            "report-filters-by-event",
+            "report-is-stamped",
+            "report-needs-an-event",
+            "report-round-trips",
+            "target-filter-cannot-probe",
+            "target-hiding-on-reads",
+            "ungranted-targets-are-invisible",
+            "upload-topics-are-ven-only",
+            "ven-cannot-change-a-foreign-report",
+            "ven-cannot-change-a-foreign-resource",
+            "ven-cannot-change-a-foreign-subscription",
+            "ven-cannot-change-a-foreign-ven",
+            "ven-cannot-grant-a-resource-targets",
+            "ven-cannot-grant-itself-targets",
+            "ven-cannot-name-its-identity",
+            "ven-cannot-write-programmes",
+            "ven-reads-only-its-own-reports",
+            "ven-reads-only-its-own-resources",
+            "ven-reads-only-its-own-subscriptions",
+            "ven-reads-only-its-own-vens",
+            "ven-update-keeps-targets",
+        ],
+    },
+    Fault {
+        name: "writes are authorized by role, not by owner",
+        how: Break::AsBusinessLogic(|x| x.ven && matches!(x.method, Method::PUT | Method::DELETE)),
+        caught_by: &[
+            "foreign-objects-look-missing",
+            "foreign-objects-refuse-every-verb",
+            "ven-cannot-change-a-foreign-report",
+            "ven-cannot-change-a-foreign-resource",
+            "ven-cannot-change-a-foreign-subscription",
+            "ven-cannot-change-a-foreign-ven",
+            "ven-update-keeps-targets",
+        ],
+    },
+    Fault {
+        name: "DELETE on a subscription checks no owner, GET and PUT do",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::DELETE, "/subscriptions/")),
+        caught_by: &[
+            "foreign-objects-look-missing",
+            "foreign-objects-refuse-every-verb",
+            "ven-cannot-change-a-foreign-subscription",
+        ],
+    },
+    Fault {
+        name: "GET /reports/{id} checks no owner",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::GET, "/reports/")),
+        caught_by: &[
+            "foreign-objects-look-missing",
+            "foreign-objects-refuse-every-verb",
+        ],
+    },
+    Fault {
+        name: "GET /reports returns every client's reports",
+        how: Break::AsBusinessLogic(|x| x.ven && lists(x, "reports")),
+        caught_by: &["ven-reads-only-its-own-reports"],
+    },
+    Fault {
+        name: "GET /resources returns every client's resources",
+        how: Break::AsBusinessLogic(|x| x.ven && lists(x, "resources")),
+        caught_by: &["ven-reads-only-its-own-resources"],
+    },
+    Fault {
+        name: "GET /subscriptions returns every client's subscriptions",
+        how: Break::AsBusinessLogic(|x| x.ven && lists(x, "subscriptions")),
+        caught_by: &["ven-reads-only-its-own-subscriptions"],
+    },
+    Fault {
+        name: "GET /vens returns every client's ven",
+        how: Break::AsBusinessLogic(|x| x.ven && lists(x, "vens")),
+        caught_by: &["ven-reads-only-its-own-vens"],
+    },
+    Fault {
+        name: "a VEN's list of events ignores targeting",
+        how: Break::AsBusinessLogic(|x| x.ven && lists(x, "events")),
+        caught_by: &[
+            "nested-targets-match-whole-lists",
+            "target-filter-cannot-probe",
+            "target-hiding-on-reads",
+            "ungranted-targets-are-invisible",
+        ],
+    },
+    Fault {
+        name: "GET /events/{id} ignores targeting",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::GET, "/events/")),
+        caught_by: &["hidden-object-is-404-not-403", "target-hiding-on-reads"],
+    },
+    Fault {
+        name: "a VEN may write programmes",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::POST, "/programs")),
+        caught_by: &["ven-cannot-write-programmes"],
+    },
+    Fault {
+        name: "a VEN's POST /vens is taken as business logic's",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::POST, "/vens")),
+        caught_by: &[
+            "client-has-one-ven",
+            "ven-cannot-grant-itself-targets",
+            "ven-cannot-name-its-identity",
+        ],
+    },
+    Fault {
+        name: "a VEN is given any MQTT topic",
+        how: Break::AsBusinessLogic(|x| ven_on(x, &Method::GET, "/mqtt/topics/")),
+        caught_by: &[
+            "mqtt-collection-topics-are-business-logic-only",
+            "mqtt-foreign-ven-topics-refused",
+            "upload-topics-are-ven-only",
+        ],
+    },
+    Fault {
+        name: "a rejected token is served as if none had been sent",
+        how: Break::Request(|_, headers| {
+            let bearer = headers.get(header::AUTHORIZATION);
+            if bearer.is_some_and(|v| v.as_bytes().ends_with(b"not-a-token")) {
+                headers.remove(header::AUTHORIZATION);
+            }
+        }),
+        caught_by: &["invalid-token-is-named"],
+    },
+    // -- what is stored ------------------------------------------------------
+    Fault {
+        name: "children outlive their parent",
+        how: Break::KeepsOrphans,
+        caught_by: &[
+            "event-delete-takes-its-reports",
+            "programme-delete-takes-its-children",
+            "ven-delete-takes-its-resources",
+        ],
+    },
+    Fault {
+        name: "events are listed in most-recently-changed order",
+        how: Break::NewestFirst,
+        caught_by: &["paging-survives-changes"],
+    },
+    // -- a parameter that is accepted and ignored ----------------------------
+    Fault {
+        name: "?programName= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "programName")),
+        caught_by: &["program-name-lookup"],
+    },
+    Fault {
+        name: "?eventID= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "eventID")),
+        caught_by: &["report-filters-by-event"],
+    },
+    Fault {
+        name: "?targets= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "targets")),
+        caught_by: &[
+            "filters-are-additive",
+            "target-filter-cannot-probe",
+            "targets-accept-both-forms",
+        ],
+    },
+    Fault {
+        name: "only the first filter is applied",
+        how: Break::Request(|target, _| {
+            keep_params(target, |k, before| {
+                !matches!(k, "programID" | "targets") || before.iter().all(|b| *b == k)
+            })
+        }),
+        caught_by: &["filters-are-additive"],
+    },
+    Fault {
+        name: "?skip= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "skip")),
+        caught_by: &["pagination-is-complete-and-ordered"],
+    },
+    Fault {
+        // This VTN's own parameter, which its `next` targets carry.
+        name: "?cursor= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "cursor")),
+        caught_by: &["next-link-walks-the-collection", "paging-survives-changes"],
+    },
+    Fault {
+        name: "?active= is ignored",
+        how: Break::Request(|target, _| keep_params(target, |k, _| k != "active")),
+        caught_by: &["active-excludes-transpired-events"],
+    },
+    Fault {
+        name: "a limit above the page size is refused",
+        how: Break::Request(|target, _| *target = target.replace("limit=500", "limit=-1")),
+        caught_by: &["large-limit-is-capped-not-refused"],
+    },
+    Fault {
+        name: "the page size is 25",
+        how: Break::Request(|target, _| {
+            if target.contains("limit=50") {
+                *target = target.replace("limit=50", "limit=25");
+            } else if target.contains("/events?") && !target.contains("limit=") {
+                target.push_str("&limit=25");
+            }
+        }),
+        caught_by: &["page-size-is-at-least-50"],
+    },
+    Fault {
+        name: "the Content-Type of a request body is not read",
+        how: Break::Request(|_, headers| {
+            if headers.contains_key(header::CONTENT_TYPE) {
+                set(headers, header::CONTENT_TYPE, "application/json");
+            }
+        }),
+        caught_by: &["foreign-media-type-is-refused"],
+    },
+    // -- push ----------------------------------------------------------------
+    Fault {
+        name: "there is no webhook transport",
+        how: Break::Webhooks(None),
+        caught_by: &["webhooks-are-supported"],
+    },
+    Fault {
+        name: "a callback is not challenged",
+        how: Break::Webhooks(Some(|| RecordingNotifier::shared())),
+        caught_by: &["callbacks-are-verified"],
+    },
+    Fault {
+        name: "GET /notifiers does not mention the WebSocket transport it has",
+        how: Break::Body(|x, _, body| {
+            if x.path.ends_with("/notifiers") {
+                body["WEBSOCKET"] = json!(false);
+            }
+        }),
+        caught_by: &["websocket-mechanism-follows-notifiers"],
+    },
+    Fault {
+        name: "the MQTT binding names no URIS",
+        how: Break::Body(|x, _, body| {
+            if x.path.ends_with("/notifiers") {
+                body["MQTT"]["URIS"] = json!([]);
+            }
+        }),
+        caught_by: &["mqtt-binding-shape"],
+    },
+    Fault {
+        name: "a VEN's own topics omit DELETE",
+        how: Break::Body(|x, _, body| {
+            if x.path.contains("/mqtt/topics/vens/") {
+                body["topics"]["DELETE"] = Value::Null;
+            }
+        }),
+        caught_by: &["mqtt-ven-scoped-topics"],
+    },
+    Fault {
+        name: "the upload topic is not served",
+        how: Break::Status(|x, status| {
+            if x.path.ends_with("/topics/upload/report") {
+                return StatusCode::NOT_FOUND;
+            }
+            status
+        }),
+        caught_by: &["upload-topics-are-ven-only"],
+    },
+    // -- refusals that are not -----------------------------------------------
+    Fault {
+        name: "an unauthenticated write is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::UNAUTHORIZED, "/programs")),
+        caught_by: &["unauthenticated-write-refused"],
+    },
+    Fault {
+        name: "a duplicate programName is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::CONFLICT, "/programs")),
+        caught_by: &["program-name-is-unique"],
+    },
+    Fault {
+        name: "a duplicate venName is accepted",
+        how: Break::Status(|x, s| match x.ven {
+            false => accept(x, s, StatusCode::CONFLICT, "/vens"),
+            true => s,
+        }),
+        caught_by: &["ven-name-is-unique"],
+    },
+    Fault {
+        name: "a client may have several ven objects",
+        how: Break::Status(|x, s| match x.ven {
+            true => accept(x, s, StatusCode::CONFLICT, "/vens"),
+            false => s,
+        }),
+        caught_by: &["client-has-one-ven"],
+    },
+    Fault {
+        name: "a duplicate resourceName is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::CONFLICT, "/resources")),
+        caught_by: &["resource-name-is-unique-in-its-ven"],
+    },
+    Fault {
+        name: "a resource without a ven is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::BAD_REQUEST, "/resources")),
+        caught_by: &["resource-needs-a-ven"],
+    },
+    Fault {
+        name: "a programme that breaks the schema is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::BAD_REQUEST, "/programs")),
+        caught_by: &["datetime-form-is-enforced", "malformed-body-is-400-problem"],
+    },
+    Fault {
+        name: "an event that breaks a rule is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::BAD_REQUEST, "/events")),
+        caught_by: &[
+            "event-needs-a-programme",
+            "report-conditions-need-a-reading-type",
+            "target-lists-are-bounded",
+        ],
+    },
+    Fault {
+        name: "a report naming no event is accepted",
+        how: Break::Status(|x, s| accept(x, s, StatusCode::BAD_REQUEST, "/reports")),
+        caught_by: &["report-needs-an-event"],
+    },
+    Fault {
+        name: "a VEN's claim to targets or an identity is accepted",
+        how: Break::Status(|x, s| match x.path.contains("/programs") {
+            true => s,
+            false => accept(x, s, StatusCode::FORBIDDEN, ""),
+        }),
+        caught_by: &[
+            "ven-cannot-claim-a-client",
+            "ven-cannot-grant-a-resource-targets",
+            "ven-cannot-grant-itself-targets",
+            "ven-cannot-name-its-identity",
+        ],
+    },
+    // -- refusals that say too much ------------------------------------------
+    Fault {
+        name: "another client's ven answers 403, a missing one 404",
+        how: Break::Status(|x, status| {
+            if x.ven && x.exists && x.path.contains("/vens/") && status == StatusCode::NOT_FOUND {
+                return StatusCode::FORBIDDEN;
+            }
+            status
+        }),
+        caught_by: &["foreign-objects-look-missing"],
+    },
+    Fault {
+        name: "an event hidden by targeting answers 403",
+        how: Break::Status(|x, status| {
+            if ven_on(x, &Method::GET, "/events/") && status == StatusCode::NOT_FOUND {
+                return StatusCode::FORBIDDEN;
+            }
+            status
+        }),
+        caught_by: &["hidden-object-is-404-not-403"],
+    },
+    Fault {
+        name: "a missing programme answers 403",
+        how: Break::Status(|x, status| {
+            if !x.ven && x.is(Method::GET, "/programs/") && status == StatusCode::NOT_FOUND {
+                return StatusCode::FORBIDDEN;
+            }
+            status
+        }),
+        caught_by: &[
+            "event-delete-takes-its-reports",
+            "missing-object-is-404-problem",
+            "programme-delete-takes-its-children",
+        ],
+    },
+    // -- headers -------------------------------------------------------------
     Fault {
         name: "no ETag on reads",
         how: Break::Config(|c| VtnConfig {
@@ -420,119 +872,24 @@ const FAULTS: &[Fault] = &[
         caught_by: &["etag-and-conditional-read"],
     },
     Fault {
-        name: "timestamps are written with milliseconds",
-        how: Break::Body(|_, _, _, _, body| {
-            fn stretch(value: &mut serde_json::Value) {
-                match value {
-                    serde_json::Value::Object(map) => {
-                        for (key, v) in map.iter_mut() {
-                            if key == "createdDateTime" || key == "modificationDateTime" {
-                                if let Some(text) = v.as_str().and_then(|t| t.strip_suffix('Z')) {
-                                    *v = serde_json::json!(format!("{text}.000Z"));
-                                }
-                            } else {
-                                stretch(v);
-                            }
-                        }
-                    }
-                    serde_json::Value::Array(items) => items.iter_mut().for_each(stretch),
-                    _ => {}
-                }
-            }
-            stretch(body);
-        }),
-        caught_by: &["create-stamps-metadata", "datetime-form-is-enforced"],
-    },
-    Fault {
-        name: "a VEN sees a targeted object only when it names its target (3.1.0)",
-        how: Break::VenMustNameTargets,
-        // The two hiding checks read their targeted event as a VEN that names nothing, which is
-        // what 1.1.0 allows and this fault refuses — so they catch it too, for the right reason.
-        caught_by: &[
-            "granted-targets-are-visible",
-            "nested-targets-match-whole-lists",
-            "target-hiding-on-reads",
-        ],
-    },
-    Fault {
-        name: "?programName= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "programName")),
-        caught_by: &["program-name-lookup"],
-    },
-    // -- a parameter that is accepted and ignored ----------------------------
-    //
-    // D-045's shape, and the one the suite exists to make visible: nothing errors, and the caller
-    // believes it has filtered.
-    Fault {
-        name: "?eventID= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "eventID")),
-        caught_by: &["report-filters-by-event"],
-    },
-    Fault {
-        name: "?targets= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "targets")),
-        // In 1.1.0 the grant alone decides visibility, so dropping the filter is seen only where a
-        // filter should have *narrowed*: business logic's two spellings, and a VEN's probe.
-        // And the link walk, which isolates its own objects with `?targets=`.
-        caught_by: &[
-            "next-link-walks-the-collection",
-            "target-filter-cannot-probe",
-            "targets-accept-both-forms",
-        ],
-    },
-    Fault {
-        name: "?programID= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "programID")),
-        caught_by: &["filters-are-additive"],
-    },
-    Fault {
-        name: "?skip= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "skip")),
-        // The link walk too: its `next` targets advance by `skip`.
-        caught_by: &[
-            "next-link-walks-the-collection",
-            "pagination-is-complete-and-ordered",
-        ],
-    },
-    Fault {
-        name: "?active= is accepted and ignored",
-        how: Break::Request(|_, target, _| strip_param(target, "active")),
-        caught_by: &["active-excludes-transpired-events"],
-    },
-    Fault {
-        name: "a limit above the page size is refused",
-        how: Break::Request(|_, target, _| {
-            *target = target.replace("limit=500", "limit=-1");
-        }),
-        caught_by: &["large-limit-is-capped-not-refused"],
-    },
-    Fault {
         name: "no Link header is sent",
         how: Break::Header(|_, _, headers| {
-            headers.remove(axum::http::header::LINK);
+            headers.remove(header::LINK);
         }),
-        caught_by: &["next-link-walks-the-collection"],
+        caught_by: &[
+            "next-link-walks-the-collection",
+            "page-size-is-at-least-50",
+            "paging-survives-changes",
+        ],
     },
     Fault {
-        name: "the Content-Type of a request body is not read",
-        how: Break::Request(|_, _, headers| {
-            if headers.contains_key(axum::http::header::CONTENT_TYPE) {
-                headers.insert(
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/json"),
-                );
-            }
-        }),
-        caught_by: &["foreign-media-type-is-refused"],
-    },
-    // -- headers a VTN never set ---------------------------------------------
-    Fault {
-        name: "a rejected token is challenged without naming invalid_token",
+        name: "a rejected token is not named as the reason",
         how: Break::Header(|_, status, headers| {
             if status == StatusCode::UNAUTHORIZED {
-                headers.insert(
-                    axum::http::header::WWW_AUTHENTICATE,
-                    axum::http::HeaderValue::from_static("Bearer realm=\"openadr\""),
+                set(
+                    headers,
+                    header::WWW_AUTHENTICATE,
+                    "Bearer realm=\"openadr\"",
                 );
             }
         }),
@@ -540,339 +897,80 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a 401 carries no WWW-Authenticate",
-        how: Break::Header(|_, status, headers| {
-            if status == StatusCode::UNAUTHORIZED {
-                headers.remove("www-authenticate");
-            }
+        how: Break::Header(|_, _, headers| {
+            headers.remove(header::WWW_AUTHENTICATE);
         }),
         caught_by: &["invalid-token-is-named", "unauthorized-names-the-scheme"],
     },
     Fault {
         name: "a token response may be stored",
-        how: Break::Header(|path, _, headers| {
-            if path.ends_with("/auth/token") {
-                headers.remove(axum::http::header::CACHE_CONTROL);
+        how: Break::Header(|x, _, headers| {
+            if x.path.ends_with("/auth/token") {
+                headers.remove(header::CACHE_CONTROL);
             }
         }),
         caught_by: &["token-response-is-not-stored"],
     },
     Fault {
         name: "a read says nothing about caching",
-        how: Break::Header(|path, _, headers| {
-            if path.ends_with("/programs") {
-                headers.remove(axum::http::header::CACHE_CONTROL);
-                headers.remove(axum::http::header::VARY);
+        how: Break::Header(|x, _, headers| {
+            if x.path.ends_with("/programs") {
+                headers.remove(header::CACHE_CONTROL);
+                headers.remove(header::VARY);
             }
         }),
         caught_by: &["reads-declare-a-caching-policy"],
     },
     Fault {
-        name: "errors are plain JSON rather than problem+json",
+        name: "errors are application/json",
         how: Break::Header(|_, status, headers| {
-            if status.is_client_error() || status.is_server_error() {
-                headers.insert(
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/json"),
-                );
+            if status.is_client_error() {
+                set(headers, header::CONTENT_TYPE, "application/json");
             }
         }),
         caught_by: &["problem-uses-the-rfc-9457-media-type"],
     },
-    // -- statuses ------------------------------------------------------------
-    Fault {
-        name: "a missing programme answers 403",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::NOT_FOUND
-                && method == axum::http::Method::GET
-                && path.contains("/programs/")
-            {
-                return StatusCode::FORBIDDEN;
-            }
-            status
-        }),
-        // Three checks read a programme by id and expect a 404, so three notice. That is not a
-        // duplication to trim: `problem-uses-the-rfc-9457-media-type` is about the media type of an
-        // error and `programme-delete-leaves-no-orphan` about a cascade, and both need a 404 to
-        // *get* to what they are about.
-        caught_by: &[
-            "missing-object-is-404-problem",
-            "problem-uses-the-rfc-9457-media-type",
-            "programme-delete-leaves-no-orphan",
-        ],
-    },
-    Fault {
-        name: "a refused write to another client's VEN answers 403, confirming it exists",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::NOT_FOUND
-                && (method == axum::http::Method::PUT || method == axum::http::Method::DELETE)
-                && path.contains("/vens/")
-            {
-                return StatusCode::FORBIDDEN;
-            }
-            status
-        }),
-        caught_by: &["foreign-write-is-404-not-403"],
-    },
-    Fault {
-        name: "writes are authorized by role, not by owner",
-        how: Break::WritesRunAsBusinessLogic,
-        caught_by: &[
-            "foreign-write-is-404-not-403",
-            "ven-cannot-change-a-foreign-resource",
-            "ven-cannot-change-a-foreign-subscription",
-            "ven-cannot-change-a-foreign-ven",
-        ],
-    },
-    Fault {
-        name: "an object hidden by targeting answers 403, confirming it exists",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::NOT_FOUND
-                && method == axum::http::Method::GET
-                && path.contains("/events/")
-            {
-                return StatusCode::FORBIDDEN;
-            }
-            status
-        }),
-        caught_by: &[
-            "hidden-object-is-404-not-403",
-            "programme-delete-leaves-no-orphan",
-        ],
-    },
-    Fault {
-        name: "a duplicate programName is accepted",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::CONFLICT
-                && method == axum::http::Method::POST
-                && path.ends_with("/programs")
-            {
-                return StatusCode::CREATED;
-            }
-            status
-        }),
-        caught_by: &["program-name-is-unique"],
-    },
-    Fault {
-        name: "an event naming no programme is accepted",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::BAD_REQUEST
-                && method == axum::http::Method::POST
-                && path.ends_with("/events")
-            {
-                return StatusCode::CREATED;
-            }
-            status
-        }),
-        // These two: `malformed-body-is-400-problem` posts to `/programs`, so a break confined
-        // to `/events` leaves it alone; the conditions check is the other `/events` refusal.
-        caught_by: &[
-            "event-needs-a-programme",
-            "report-conditions-need-a-reading-type",
-        ],
-    },
-    Fault {
-        name: "a VTN that takes uploads does not serve the upload topic",
-        how: Break::Status(|method, path, status| {
-            if method == axum::http::Method::GET && path.ends_with("/topics/upload/report") {
-                return StatusCode::NOT_FOUND;
-            }
-            status
-        }),
-        caught_by: &["upload-topics-are-ven-only"],
-    },
-    Fault {
-        name: "GET /notifiers hides the WebSocket notifier the VTN serves",
-        how: Break::Body(|_, path, _, _, body| {
-            if path.ends_with("/notifiers")
-                && let Some(map) = body.as_object_mut()
-            {
-                map.insert("WEBSOCKET".into(), serde_json::json!(false));
-            }
-        }),
-        caught_by: &["websocket-mechanism-follows-notifiers"],
-    },
-    Fault {
-        name: "payloadLabel is dropped from event descriptors",
-        how: Break::Body(|_, path, _, _, body| {
-            if path.contains("/events") {
-                fn strip(value: &mut serde_json::Value) {
-                    match value {
-                        serde_json::Value::Object(map) => {
-                            map.remove("payloadLabel");
-                            map.values_mut().for_each(strip);
-                        }
-                        serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-                        _ => {}
-                    }
-                }
-                strip(body);
-            }
-        }),
-        caught_by: &["payload-labels-resolve"],
-    },
-    Fault {
-        name: "a VEN's topic request for another VEN is granted",
-        how: Break::Status(|method, path, status| {
-            if method == axum::http::Method::GET && path.contains("/notifiers/mqtt/topics/vens/") {
-                return StatusCode::OK;
-            }
-            status
-        }),
-        caught_by: &["mqtt-foreign-ven-topics-refused"],
-    },
     // -- bodies --------------------------------------------------------------
     Fault {
-        name: "GET /notifiers omits the WEBHOOK key",
-        how: Break::Body(|_, path, _, _, body| {
-            if path.ends_with("/notifiers")
-                && let Some(object) = body.as_object_mut()
-            {
-                object.remove("WEBHOOK");
+        name: "a problem carries no instance",
+        how: Break::Body(|_, status, body| {
+            if status.is_client_error() {
+                body["instance"] = Value::Null;
             }
         }),
-        caught_by: &["notifiers-webhook-key"],
+        caught_by: &["problem-carries-a-traceable-instance"],
     },
     Fault {
-        name: "the MQTT binding names no URIS",
-        how: Break::Body(|_, path, _, _, body| {
-            if path.ends_with("/notifiers")
-                && let Some(mqtt) = body.get_mut("MQTT").and_then(|m| m.as_object_mut())
-            {
-                mqtt.remove("URIS");
-            }
+        name: "timestamps carry milliseconds",
+        how: Break::Body(|_, _, body| {
+            rewrite(body, &|key, value| {
+                let text = value.as_str()?.strip_suffix('Z')?;
+                matches!(key, "createdDateTime" | "modificationDateTime")
+                    .then(|| json!(format!("{text}.000Z")))
+            })
         }),
-        caught_by: &["mqtt-binding-shape"],
+        caught_by: &[
+            "create-stamps-metadata",
+            "datetime-form-is-enforced",
+            "update-moves-modification-time",
+        ],
     },
     Fault {
         name: "a created object carries no objectType",
-        how: Break::Body(|method, path, status, _, body| {
-            if method == axum::http::Method::POST
-                && status == StatusCode::CREATED
-                && path.ends_with("/programs")
-                && let Some(object) = body.as_object_mut()
-            {
-                object.remove("objectType");
+        how: Break::Body(|x, _, body| {
+            if x.is(Method::POST, "/programs") {
+                body["objectType"] = Value::Null;
             }
         }),
         caught_by: &["create-stamps-metadata"],
     },
     Fault {
-        name: "PUT leaves modificationDateTime where it was",
-        how: Break::Body(|method, path, _, _, body| {
-            if method == axum::http::Method::PUT
-                && path.contains("/programs/")
-                && let Some(created) = body.get("createdDateTime").cloned()
-                && let Some(object) = body.as_object_mut()
-            {
-                object.insert("modificationDateTime".into(), created);
-            }
-        }),
-        caught_by: &["update-moves-modification-time"],
-    },
-    Fault {
-        name: "P9999Y is normalised into an ordinary 9999-year span",
-        how: Break::Body(|_, _, _, _, body| {
-            rewrite_strings(body, |s| {
-                if s == "P9999Y" {
-                    Some("P9999Y0M0DT0H0M0S".to_string())
-                } else {
-                    None
-                }
-            })
-        }),
-        caught_by: &["forever-duration-round-trips"],
-    },
-    Fault {
-        name: "the 0001-01-01 sentinel is resolved to an ordinary date on the way out",
-        how: Break::Body(|_, _, _, _, body| {
-            rewrite_strings(body, |s| {
-                s.starts_with("0001-01-01")
-                    .then(|| "2026-01-01T00:00:00Z".to_string())
-            })
-        }),
-        caught_by: &["now-sentinel-round-trips"],
-    },
-    Fault {
-        name: "a problem body carries no instance",
-        how: Break::Body(|_, _, status, _, body| {
-            if (status.is_client_error() || status.is_server_error())
-                && let Some(object) = body.as_object_mut()
-            {
-                object.remove("instance");
-            }
-        }),
-        caught_by: &["problem-carries-a-traceable-instance"],
-    },
-    // -- refusals that were not refusals -------------------------------------
-    Fault {
-        name: "an unauthenticated write is accepted",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::UNAUTHORIZED
-                && method == axum::http::Method::POST
-                && path.ends_with("/programs")
-            {
-                return StatusCode::CREATED;
-            }
-            status
-        }),
-        caught_by: &["unauthenticated-write-refused"],
-    },
-    Fault {
-        name: "a body missing a required field is accepted",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::BAD_REQUEST
-                && method == axum::http::Method::POST
-                && path.ends_with("/programs")
-            {
-                return StatusCode::CREATED;
-            }
-            status
-        }),
-        // Every 400 on a programme write, so the timestamp refusal goes with it.
-        caught_by: &["datetime-form-is-enforced", "malformed-body-is-400-problem"],
-    },
-    Fault {
-        name: "a report naming no event is accepted",
-        how: Break::Status(|method, path, status| {
-            if status == StatusCode::BAD_REQUEST
-                && method == axum::http::Method::POST
-                && path.ends_with("/reports")
-            {
-                return StatusCode::CREATED;
-            }
-            status
-        }),
-        caught_by: &["report-needs-an-event"],
-    },
-    Fault {
-        name: "a VEN obtains a collection-wide topic",
-        how: Break::Status(|method, path, status| {
-            if method == axum::http::Method::GET
-                && path.contains("/notifiers/mqtt/topics/")
-                && !path.contains("/topics/vens/")
-            {
-                return StatusCode::OK;
-            }
-            status
-        }),
-        // And the upload topic: business logic asks for it in that check, and is told.
-        caught_by: &[
-            "mqtt-collection-topics-are-business-logic-only",
-            "upload-topics-are-ven-only",
-        ],
-    },
-    // -- a VTN that believes what a client tells it ---------------------------
-    Fault {
         name: "a client-chosen id and createdDateTime are honoured",
-        how: Break::Body(|method, path, status, sent, body| {
-            if method == axum::http::Method::POST
-                && status == StatusCode::CREATED
-                && path.ends_with("/programs")
-                && let Some(object) = body.as_object_mut()
-            {
+        how: Break::Body(|x, status, body| {
+            if x.is(Method::POST, "/programs") && status == StatusCode::CREATED {
                 for field in ["id", "createdDateTime"] {
-                    if let Some(claimed) = sent.get(field) {
-                        object.insert(field.into(), claimed.clone());
+                    if let Some(claimed) = x.sent.get(field) {
+                        body[field] = claimed.clone();
                     }
                 }
             }
@@ -880,60 +978,64 @@ const FAULTS: &[Fault] = &[
         caught_by: &["create-ignores-client-metadata"],
     },
     Fault {
-        name: "a report is filed as whichever client the body claims",
-        how: Break::Body(|method, path, status, sent, body| {
-            if method == axum::http::Method::POST
-                && status == StatusCode::CREATED
-                && path.ends_with("/reports")
-                && let Some(claimed) = sent.get("clientID")
-                && let Some(object) = body.as_object_mut()
-            {
-                object.insert("clientID".into(), claimed.clone());
+        name: "PUT leaves modificationDateTime where it was",
+        how: Break::Body(|x, _, body| {
+            if x.is(Method::PUT, "/programs/") {
+                body["modificationDateTime"] = body["createdDateTime"].clone();
             }
         }),
-        caught_by: &["report-is-stamped-not-claimed"],
+        caught_by: &["update-moves-modification-time"],
     },
     Fault {
-        name: "a VEN's claim to targets or an identity is accepted",
-        how: Break::Status(|method, path, status| {
-            // 1.1.0 answers these with 403 `[CL API-02]`; a VTN that lets them through — whether
-            // it then honours or drops the field — is the break.
-            if *method == axum::http::Method::POST
-                && status == StatusCode::FORBIDDEN
-                && (path.ends_with("/vens") || path.ends_with("/resources"))
-            {
-                StatusCode::CREATED
-            } else {
-                status
+        name: "P9999Y is written out as an ordinary span",
+        how: Break::Body(|_, _, body| {
+            rewrite(body, &|_, value| {
+                (value == "P9999Y").then(|| json!("P9999Y0M0DT0H0M0S"))
+            })
+        }),
+        caught_by: &["forever-duration-round-trips"],
+    },
+    Fault {
+        name: "a 0001-01-01 start is resolved to a date",
+        how: Break::Body(|_, _, body| {
+            rewrite(body, &|_, value| {
+                (value == "0001-01-01T00:00:00Z").then(|| json!("2026-01-01T00:00:00Z"))
+            })
+        }),
+        caught_by: &["now-sentinel-round-trips"],
+    },
+    Fault {
+        name: "numbers are held as 32-bit floats",
+        how: Break::Body(|_, _, body| {
+            rewrite(body, &|_, value| {
+                let number = value.as_f64().filter(|n| n.fract() != 0.0)?;
+                Some(json!(number as f32 as f64))
+            })
+        }),
+        caught_by: &["prices-are-not-rounded"],
+    },
+    Fault {
+        name: "payloadLabel is dropped from descriptors",
+        how: Break::Body(|x, _, body| {
+            if x.path.contains("/events") {
+                rewrite(body, &|key, _| {
+                    (key == "payloadLabel").then_some(Value::Null)
+                });
             }
         }),
-        caught_by: &[
-            "ven-cannot-grant-a-resource-targets",
-            "ven-cannot-grant-itself-targets",
-            "ven-cannot-name-its-identity",
-        ],
-    },
-    // -- data that does not survive the round trip ---------------------------
-    Fault {
-        name: "prices are held as binary floats",
-        how: Break::Body(|_, _, _, _, body| {
-            // What an `f64` pipeline does to a tenth. The value is a settled amount.
-            rewrite_numbers(body, |n| (n == "0.1").then_some(0.100_000_000_000_000_03))
-        }),
-        caught_by: &["decimal-prices-are-exact"],
+        caught_by: &["payload-labels-resolve"],
     },
     Fault {
         name: "an event's interval ids are reassigned",
-        how: Break::Body(|method, path, status, _, body| {
-            if method == axum::http::Method::POST
-                && status == StatusCode::CREATED
-                && path.ends_with("/events")
-                && let Some(intervals) = body.get_mut("intervals").and_then(|i| i.as_array_mut())
-            {
-                for (n, interval) in intervals.iter_mut().enumerate() {
-                    if let Some(object) = interval.as_object_mut() {
-                        object.insert("id".into(), serde_json::json!(100 + n));
-                    }
+        how: Break::Body(|x, _, body| {
+            if x.is(Method::GET, "/events/") {
+                for (n, interval) in body["intervals"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    interval["id"] = json!(100 + n);
                 }
             }
         }),
@@ -941,577 +1043,450 @@ const FAULTS: &[Fault] = &[
     },
     Fault {
         name: "a report comes back without its resources",
-        how: Break::Body(|method, path, _, _, body| {
-            if method == axum::http::Method::GET
-                && path.contains("/reports/")
-                && let Some(object) = body.as_object_mut()
-            {
-                object.remove("resources");
+        how: Break::Body(|x, _, body| {
+            if x.is(Method::GET, "/reports/") {
+                body["resources"] = json!([]);
             }
         }),
         caught_by: &["report-round-trips"],
     },
     Fault {
-        name: "a VEN's own topic set omits DELETE",
-        how: Break::Body(|_, path, _, _, body| {
-            if path.contains("/notifiers/mqtt/topics/vens/")
-                && let Some(topics) = body.get_mut("topics").and_then(|t| t.as_object_mut())
-            {
-                topics.remove("DELETE");
+        name: "a report comes back without its clientID",
+        how: Break::Body(|x, _, body| {
+            if !x.ven && x.is(Method::GET, "/reports/") {
+                body["clientID"] = Value::Null;
             }
         }),
-        caught_by: &["mqtt-ven-scoped-topics"],
+        caught_by: &["report-is-stamped"],
     },
     Fault {
-        name: "an object with no targets is hidden as if it had some",
-        how: Break::Body(|method, path, _, _, body| {
-            if method == axum::http::Method::GET
-                && path.ends_with("/programs")
+        name: "an object without targets is shown to no VEN",
+        how: Break::Body(|x, _, body| {
+            if ven_on(x, &Method::GET, "/programs")
                 && let Some(items) = body.as_array_mut()
             {
-                items.retain(|p| {
-                    p["targets"]
-                        .as_array()
-                        .is_some_and(|targets| !targets.is_empty())
-                });
+                items.retain(|p| p["targets"].as_array().is_some_and(|t| !t.is_empty()));
             }
         }),
-        // Three, because every programme the suite creates is untargeted: the two checks that walk
-        // the collection lose their own objects along with everybody's.
-        caught_by: &[
-            "pagination-is-complete-and-ordered",
-            "program-name-lookup",
-            "untargeted-objects-are-visible",
-        ],
+        caught_by: &["untargeted-objects-are-visible"],
     },
     Fault {
-        name: "a resource reports a venID that is not its own",
-        how: Break::Body(|method, path, _, _, body| {
-            if method == axum::http::Method::GET
-                && path.ends_with("/resources")
+        name: "a VEN sees a targeted event only if it names the target (3.1.0)",
+        how: Break::Body(|x, _, body| {
+            if ven_on(x, &Method::GET, "/events")
                 && let Some(items) = body.as_array_mut()
             {
-                for item in items {
-                    if let Some(object) = item.as_object_mut() {
-                        object.insert("venID".into(), serde_json::json!("not-this-vens"));
-                    }
-                }
+                let targeted = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty());
+                items.retain(|e| !targeted(&e["targets"]) && !targeted(&e["nestedTargets"]));
             }
         }),
-        caught_by: &["ven-reads-only-its-own-resources"],
-    },
-    // -- the one that is a role, not a rule ----------------------------------
-    Fault {
-        name: "every credential is read as business logic",
-        how: Break::EveryCredentialIsBusinessLogic,
-        // The thirteen D-121 actually cost, the write-side ones, and — since 1.1.0 refuses a VEN's
-        // `targets` and identity by *role* rather than making them unrepresentable `[CL API-02]` —
-        // the three self-grant checks and the two that read through a VEN's grant. Not
-        // `ven-reads-only-its-own-resources`, which establishes ownership by asking which VENs the
-        // caller owns — a question this fault also answers wrongly, so the check compares one wrong
-        // answer with another and agrees with itself.
         caught_by: &[
-            "foreign-write-is-404-not-403",
-            "hidden-object-is-404-not-403",
-            // A made-up token becomes business logic's, so it is never rejected.
-            "invalid-token-is-named",
-            "mqtt-collection-topics-are-business-logic-only",
-            "mqtt-foreign-ven-topics-refused",
+            "granted-targets-are-visible",
             "nested-targets-match-whole-lists",
-            "report-filters-by-event",
-            "report-is-stamped-not-claimed",
-            "report-needs-an-event",
-            "report-round-trips",
-            "target-filter-cannot-probe",
             "target-hiding-on-reads",
-            "ungranted-targets-are-invisible",
-            // A VEN read as business logic is refused its upload topic.
-            "upload-topics-are-ven-only",
-            "ven-cannot-change-a-foreign-resource",
-            "ven-cannot-change-a-foreign-subscription",
-            "ven-cannot-change-a-foreign-ven",
-            "ven-cannot-grant-a-resource-targets",
-            "ven-cannot-grant-itself-targets",
-            "ven-cannot-name-its-identity",
-            "ven-cannot-write-programmes",
-            "ven-reads-only-its-own-reports",
-            "ven-reads-only-its-own-subscriptions",
-            "ven-reads-only-its-own-vens",
         ],
     },
 ];
 
-/// Drop every occurrence of a query parameter, keeping the rest of the target intact.
-fn strip_param(target: &mut String, name: &str) {
+/// Drop the query parameters `keep` says no to. It is given each name and the filters kept so far.
+fn keep_params(target: &mut String, keep: fn(&str, &[&str]) -> bool) {
     let Some((path, query)) = target.split_once('?') else {
         return;
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or(pair);
-            key != name
-        })
-        .collect();
-    *target = if kept.is_empty() {
-        path.to_string()
-    } else {
-        format!("{path}?{}", kept.join("&"))
+    let (mut kept, mut filters) = (Vec::new(), Vec::new());
+    for pair in query.split('&') {
+        let name = pair.split('=').next().unwrap_or(pair);
+        if keep(name, &filters) {
+            kept.push(pair);
+            if matches!(name, "programID" | "targets") {
+                filters.push(name);
+            }
+        }
+    }
+    *target = match kept.is_empty() {
+        true => path.to_string(),
+        false => format!("{path}?{}", kept.join("&")),
     };
 }
 
-/// Apply `f` to every number anywhere in a JSON value, replacing it where `f` answers.
-///
-/// The number is offered as the text `serde_json` would print, because that is what a check about
-/// exactness compares: `0.1` and `0.1000000000000000055511151231257827` are the same `f64` and a
-/// different answer.
-fn rewrite_numbers(value: &mut serde_json::Value, f: fn(&str) -> Option<f64>) {
+/// Replace every member and element `f` answers for. An element has the empty name.
+fn rewrite(value: &mut Value, f: &impl Fn(&str, &Value) -> Option<Value>) {
+    let visit = |key: &str, value: &mut Value| match f(key, value) {
+        Some(replacement) => *value = replacement,
+        None => rewrite(value, f),
+    };
     match value {
-        serde_json::Value::Number(n) => {
-            if let Some(replacement) = f(&n.to_string())
-                && let Some(number) = serde_json::Number::from_f64(replacement)
-            {
-                *value = serde_json::Value::Number(number);
-            }
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(|i| rewrite_numbers(i, f)),
-        serde_json::Value::Object(fields) => {
-            fields.values_mut().for_each(|v| rewrite_numbers(v, f))
-        }
+        Value::Array(items) => items.iter_mut().for_each(|v| visit("", v)),
+        Value::Object(members) => members.iter_mut().for_each(|(k, v)| visit(k, v)),
         _ => {}
     }
 }
 
-/// Apply `f` to every string anywhere in a JSON value, replacing it where `f` answers.
-fn rewrite_strings(value: &mut serde_json::Value, f: fn(&str) -> Option<String>) {
-    match value {
-        serde_json::Value::String(s) => {
-            if let Some(replacement) = f(s) {
-                *s = replacement;
-            }
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(|i| rewrite_strings(i, f)),
-        serde_json::Value::Object(fields) => {
-            fields.values_mut().for_each(|v| rewrite_strings(v, f))
-        }
-        _ => {}
-    }
+/// A proxy in front of a right VTN that makes it wrong in one way.
+struct Proxy {
+    base: String,
+    state: Arc<Mutex<State>>,
 }
 
-/// Run the whole suite against a VTN broken one way, and return the ids that failed.
-async fn failures_from(fault: &'static Fault) -> Vec<String> {
-    let base = match fault.how {
-        Break::Config(configure) => start(configure).await,
-        _ => {
-            let upstream = start(|c| c).await;
-            behind_a_fault(&upstream, fault).await
-        }
-    };
-    let report = Runner::new(full_target(&base)).unwrap().run().await;
-    let mut failed: Vec<String> = report.failures().map(|f| f.check.id.to_string()).collect();
-    failed.sort();
-    failed
+#[derive(Default)]
+struct State {
+    /// The body of every object a `POST` created, by path.
+    created: BTreeMap<String, Value>,
+    /// The paths of every `PUT` and `DELETE`.
+    written: Vec<String>,
+    deleted: BTreeSet<String>,
+    /// Children whose parent was deleted, for [`Break::KeepsOrphans`].
+    orphans: BTreeMap<String, Value>,
+    /// Every object's place in [`Break::NewestFirst`]: when it was last written.
+    changed: BTreeMap<String, usize>,
 }
 
-/// A proxy in front of the VTN that applies one fault to everything passing through it.
-///
-/// The VTN itself is untouched. That is the point: a defect a *configuration* can produce is a
-/// defect this implementation happens to have a switch for, and the checks worth measuring are the
-/// ones about behaviour nobody would ever offer a switch for.
-async fn behind_a_fault(upstream: &str, fault: &'static Fault) -> String {
+async fn behind(upstream: &str, how: &'static Break) -> Proxy {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let root = upstream.trim_end_matches("/openadr3/1.1.0").to_string();
-
-    // One fault needs something no `fn` pointer can carry: a token the proxy substitutes for
-    // whatever the caller presented.
-    let business_logic = match fault.how {
-        Break::EveryCredentialIsBusinessLogic | Break::WritesRunAsBusinessLogic => Some(
-            business_logic_token(upstream)
-                .await
-                .expect("the fixture VTN issues its own tokens"),
-        ),
-        _ => None,
-    };
-
-    let app = axum::Router::new().fallback(axum::routing::any(
-        move |request: axum::extract::Request| {
-            let root = root.clone();
-            let business_logic = business_logic.clone();
-            async move { relay(&root, request, fault, business_logic.as_deref()).await }
-        },
-    ));
+    let base = format!("http://{}{BASE_PATH}", listener.local_addr().unwrap());
+    let state: Arc<Mutex<State>> = Arc::default();
+    let shared = state.clone();
+    let root = upstream.trim_end_matches(BASE_PATH).to_string();
+    let business_logic = token(upstream, BL_CLIENT).await;
+    let http = reqwest::Client::new();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let (root, token, http) = (root.clone(), business_logic.clone(), http.clone());
+        let state = shared.clone();
+        async move { relay(&http, &root, &token, how, &state, request).await }
+    });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}/openadr3/1.1.0")
+    Proxy { base, state }
 }
 
-/// Whether the request carries a business-logic token, read from the fixture VTN's own JWT.
-fn is_business_logic(headers: &axum::http::HeaderMap) -> bool {
-    use base64::Engine as _;
-    let Some(token) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    token
-        .split('.')
-        .nth(1)
-        .and_then(|claims| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(claims)
-                .ok()
-        })
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|claims| {
-            claims["scope"]
-                .as_str()
-                .map(|s| s.split(' ').any(|s| s == "read_all"))
-        })
-        .unwrap_or(false)
-}
-
-/// A real business-logic access token from the VTN's own grant.
-async fn business_logic_token(base: &str) -> Option<String> {
-    let response = reqwest::Client::new()
-        .post(format!("{base}/auth/token"))
-        .form(&[
-            ("grant_type", "client_credentials"),
-            ("client_id", BL_CLIENT),
-            ("client_secret", BL),
-        ])
+async fn token(base: &str, client: &str) -> String {
+    let form = [
+        ("grant_type", "client_credentials"),
+        ("client_id", client),
+        ("client_secret", SECRET),
+    ];
+    let request = reqwest::Client::new().post(format!("{base}/auth/token"));
+    let body: Value = request
+        .form(&form)
         .send()
         .await
-        .ok()?;
-    let body: serde_json::Value = response.json().await.ok()?;
-    body["access_token"].as_str().map(str::to_string)
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["access_token"].as_str().unwrap().to_string()
 }
 
-/// Forward a request upstream, applying the fault on the way in and on the way out.
+/// Whether the request carries a VEN's token, by the claims of the fixture's own JWT.
+fn is_ven(headers: &axum::http::HeaderMap) -> bool {
+    use base64::Engine as _;
+    let claims = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok()?.split('.').nth(1).map(str::to_string))
+        .and_then(|c| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(c)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    claims.is_some_and(|c| {
+        let scope = c["scope"].as_str().unwrap_or_default();
+        !scope.split(' ').any(|s| s == "read_all")
+    })
+}
+
 async fn relay(
-    upstream: &str,
+    http: &reqwest::Client,
+    root: &str,
+    business_logic: &str,
+    how: &'static Break,
+    state: &Mutex<State>,
     request: axum::extract::Request,
-    fault: &'static Fault,
-    business_logic: Option<&str>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, usize::MAX)
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let object = parts.uri.path().trim_start_matches(BASE_PATH);
+    let object = object.trim_start_matches('/').to_string();
+    let exists = {
+        let state = state.lock().unwrap();
+        state.created.contains_key(&object) && !state.deleted.contains(&object)
+    };
+    let exchange = Exchange {
+        exists,
+        method: parts.method.clone(),
+        path: parts.uri.path().to_string(),
+        ven: is_ven(&parts.headers),
+        sent: serde_json::from_slice(&bytes).unwrap_or_default(),
+    };
+    let mut target = parts.uri.path_and_query().unwrap().to_string();
+    let mut headers = parts.headers;
+    let here = headers.remove(header::HOST).unwrap();
+    headers.remove(header::CONTENT_LENGTH);
+    let bearer = format!("Bearer {business_logic}").parse().unwrap();
+    match how {
+        Break::Request(apply) => apply(&mut target, &mut headers),
+        Break::AsBusinessLogic(which) if which(&exchange) => {
+            headers.insert(header::AUTHORIZATION, bearer);
+        }
+        Break::NewestFirst if is_read(&exchange) && object == "events" => {
+            return newest_first(http, root, &target, headers, state).await;
+        }
+        _ => {}
+    }
+
+    let response = http
+        .request(exchange.method.clone(), format!("{root}{target}"))
+        .headers(headers)
+        .body(bytes)
+        .send()
         .await
-        .unwrap_or_default();
-    let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-
-    let mut target = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".into());
-    let mut headers = parts.headers.clone();
-    if let Break::Request(apply) = fault.how {
-        apply(parts.uri.path(), &mut target, &mut headers);
-    }
-    // A credential that is presented at all becomes the business-logic one. A request with none
-    // stays anonymous, so "an unauthenticated write is refused" still means what it says.
-    let swap = match fault.how {
-        Break::EveryCredentialIsBusinessLogic => true,
-        Break::WritesRunAsBusinessLogic => {
-            parts.method == axum::http::Method::PUT || parts.method == axum::http::Method::DELETE
-        }
-        _ => false,
-    };
-    if let (true, Some(token)) = (swap, business_logic)
-        && headers.contains_key(axum::http::header::AUTHORIZATION)
-        && let Ok(value) = axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
-    {
-        headers.insert(axum::http::header::AUTHORIZATION, value);
-    }
-
-    let client = reqwest::Client::new();
-    let mut outbound = client
-        .request(parts.method.clone(), format!("{upstream}{target}"))
-        .body(bytes);
-    for (name, value) in headers.iter() {
-        if name != axum::http::header::HOST {
-            outbound = outbound.header(name, value);
-        }
-    }
-    let Ok(response) = outbound.send().await else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-
-    let path = parts.uri.path();
+        .unwrap();
     let mut status = response.status();
     let mut headers = response.headers().clone();
-    let mut body = response.bytes().await.unwrap_or_default().to_vec();
-
-    if let Break::Status(apply) = fault.how {
-        status = apply(&parts.method, path, status);
-    }
-    if let Break::Header(apply) = fault.how {
-        apply(path, status, &mut headers);
-    }
-    if let Break::Body(apply) = fault.how
-        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body)
-    {
-        apply(&parts.method, path, status, &sent, &mut json);
-        body = serde_json::to_vec(&json).unwrap_or(body);
-    }
-    if matches!(fault.how, Break::VenMustNameTargets)
-        && parts.method == axum::http::Method::GET
-        && (path.ends_with("/events") || path.ends_with("/programs"))
-        && !target.contains("targets=")
-        && !is_business_logic(&parts.headers)
-        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body)
-        && let Some(items) = json.as_array_mut()
-    {
-        let carries = |v: &serde_json::Value| v.as_array().is_some_and(|a| !a.is_empty());
-        items.retain(|o| !carries(&o["targets"]) && !carries(&o["nestedTargets"]));
-        body = serde_json::to_vec(&json).unwrap_or(body);
+    let mut body = response.bytes().await.unwrap().to_vec();
+    let mut json: Option<Value> = serde_json::from_slice(&body).ok();
+    if exchange.path.ends_with("/auth/server") {
+        // Tokens come from the VTN under test, which is this one.
+        let url = format!("http://{}{BASE_PATH}/auth/token", here.to_str().unwrap());
+        json = Some(json!({ "tokenURL": url }));
     }
 
-    // Whatever the length and encoding were, the body is being re-sent as one plain chunk.
-    headers.remove(axum::http::header::CONTENT_LENGTH);
-    headers.remove(axum::http::header::TRANSFER_ENCODING);
-    headers.remove(axum::http::header::CONTENT_ENCODING);
+    {
+        let mut state = state.lock().unwrap();
+        let place = state.changed.len() + state.written.len();
+        match exchange.method {
+            Method::POST if status == StatusCode::CREATED => {
+                let made = json.clone().unwrap();
+                let id = made["id"].as_str().unwrap().to_string();
+                state.changed.insert(id.clone(), place);
+                state.created.insert(format!("{object}/{id}"), made);
+            }
+            Method::PUT | Method::DELETE => {
+                state.written.push(object.clone());
+                if exchange.method == Method::DELETE && status.is_success() {
+                    state.deleted.insert(object.clone());
+                }
+                let id = object.rsplit('/').next().unwrap().to_string();
+                state.changed.insert(id, place);
+            }
+            _ => {}
+        }
+        if matches!(how, Break::KeepsOrphans) {
+            if exchange.method == Method::DELETE && status.is_success() {
+                state.keep_orphans(&object);
+            }
+            // What the VTN really deleted is still there as far as anybody can tell.
+            if status == StatusCode::NOT_FOUND
+                && let Some(orphan) = state.orphans.get(&object).cloned()
+            {
+                status = StatusCode::OK;
+                json = Some(orphan);
+                if exchange.method == Method::DELETE {
+                    state.orphans.remove(&object);
+                }
+            }
+        }
+    }
+
+    match how {
+        Break::Status(apply) => status = apply(&exchange, status),
+        Break::Header(apply) => apply(&exchange, status, &mut headers),
+        // An object or a list: `body["x"] = …` on anything else panics.
+        Break::Body(apply) => {
+            if let Some(json) = json.as_mut().filter(|j| j.is_object() || j.is_array()) {
+                apply(&exchange, status, json);
+            }
+        }
+        _ => {}
+    }
+    if let Some(json) = json {
+        body = serde_json::to_vec(&json).unwrap();
+    }
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::TRANSFER_ENCODING);
     (status, headers, body).into_response()
 }
 
-/// How many checks must be demonstrably able to fail.
-///
-/// A ratchet, like `trace`'s. It is not every check and will not be: a few checks describe behaviour that
-/// cannot be simulated from outside the VTN — a VEN reading another VEN's reports needs the *server*
-/// to be wrong, and a proxy cannot invent data it was never sent. Those are named in
-/// `UNFALSIFIABLE_FROM_OUTSIDE` with the reason, so the gap is a list somebody decided rather than
-/// a number nobody noticed.
-const MIN_FALSIFIABLE: usize = 61;
-
-/// Checks no proxy in front of the VTN can make fail, and why.
-///
-/// Written out rather than left as the difference between two numbers: a gap somebody decided is a
-/// gap somebody can argue with, and a gap nobody wrote down is one nobody revisits.
-const UNFALSIFIABLE_FROM_OUTSIDE: &[(&str, &str)] = &[(
-    "auth-server-unauthenticated",
-    "the suite discovers the token endpoint through GET /auth/server, so a fault that breaks it \
-     breaks the run rather than the check. Reaching it needs a VTN wrong in that one way, not a \
-     proxy in front of a right one",
-)];
-
-#[tokio::test]
-async fn every_break_is_caught_by_exactly_the_checks_that_name_it() {
-    // A suite that passes everything is indistinguishable from a suite that checks nothing, so the
-    // suite is run against VTNs that are deliberately wrong and told which checks must notice
-    // `[D-072]`. Exactly which: a check that fires on a defect it is not about is a check whose
-    // failure does not mean what its title says, and that is the half nobody looks for.
-    // The faults are independent — each gets its own VTN on its own port — so they run together.
-    // Walking them one at a time is twenty-odd full suite runs and a minute and a half, which is
-    // the sort of number that ends with somebody adding `#[ignore]`.
-    // Bounded rather than all at once: every fault is a VTN, a proxy and a full suite walk, and
-    // two dozen of those competing for one runtime is slower than a queue of them.
-    let runs: Vec<(&Fault, Vec<String>)> = futures_util::stream::iter(
-        FAULTS
+impl State {
+    /// Remember every object below `parent`, at any depth.
+    fn keep_orphans(&mut self, parent: &str) {
+        let id = parent.rsplit('/').next().unwrap();
+        let children: Vec<(String, Value)> = self
+            .created
             .iter()
-            .map(|fault| async move { (fault, failures_from(fault).await) }),
-    )
-    .buffer_unordered(6)
-    .collect()
-    .await;
+            .filter(|(_, o)| ["programID", "eventID", "venID"].iter().any(|k| o[k] == id))
+            .map(|(path, o)| (path.clone(), o.clone()))
+            .collect();
+        for (path, object) in children {
+            self.keep_orphans(&path);
+            self.orphans.insert(path, object);
+        }
+    }
+}
 
-    let mut observed: std::collections::BTreeSet<String> = Default::default();
-    // Everything is asserted at the end. One run then reports every correction the table needs,
-    // rather than one per edit against a suite that takes a while to walk.
-    let mut wrong: Vec<String> = Vec::new();
+/// A page of a collection sorted by when each object was last written, latest first, linked by
+/// `skip`. In that order any write moves objects between the pages a client has yet to read.
+async fn newest_first(
+    http: &reqwest::Client,
+    root: &str,
+    target: &str,
+    mut headers: axum::http::HeaderMap,
+    state: &Mutex<State>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
 
-    for (fault, failed) in runs {
-        let mut expected: Vec<String> = fault.caught_by.iter().map(|s| s.to_string()).collect();
-        expected.sort();
+    headers.remove(header::IF_NONE_MATCH);
+    let mut url: url::Url = format!("{root}{target}").parse().unwrap();
+    let (mut skip, mut limit, mut rest) = (0, 50, Vec::new());
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "skip" => skip = value.parse::<usize>().unwrap(),
+            "limit" => limit = value.parse::<usize>().unwrap().min(50),
+            _ => rest.push((key.into_owned(), value.into_owned())),
+        }
+    }
+    let mut all: Vec<Value> = Vec::new();
+    loop {
+        let mut page = url.clone();
+        page.query_pairs_mut()
+            .clear()
+            .extend_pairs(&rest)
+            .append_pair("skip", &all.len().to_string());
+        let request = http.get(page).headers(headers.clone());
+        let items: Vec<Value> = request.send().await.unwrap().json().await.unwrap();
+        if items.is_empty() {
+            break;
+        }
+        all.extend(items);
+    }
+    {
+        let state = state.lock().unwrap();
+        let place = |o: &Value| state.changed.get(o["id"].as_str().unwrap()).copied();
+        all.sort_by_key(|o| std::cmp::Reverse(place(o)));
+    }
+    let mut headers = axum::http::HeaderMap::new();
+    if skip + limit < all.len() {
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(&rest)
+            .append_pair("skip", &(skip + limit).to_string())
+            .append_pair("limit", &limit.to_string());
+        let link = format!("<{}?{}>; rel=\"next\"", url.path(), url.query().unwrap());
+        headers.insert(header::LINK, link.parse().unwrap());
+    }
+    // The other headers a read of this VTN carries.
+    set(&mut headers, header::ETAG, "\"newest-first\"");
+    set(&mut headers, header::CACHE_CONTROL, "private, no-cache");
+    let page: Vec<Value> = all.into_iter().skip(skip).take(limit).collect();
+    (headers, axum::Json(page)).into_response()
+}
+
+/// Run the suite against a VTN with one fault. The ids that failed, and what the run wrote to
+/// without having created it.
+async fn caught(fault: &'static Fault) -> (BTreeSet<&'static str>, Vec<String>) {
+    let upstream = match &fault.how {
+        Break::Config(configure) => start(configure, Some(real_webhooks()), true).await,
+        Break::Webhooks(notifier) => start(|c| c, notifier.map(|make| make()), true).await,
+        _ => vtn().await,
+    };
+    let proxy = behind(&upstream, &fault.how).await;
+    let report = run(target(&proxy.base)).await;
+    let state = proxy.state.lock().unwrap();
+    let strays = state
+        .written
+        .iter()
+        .filter(|path| !state.created.contains_key(*path))
+        // The ids no VTN ever gave out: the suite asks for them by name.
+        .filter(|path| !path.contains("client-chosen-id"))
+        .cloned()
+        .collect();
+    (failed(&report), strays)
+}
+
+#[tokio::test]
+async fn every_fault_is_caught_by_exactly_the_checks_that_name_it() {
+    let runs: Vec<_> = futures_util::stream::iter(FAULTS)
+        .map(|fault| async move { (fault, caught(fault).await) })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+
+    // Collected rather than asserted one by one, so that one run says everything the table needs.
+    let mut wrong = String::new();
+    let mut by_behaviour = BTreeSet::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (fault, (failed, strays)) in runs {
+        assert!(
+            strays.is_empty(),
+            "{}: the run wrote to {strays:?}, which it did not create",
+            fault.name
+        );
+        let expected: BTreeSet<&str> = fault.caught_by.iter().copied().collect();
         if failed != expected {
-            wrong.push(format!(
-                "\n  break: {}\n    caught by: {failed:?}\n    expected:  {expected:?}",
-                fault.name
-            ));
+            wrong += &format!("\n  {}\n    caught by {failed:?}", fault.name);
         }
-        observed.extend(failed);
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} break(s) are not caught by exactly the checks that name them:{}",
-        wrong.len(),
-        wrong.join("")
-    );
-
-    let unproven: Vec<&str> = checks()
-        .iter()
-        .map(|c| c.id)
-        .filter(|id| !observed.contains(*id))
-        .collect();
-    println!(
-        "{} of {} checks have been observed failing against a deliberately broken VTN.\n\
-         Never seen failing: {unproven:?}",
-        observed.len(),
-        checks().len()
-    );
-    for (id, _) in UNFALSIFIABLE_FROM_OUTSIDE {
-        assert!(
-            !observed.contains(*id),
-            "{id} is listed as unfalsifiable from outside and a fault caught it; drop the entry"
-        );
-        assert!(
-            checks().iter().any(|c| c.id == *id),
-            "{id} is listed as unfalsifiable and is not a check"
-        );
-    }
-    assert!(
-        observed.len() >= MIN_FALSIFIABLE,
-        "{} checks are demonstrably able to fail, and the floor is {MIN_FALSIFIABLE}. A check \
-         that has never been seen failing is a check nobody has shown to be a check: add a fault \
-         to FAULTS rather than lowering the floor.",
-        observed.len()
-    );
-}
-
-#[tokio::test]
-async fn every_check_is_reachable_and_ordered() {
-    // `run_one` dispatches by id, so a check listed and never implemented would report "listed but
-    // not implemented" rather than failing to compile. This is what closes that gap.
-    let base = start(|c| c).await;
-    let report = Runner::new(full_target(&base)).unwrap().run().await;
-
-    assert_eq!(
-        report.findings.len(),
-        checks().len(),
-        "the report has a different number of findings than there are checks"
-    );
-    for (finding, check) in report.findings.iter().zip(checks()) {
-        assert_eq!(
-            finding.check.id, check.id,
-            "the report is not in the order the checks are listed"
-        );
-        if let Outcome::Skipped(reason) = &finding.outcome {
-            assert!(
-                !reason.contains("not implemented"),
-                "{} is listed but has no implementation",
-                check.id
-            );
+        if fault.how.is_behaviour() {
+            by_behaviour.extend(failed.iter().copied());
         }
+        seen.extend(failed);
     }
-}
+    assert!(wrong.is_empty(), "the table disagrees:{wrong}");
 
-#[tokio::test]
-async fn a_conformance_run_is_reportable_as_json() {
-    // The output a published interoperability matrix is built from.
-    let base = start(|c| c).await;
-    let report = Runner::new(full_target(&base)).unwrap().run().await;
-    let json = report.to_json();
+    let mut never: BTreeSet<&str> = checks().iter().map(|c| c.id).collect();
+    never.retain(|id| !seen.contains(id));
+    // Has a test of its own below.
+    assert!(never.remove("auth-server-unauthenticated"));
+    assert!(never.is_empty(), "never seen failing: {never:?}");
 
-    assert_eq!(json["conformant"], true);
-    assert_eq!(
-        json["findings"].as_array().unwrap().len(),
-        checks().len(),
-        "the JSON dropped findings"
+    // What the page says is proven is what was proven.
+    let page = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/site/content/docs/conformance.md"
     );
-    for finding in json["findings"].as_array().unwrap() {
-        assert!(finding["id"].is_string());
-        assert!(finding["clause"].is_string());
-        assert!(matches!(
-            finding["outcome"].as_str(),
-            Some("passed" | "failed" | "skipped")
-        ));
+    // The published crate has the tests and not the site.
+    let Ok(page) = std::fs::read_to_string(page) else {
+        return;
+    };
+    let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+    let behaviour = FAULTS.iter().filter(|f| f.how.is_behaviour()).count();
+    for claim in [
+        format!("{} broken VTNs", FAULTS.len()),
+        format!("**{behaviour} faults of behaviour**"),
+        format!("**{} faults of answers**", FAULTS.len() - behaviour),
+        format!(
+            "{} of the {} checks have been seen failing on such a VTN",
+            by_behaviour.len(),
+            checks().len()
+        ),
+        format!(
+            "The other {} have been seen failing only this way",
+            checks().len() - by_behaviour.len()
+        ),
+    ] {
+        assert!(
+            page.contains(&claim),
+            "conformance.md does not say: {claim}"
+        );
     }
 }
 
+/// On its own, because every other check needs a token and finds the token endpoint through this
+/// very answer.
 #[tokio::test]
-async fn a_vtn_with_no_broker_skips_the_mqtt_checks_rather_than_failing_them() {
-    // MQTT is optional: "A VTN **MAY** support notifications via MQTT". Reporting its absence as
-    // non-conformance would make the suite unusable against most of the field, and would be wrong.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}/openadr3/1.1.0");
-    let vtn = Vtn::builder()
-        .storage(MemoryStorage::shared())
-        .authenticator(Arc::new(
-            InternalAuth::builder(format!("{base}/auth/token"))
-                .client(BL_CLIENT, BL, Scopes::new(Scope::BUSINESS_LOGIC))
-                .unwrap()
-                .client(VEN_CLIENT, VEN, Scopes::new(Scope::VEN))
-                .unwrap()
-                .build(),
-        ))
-        .notifier(Notifiers::new().with(RecordingNotifier::shared()).shared())
-        .config(VtnConfig {
-            base_path: "/openadr3/1.1.0".into(),
-            ..Default::default()
-        })
-        .build();
-    let router = vtn.router();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+async fn a_vtn_that_names_no_token_url_is_caught() {
+    static NO_TOKEN_URL: Break = Break::Body(|x, _, body| {
+        if x.path.ends_with("/auth/server") {
+            body["tokenURL"] = json!("");
+        }
     });
-
-    let report = Runner::new(full_target(&base)).unwrap().run().await;
-    assert!(report.is_conformant(), "{report}");
-
-    let mqtt: Vec<&openadr::conformance::Finding> = report
-        .findings
-        .iter()
-        .filter(|f| f.check.id.starts_with("mqtt-"))
-        .collect();
-    assert!(!mqtt.is_empty());
-    for finding in mqtt {
-        assert!(
-            finding.outcome.is_skipped(),
-            "{} was not skipped on a VTN with no broker: {:?}",
-            finding.check.id,
-            finding.outcome
-        );
-    }
-    assert!(
-        report
-            .to_string()
-            .contains("offers no MQTT notifier binding")
+    let proxy = behind(&vtn().await, &NO_TOKEN_URL).await;
+    let report = run(Target::new(&proxy.base)).await;
+    assert_eq!(
+        failed(&report),
+        BTreeSet::from(["auth-server-unauthenticated"]),
+        "{report}"
     );
-}
-
-#[test]
-fn cli_distinguishes_setup_errors_and_honors_the_last_ven_credential() {
-    let cases: &[(&[&str], &str)] = &[
-        (&[], "no VTN"),
-        (
-            &[
-                "--url",
-                "http://localhost",
-                "--ven-token",
-                "dummy",
-                "--ven-client",
-                "malformed",
-            ],
-            "--ven-client takes id:secret",
-        ),
-        (
-            &[
-                "--url",
-                "http://localhost",
-                "--ven-client",
-                "malformed",
-                "--ven-token",
-                "dummy",
-            ],
-            "also needs --ven-client-id",
-        ),
-    ];
-    for (args, diagnostic) in cases {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_openadr"))
-            .env_clear()
-            .arg("conformance")
-            .args(*args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains(diagnostic), "{args:?}: {error}");
-    }
 }

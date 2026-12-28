@@ -15,7 +15,7 @@
           font-size="34" font-weight="650" fill="#e7e9ee">openadr</text>
   </g>
   <text x="96" y="300" font-family="ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial"
-        font-size="62" font-weight="680" fill="#e7e9ee" letter-spacing="-1.5">OpenADR 3.1 in Rust</text>
+        font-size="62" font-weight="680" fill="#e7e9ee" letter-spacing="-1.5">OpenADR 3 in Rust</text>
   <text x="96" y="368" font-family="ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial"
         font-size="30" fill="#a2a9b8">Wire model · domain core · VTN server · typed client</text>
   <text x="96" y="414" font-family="ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial"

@@ -1,11 +1,15 @@
-//! Ageing reports out.
+//! Ageing out what grows without bound: reports, and notifications that were given up on.
 //!
 //! `report` is the only object OpenADR grows without bound. Every other one is created by business
 //! logic and deleted by it; a report arrives from a *fleet*, on a schedule the VTN itself asked for,
 //! and nothing in the protocol ever removes one — a thousand resources on a quarter-hourly
 //! descriptor is about thirty-five million rows a year.
 //!
-//! Three properties, each of which the storage conformance suite states as a behaviour every
+//! An abandoned notification is kept so an operator can see it, fix the endpoint and revive it. That
+//! is a matter of days: after [`RetentionConfig::dead_letters`] it is deleted, because a revived
+//! notification about last quarter is worse than none.
+//!
+//! For reports, three properties, each of which the storage conformance suite states as a behaviour every
 //! backend has to have:
 //!
 //! * **Off by default.** Reports are settlement data, so deleting them is a decision an operator
@@ -25,13 +29,16 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use crate::core::Clock;
-use crate::vtn::store::SharedStorage;
+use crate::model::Timestamp;
+use crate::vtn::store::{SharedStorage, StorageError};
 
-/// How reports are aged out.
+/// What is aged out, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetentionConfig {
     /// How long a report is kept after it is filed. `None` keeps it for ever.
     pub reports: Option<StdDuration>,
+    /// How long an abandoned notification is kept after it was queued. `None` keeps it for ever.
+    pub dead_letters: Option<StdDuration>,
     /// How long to wait between sweeps once there is nothing left to delete.
     pub interval: StdDuration,
     /// Rows deleted per statement.
@@ -43,6 +50,7 @@ impl Default for RetentionConfig {
         Self {
             // Settlement data. Keeping it is the safe default and deleting it is a decision.
             reports: None,
+            dead_letters: Some(StdDuration::from_secs(30 * 86_400)),
             interval: StdDuration::from_secs(3600),
             batch: 1000,
         }
@@ -60,7 +68,7 @@ impl RetentionConfig {
 
     /// Whether anything is configured to expire.
     pub fn is_enabled(&self) -> bool {
-        self.reports.is_some()
+        self.reports.is_some() || self.dead_letters.is_some()
     }
 }
 
@@ -98,52 +106,51 @@ impl Retention {
         self
     }
 
-    /// The instant before which a report has expired, or `None` when retention is off.
+    /// The instant before which something kept for `keep` has expired, or `None` when nothing has.
     ///
     /// `None` also when the subtraction leaves the representable range, which needs a clock at the
     /// beginning of time — and there the safe answer is "nothing has expired yet" rather than a
     /// cutoff that saturates to the epoch and deletes everything.
-    fn cutoff(&self) -> Option<crate::model::Timestamp> {
-        let keep = self.config.reports?;
+    fn cutoff(&self, keep: Option<StdDuration>) -> Option<Timestamp> {
         self.clock
             .now()
-            .checked_sub(StdDuration::from_secs(keep.as_secs()))
+            .checked_sub(StdDuration::from_secs(keep?.as_secs()))
             .ok()
     }
 
-    /// Delete one batch. Returns how many rows went.
+    /// Delete one batch of each kind. Returns how many rows went.
     ///
     /// Public so a test can sweep deterministically rather than race a background task.
-    pub async fn sweep_once(&self) -> u64 {
-        let Some(before) = self.cutoff() else {
-            return 0;
-        };
-        match self.storage.purge_reports(before, self.config.batch).await {
-            Ok(0) => 0,
-            Ok(n) => {
-                self.metrics.record_purged_reports(n);
-                tracing::info!(
-                    reports = n,
-                    %before,
-                    "retention: deleted reports older than the retention period"
-                );
-                n
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "retention sweep failed");
-                0
-            }
+    pub async fn sweep_once(&self) -> Swept {
+        let batch = self.config.batch;
+        let mut swept = Swept::default();
+        if let Some(before) = self.cutoff(self.config.reports) {
+            swept.reports = deleted(
+                "reports",
+                before,
+                self.storage.purge_reports(before, batch).await,
+            );
+            self.metrics.record_purged_reports(swept.reports);
         }
+        if let Some(before) = self.cutoff(self.config.dead_letters) {
+            swept.dead_letters = deleted(
+                "abandoned notifications",
+                before,
+                self.storage.purge_dead_letters(before, batch).await,
+            );
+        }
+        swept
     }
 
     /// Sweep until nothing more has expired. Returns the total deleted.
-    pub async fn sweep(&self) -> u64 {
-        let mut total = 0;
+    pub async fn sweep(&self) -> Swept {
+        let mut total = Swept::default();
         loop {
-            let deleted = self.sweep_once().await;
-            total += deleted;
-            // A short batch means the table is caught up; a full one means there is more.
-            if deleted < self.config.batch as u64 {
+            let swept = self.sweep_once().await;
+            total.reports += swept.reports;
+            total.dead_letters += swept.dead_letters;
+            // A short batch means a table is caught up; a full one means there may be more.
+            if swept.reports.max(swept.dead_letters) < self.config.batch.max(1) as u64 {
                 return total;
             }
         }
@@ -151,16 +158,15 @@ impl Retention {
 
     /// Run until the process ends.
     pub async fn run(self) {
-        let Some(keep) = self.config.reports else {
-            return;
-        };
-        tracing::info!(
-            keep_seconds = keep.as_secs(),
-            interval_seconds = self.config.interval.as_secs(),
-            batch = self.config.batch,
-            "report retention enabled: reports older than this are deleted, permanently and \
-             without notifying anyone"
-        );
+        if let Some(keep) = self.config.reports {
+            tracing::info!(
+                keep_seconds = keep.as_secs(),
+                interval_seconds = self.config.interval.as_secs(),
+                batch = self.config.batch,
+                "report retention enabled: reports older than this are deleted, permanently and \
+                 without notifying anyone"
+            );
+        }
         loop {
             self.sweep().await;
             tokio::time::sleep(self.config.interval).await;
@@ -169,7 +175,7 @@ impl Retention {
 
     /// Spawn [`Retention::run`] on the current runtime.
     ///
-    /// `None` when retention is off, so a caller cannot mistake a handle to a task that returns
+    /// `None` when everything is kept for ever, so a caller cannot mistake a handle to a task that returns
     /// immediately for a sweeper that is working.
     pub fn spawn(self) -> Option<tokio::task::JoinHandle<()>> {
         self.config
@@ -178,11 +184,36 @@ impl Retention {
     }
 }
 
+/// How many rows a sweep deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Reports.
+    pub reports: u64,
+    /// Abandoned notifications.
+    pub dead_letters: u64,
+}
+
+/// Log what became of one batch. A failure deletes nothing and is tried again at the next interval.
+fn deleted(what: &'static str, before: Timestamp, outcome: Result<u64, StorageError>) -> u64 {
+    match outcome {
+        Ok(rows) => {
+            if rows > 0 {
+                tracing::info!(what, rows, %before, "retention: deleted what had expired");
+            }
+            rows
+        }
+        Err(e) => {
+            tracing::error!(what, error = %e, "retention sweep failed");
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{FixedClock, SystemClock};
-    use crate::model::{ClientName, ProgramRequest, ReportRequest, Timestamp};
+    use crate::model::{ClientName, ProgramRequest, ReportRequest};
     use crate::vtn::notify::Fanout;
     use crate::vtn::store::MemoryStorage;
 
@@ -240,11 +271,17 @@ mod tests {
         // VTN that quietly forgot them would be a billing dispute.
         let storage = store_with_reports(10).await;
         let sweeper = sweeper(storage.clone(), RetentionConfig::default());
-        assert!(!RetentionConfig::default().is_enabled());
-        assert_eq!(sweeper.sweep().await, 0);
+        assert_eq!(sweeper.sweep().await, Swept::default());
         assert_eq!(storage.report_stats(now()).await.unwrap().count, 10);
+
+        let forever = RetentionConfig {
+            dead_letters: None,
+            ..RetentionConfig::default()
+        };
         assert!(
-            sweeper.spawn().is_none(),
+            Retention::new(storage, Arc::new(SystemClock), forever)
+                .spawn()
+                .is_none(),
             "an idle sweeper must not be spawned"
         );
     }
@@ -258,10 +295,10 @@ mod tests {
         );
         // Filed 0..9 hours ago. The boundary is exclusive — "older *than* five hours" — so the
         // report filed exactly five hours ago stays, and 6h..9h go.
-        assert_eq!(sweeper.sweep().await, 4);
+        assert_eq!(sweeper.sweep().await.reports, 4);
         assert_eq!(storage.report_stats(now()).await.unwrap().count, 6);
         // And a second sweep is a no-op rather than a second five.
-        assert_eq!(sweeper.sweep().await, 0);
+        assert_eq!(sweeper.sweep().await.reports, 0);
     }
 
     #[tokio::test]
@@ -278,8 +315,12 @@ mod tests {
             },
         );
         // Filed 0..19 hours ago; one hour's retention leaves the 0h and 1h reports.
-        assert_eq!(sweeper.sweep_once().await, 3, "one batch, not the backlog");
-        assert_eq!(sweeper.sweep().await, 15, "the rest, in batches");
+        assert_eq!(
+            sweeper.sweep_once().await.reports,
+            3,
+            "one batch, not the backlog"
+        );
+        assert_eq!(sweeper.sweep().await.reports, 15, "the rest, in batches");
         assert_eq!(storage.report_stats(now()).await.unwrap().count, 2);
     }
 
@@ -310,7 +351,7 @@ mod tests {
             Arc::new(FixedClock::new(Timestamp::MIN)),
             RetentionConfig::keeping_reports_for(StdDuration::from_secs(86_400)),
         );
-        assert_eq!(sweeper.cutoff(), None);
+        assert_eq!(sweeper.cutoff(sweeper.config.reports), None);
 
         // And an ordinary clock does produce one.
         let ordinary = Retention::new(
@@ -318,6 +359,6 @@ mod tests {
             Arc::new(SystemClock),
             RetentionConfig::keeping_reports_for(StdDuration::from_secs(86_400)),
         );
-        assert!(ordinary.cutoff().is_some());
+        assert!(ordinary.cutoff(ordinary.config.reports).is_some());
     }
 }

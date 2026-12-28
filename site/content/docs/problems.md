@@ -23,6 +23,9 @@ aliases = [
   "/problems/error",
   "/problems/unexpected",
 ]
+
+[extra]
+seo_title = "OpenADR 3 VTN error types and what to do"
 +++
 
 Every 4xx and 5xx carries an RFC 9457 [problem](@/docs/vtn.md#errors) body whose `type` is an
@@ -49,7 +52,7 @@ Match on `type`, not on `title` or `detail`, which may be reworded. `status` rep
 | `conflict` | 409 | The write lost a race, or would break uniqueness. Re-read and retry. |
 | `not-implemented` | 501 | A specified feature this deployment does not provide — the MQTT topic endpoints on a VTN with no broker, for example. |
 | `internal-server-error` | 500 | A defect. `instance` is the request id; quote it. |
-| `storage-unavailable` | 500 | The database could not be reached. Transient; retry with backoff. |
+| `storage-unavailable` | 503 | The database could not be reached. Transient; retry with backoff. |
 | `unavailable` | 503 | The VTN is up but declining work, typically while shutting down. Retry with backoff. |
 | `timeout` | 504 | The VTN gave up on the request. Retry with backoff. |
 | `error` | *varies* | A status produced by a middleware with no more specific mapping. |

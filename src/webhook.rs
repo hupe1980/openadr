@@ -278,6 +278,7 @@ fn hex(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::std_shim::format;
 
     #[test]
     fn the_echo_challenge_is_read_wherever_it_sits_in_the_query() {

@@ -2,6 +2,9 @@
 title = "Specification coverage"
 description = "Each item of the OpenADR 3 1.1.0 Changelog, mapped to the code, tests and conformance checks that cover it."
 weight = 112
+
+[extra]
+seo_title = "OpenADR 3 release 1.1.0: changelog coverage"
 +++
 
 One row per item of the 1.1.0 `Changelog-v1.1.0.adoc`, in its order. **Implemented** names the
@@ -39,7 +42,7 @@ already the case. Errata reported to the Alliance link to [spec notes](@/docs/sp
 | API-24 | `DEMAND` reports may use `DIRECT_READ`, which is assumed when `readingType` is absent | Implemented | `src/schema/table.rs` (description); `DirectRead` in `src/model/values.rs` |
 | DEF-01 | The VTN answers `400` with a `problem` when a request breaks a schema constraint: required field, length, range, format or pattern | Implemented | `src/model/mod.rs` (bounds); `tests/api.rs` (`every_1_1_0_refusal_names_its_rule`, `a_malformed_body_names_the_problem`); check `malformed-body-is-400-problem` |
 | DEF-02 | Timestamps use a capital `T` and `Z` and never `-00:00`. Durations are ISO 8601. The VTN refuses anything else with `400` | Implemented | `src/model/time.rs`, `src/vtn/store/sql.rs`; `tests/api.rs` (`every_1_1_0_refusal_names_its_rule`); check `datetime-form-is-enforced` |
-| DEF-03 | Deleting a parent deletes its children, announces each deletion, and removes subscriptions to a deleted programme | Implemented | `src/vtn/store/memory.rs`, `src/vtn/store/sqlite.rs`, `src/vtn/store/postgres.rs` (`ON DELETE CASCADE`); `src/vtn/store/suite.rs` (`deleting_a_programme_takes_its_events_and_reports`, `deleting_a_ven_takes_its_resources`, `a_cascade_announces_what_it_deleted`); check `programme-delete-leaves-no-orphan` |
+| DEF-03 | Deleting a parent deletes its children, announces each deletion, and removes subscriptions to a deleted programme | Implemented | `src/vtn/store/memory.rs`, `src/vtn/store/sqlite.rs`, `src/vtn/store/postgres.rs` (`ON DELETE CASCADE`); `src/vtn/store/suite.rs` (`deleting_a_programme_takes_its_events_and_reports`, `deleting_a_ven_takes_its_resources`, `a_cascade_announces_what_it_deleted`); check `programme-delete-takes-its-children` |
 | DEF-04 | The VTN writes `clientID` on VEN-created resources and sends targeted MQTT notifications on VEN-specific topics that other VENs cannot subscribe to. Upstream topics are access-controlled by `clientID` | Implemented | `src/vtn/api/resources.rs`; per-VEN topics in `src/vtn/notify/mqtt.rs`, with the broker access control in `src/vtn/api/broker.rs`; checks `mqtt-ven-scoped-topics`, `mqtt-foreign-ven-topics-refused`. Upload topics are publishable only by the VEN they name (`[Def §VEN PUSH]`, `tests/mqtt.rs`) |
 | DEF-05 | One `ven` object per VEN client (`409` on a second). A VEN-created resource gets the VEN's `venID`, and `400` when the VEN has no `ven` object | Implemented | `src/vtn/api/resources.rs`; the store's unique `client_id`; `src/vtn/store/suite.rs` (`one_ven_object_per_client`) |
 | DEF-06 | Optional Enhanced Security Profiles ESP-1 to ESP-3, with no effect on the API | No change needed | ESP-1 (mTLS) is the existing `openadr vtn --tls-client-ca` gate. ESP-2 and ESP-3 define no wire format, so nothing is built for them: see spec notes |

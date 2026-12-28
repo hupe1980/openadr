@@ -232,76 +232,25 @@ fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsError> {
         .map_err(|e| TlsError::Pem(format!("unreadable certificate: {e}")))
 }
 
-/// Serve a router over TLS until `shutdown` resolves.
-///
-/// Written as an accept loop rather than handed to `axum::serve` because the peer's certificate is
-/// known only *after* the handshake, and it has to reach the request that follows it. A connection
-/// that fails to handshake is dropped and logged at debug: on a public listener that is a scan, and
-/// one line per scan is a log nobody reads.
-pub(super) async fn serve(
-    listener: tokio::net::TcpListener,
-    router: axum::Router,
-    config: rustls::ServerConfig,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tower::Service as _;
-
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let mut shutdown = std::pin::pin!(shutdown);
-
-    loop {
-        let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => accepted?,
-            () = &mut shutdown => {
-                tracing::info!("shutting down");
-                return Ok(());
-            }
-        };
-
-        let acceptor = acceptor.clone();
-        let router = router.clone();
-        tokio::spawn(async move {
-            let stream = match acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(e) => {
-                    tracing::debug!(%peer, error = %e, "TLS handshake failed");
-                    return;
-                }
-            };
-
-            let session = stream.get_ref().1;
-            tracing::debug!(
-                %peer,
-                version = ?session.protocol_version(),
-                key_exchange = ?session.negotiated_key_exchange_group().map(|g| g.name()),
-                "TLS established"
-            );
-
-            // The peer's chain, captured once here rather than looked up per request: it is a
-            // property of the connection, and every request on it shares one.
-            let certificates = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .map(|chain| PeerCertificates(Arc::new(chain.to_vec())));
-
-            let service = hyper::service::service_fn(move |mut request: hyper::Request<_>| {
-                request.extensions_mut().insert(super::ServedOverTls);
-                if let Some(certificates) = certificates.clone() {
-                    request.extensions_mut().insert(certificates);
-                }
-                router.clone().call(request)
-            });
-
-            if let Err(e) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await
-            {
-                tracing::debug!(%peer, error = %e, "connection ended");
-            }
-        });
+/// What every request on an established TLS connection carries: that it arrived over TLS, and the
+/// peer's chain if it presented one. Captured once, because both are the connection's.
+pub(super) fn session_extensions(
+    stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer: std::net::SocketAddr,
+) -> http::Extensions {
+    let session = stream.get_ref().1;
+    tracing::debug!(
+        %peer,
+        version = ?session.protocol_version(),
+        key_exchange = ?session.negotiated_key_exchange_group().map(|g| g.name()),
+        "TLS established"
+    );
+    let mut extensions = http::Extensions::new();
+    extensions.insert(super::ServedOverTls);
+    if let Some(chain) = session.peer_certificates() {
+        extensions.insert(PeerCertificates(Arc::new(chain.to_vec())));
     }
+    extensions
 }
 
 #[cfg(test)]

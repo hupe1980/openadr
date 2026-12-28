@@ -9,7 +9,10 @@ use axum::{
 use crate::model::{ClientName, Mechanism, ObjectType, SubscriptionRequest};
 
 use super::super::{ApiError, AppState, auth::Scope, store::OwnerKind, store::SubscriptionQuery};
-use super::{Ctx, JsonBody, created, fanout_owned, ok, ok_page, params, parse_id, require_owner};
+use super::{
+    Ctx, JsonBody, created, fanout, ok, ok_page, params, parse_id, references, require_owner,
+    written,
+};
 
 /// `GET /subscriptions`
 pub async fn list(
@@ -42,23 +45,31 @@ pub async fn create(
     body: JsonBody,
 ) -> Result<Response, ApiError> {
     ctx.require(Scope::WriteSubscriptions)?;
-    let request: SubscriptionRequest = body.parse()?;
+    let request: SubscriptionRequest = body.parse(&ctx)?;
     validate(&state, &request)?;
+    if let Some(program_id) = &request.program_id {
+        references::program(&state, ctx.role().await, program_id).await?;
+    }
     challenge(&state, &request).await?;
     let owner = ctx.client_id()?.clone();
-    // Record the creator's role now: the fan-out runs without a credential, and a business-logic
-    // subscriber mistaken for a VEN would be told about no targeted object.
-    let owner_kind = if ctx.is_business_logic() {
+    // Record what the creator may read now: a subscription is a standing read, and the fan-out runs
+    // without a credential to ask.
+    let owner_kind = if ctx.reads_everything() {
         OwnerKind::BusinessLogic
     } else {
         OwnerKind::Ven
     };
-    let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&owner)).await;
+    let fanout = fanout(&state);
     let subscription = state
         .storage
         .create_subscription(request, owner, owner_kind, state.stamp(), &fanout)
         .await?;
-    created(&subscription)
+    created(
+        &state,
+        ObjectType::Subscription,
+        &subscription.id,
+        &subscription,
+    )
 }
 
 /// `GET /subscriptions/{id}`
@@ -96,15 +107,21 @@ pub async fn update(
         ObjectType::Subscription,
         &id,
     )?;
-    let request: SubscriptionRequest = body.parse()?;
+    let request: SubscriptionRequest = body.parse(&ctx)?;
     validate(&state, &request)?;
+    // As on create, for a programme it did not name before.
+    if let Some(program_id) = &request.program_id
+        && existing.content.program_id.as_ref() != Some(program_id)
+    {
+        references::program(&state, ctx.role().await, program_id).await?;
+    }
     challenge(&state, &request).await?;
-    let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&existing.client_id)).await;
+    let fanout = fanout(&state);
     let subscription = state
         .storage
         .update_subscription(&id, request, state.stamp(), &fanout)
         .await?;
-    ok(&state, &HeaderMap::new(), &subscription)
+    Ok(written(&subscription))
 }
 
 /// `DELETE /subscriptions/{id}`
@@ -122,12 +139,14 @@ pub async fn delete(
         ObjectType::Subscription,
         &id,
     )?;
-    // After the read (the snapshot is keyed on the owner) and before the write, as the outbox
-    // requires.
-    let fanout = fanout_owned(&state, ObjectType::Subscription, Some(&existing.client_id)).await;
+    let fanout = fanout(&state);
     let subscription = state.storage.delete_subscription(&id, &fanout).await?;
-    ok(&state, &HeaderMap::new(), &subscription)
+    Ok(written(&subscription))
 }
+
+/// The most `objectOperations` one subscription may carry: every object type with its own operations
+/// and callback fits several times over.
+const MAX_OBJECT_OPERATIONS: usize = 32;
 
 /// A subscription must be actionable, and every entry deliverable by a transport this VTN has.
 /// Refused now because OpenADR cannot tell a subscriber later that its subscription will never
@@ -140,7 +159,25 @@ fn validate(state: &AppState, request: &SubscriptionRequest) -> Result<(), ApiEr
             "a subscription needs at least one objectOperations entry".into(),
         ));
     }
+    if request.object_operations.len() > MAX_OBJECT_OPERATIONS {
+        return Err(ApiError::BadRequest(format!(
+            "a subscription carries at most {MAX_OBJECT_OPERATIONS} objectOperations entries"
+        )));
+    }
+    // One change is one notification per destination: saying it twice would queue it twice.
+    let mut asked = std::collections::HashSet::new();
     for op in &request.object_operations {
+        for (object, operation) in op.objects.iter().flat_map(|object| {
+            op.operations
+                .iter()
+                .map(move |operation| (object, operation))
+        }) {
+            if !asked.insert((op.callback_url.as_deref(), object, operation)) {
+                return Err(ApiError::BadRequest(format!(
+                    "objectOperations names {operation} on {object} twice for one destination"
+                )));
+            }
+        }
         if op.objects.is_empty() {
             return Err(ApiError::BadRequest(
                 "an objectOperations entry needs at least one object type".into(),

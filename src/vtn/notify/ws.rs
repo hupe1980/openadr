@@ -11,8 +11,12 @@
 //!   half-open socket cannot hold a reconnecting client's notifications.
 //! - **Bounded.** Each connection queues at most [`WebSocketPolicy::queue`] frames; a client that
 //!   fills it is dropped with `1013` and re-reads over REST (SR-008).
-//! - **No replay.** A notification for an absent client is not retried; the client re-reads over
-//!   REST.
+//! - **Never more than the connection may read.** The subscription may have been made with a wider
+//!   token than the one the connection presented, so a frame for a connection without `read_all` is
+//!   held to what its client could read over REST at that moment.
+//! - **No replay.** A notification for a client that is connected to no VTN instance waits
+//!   [`DispatchConfig::socket_ttl`](crate::vtn::DispatchConfig) for it and is then dropped; the
+//!   client re-reads over REST.
 //!
 //! [`WebSocketPolicy::queue`]: crate::vtn::WebSocketPolicy::queue
 
@@ -23,7 +27,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::core::{Access, Role};
 use crate::model::ClientId;
+use crate::model::notification::{AnyObject, Notification};
+use crate::vtn::store::SharedStorage;
 
 use super::{Channel, Delivery, DeliveryFailure, Notifier, Route};
 
@@ -71,6 +78,8 @@ pub struct Registration {
 
 struct Slot {
     id: u64,
+    /// Whether the token this connection presented carried `read_all`.
+    reads_everything: bool,
     frames: mpsc::Sender<String>,
     close: oneshot::Sender<CloseReason>,
 }
@@ -83,29 +92,33 @@ pub struct WebSocketHub {
     slots: Mutex<HashMap<ClientId, Slot>>,
     next: AtomicU64,
     queue: usize,
+    storage: SharedStorage,
 }
 
 impl std::fmt::Debug for WebSocketHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebSocketHub")
-            .field("connected", &self.connected())
+            .field("connected", &self.lock().len())
             .field("queue", &self.queue)
             .finish()
     }
 }
 
 impl WebSocketHub {
-    /// A hub whose connections each queue at most `queue` frames.
-    pub fn new(queue: usize) -> Self {
+    /// A hub whose connections each queue at most `queue` frames, reading grants from `storage`.
+    pub fn new(queue: usize, storage: SharedStorage) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             queue: queue.max(1),
+            storage,
         }
     }
 
     /// Register a connection for `client_id`, replacing — and closing with `4009` — any older one.
-    pub fn register(&self, client_id: ClientId) -> Registration {
+    /// `reads_everything` is what its token says: see
+    /// [`Scopes::reads_everything`](crate::vtn::auth::Scopes::reads_everything).
+    pub fn register(&self, client_id: ClientId, reads_everything: bool) -> Registration {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (frames_tx, frames) = mpsc::channel(self.queue);
         let (close_tx, close) = oneshot::channel();
@@ -113,6 +126,7 @@ impl WebSocketHub {
             client_id,
             Slot {
                 id,
+                reads_everything,
                 frames: frames_tx,
                 close: close_tx,
             },
@@ -134,14 +148,48 @@ impl WebSocketHub {
         }
     }
 
-    /// How many clients are connected.
-    pub fn connected(&self) -> usize {
-        self.lock().len()
+    /// The clients connected to this VTN instance. Another instance sharing the store has its own.
+    pub fn connected(&self) -> Vec<ClientId> {
+        self.lock().keys().cloned().collect()
     }
 
-    /// Whether `client_id` has a connection.
-    pub fn is_connected(&self, client_id: &ClientId) -> bool {
-        self.lock().contains_key(client_id)
+    /// The notification as `client_id`'s own connection may hear it, or `None` for nothing to send.
+    async fn readable(
+        &self,
+        client_id: &ClientId,
+        notification: &Notification,
+    ) -> Result<Option<Notification>, DeliveryFailure> {
+        let Some(everything) = self.lock().get(client_id).map(|slot| slot.reads_everything) else {
+            return Ok(None);
+        };
+        if everything {
+            return Ok(Some(notification.clone()));
+        }
+        let mut readable = notification.clone();
+        let owner = match &notification.object {
+            AnyObject::Ven(v) => Some(&v.client_id),
+            AnyObject::Resource(r) => Some(&r.client_id),
+            AnyObject::Report(r) => Some(&r.client_id),
+            AnyObject::Subscription(s) => Some(&s.client_id),
+            _ => None,
+        };
+        if super::is_owned_type(notification.object.object_type()) {
+            return Ok((owner == Some(client_id)).then_some(readable));
+        }
+        let grant = self
+            .storage
+            .grant_for(client_id)
+            .await
+            .map_err(|e| DeliveryFailure::retriable(e.to_string()))?;
+        let access = Access::by_id(Role::Ven {
+            client_id: client_id.clone(),
+            grant,
+        });
+        let Some(object) = super::for_recipient(&notification.object, &access) else {
+            return Ok(None);
+        };
+        readable.object = object;
+        Ok(Some(readable))
     }
 
     /// Queue one frame for `client_id`. Nothing connected is not an error: there is no replay.
@@ -182,11 +230,18 @@ impl Notifier for WebSocketHub {
                 "the WebSocket hub was handed a delivery for another channel",
             ));
         };
-        // The webhook body, byte for byte, already trimmed for its recipient.
-        let frame = serde_json::to_string(&delivery.notification)
+        let Some(notification) = self.readable(client_id, &delivery.notification).await? else {
+            return Ok(());
+        };
+        // The webhook body, byte for byte.
+        let frame = serde_json::to_string(&notification)
             .map_err(|e| DeliveryFailure::permanent(e.to_string()))?;
         self.send(client_id, frame);
         Ok(())
+    }
+
+    fn sockets(&self) -> Option<Vec<ClientId>> {
+        Some(self.lock().keys().cloned().collect())
     }
 
     fn name(&self) -> &'static str {
@@ -197,11 +252,14 @@ impl Notifier for WebSocketHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::notification::{AnyObject, Notification};
     use crate::model::{Operation, Program, ProgramRequest};
 
     fn client(name: &str) -> ClientId {
         ClientId::new(name).unwrap()
+    }
+
+    fn hub(queue: usize) -> WebSocketHub {
+        WebSocketHub::new(queue, crate::vtn::store::MemoryStorage::shared())
     }
 
     fn delivery(to: &str) -> Delivery {
@@ -223,9 +281,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_reaches_only_its_clients_connection() {
-        let hub = WebSocketHub::new(4);
-        let mut a = hub.register(client("ven-a"));
-        let mut b = hub.register(client("ven-b"));
+        let hub = hub(4);
+        let mut a = hub.register(client("ven-a"), false);
+        let mut b = hub.register(client("ven-b"), false);
         hub.deliver(&delivery("ven-a"), 1).await.unwrap();
         let frame = a.frames.try_recv().expect("ven-a gets its frame");
         assert!(frame.contains("\"operation\":\"CREATE\""), "{frame}");
@@ -234,15 +292,15 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_connected_is_complete_not_failed() {
-        let hub = WebSocketHub::new(4);
+        let hub = hub(4);
         hub.deliver(&delivery("ven-a"), 1).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_second_connection_closes_the_first_with_4009() {
-        let hub = WebSocketHub::new(4);
-        let mut first = hub.register(client("ven-a"));
-        let mut second = hub.register(client("ven-a"));
+        let hub = hub(4);
+        let mut first = hub.register(client("ven-a"), false);
+        let mut second = hub.register(client("ven-a"), false);
         assert_eq!(first.close.try_recv(), Ok(CloseReason::Replaced));
         assert_eq!(CloseReason::Replaced.code(), 4009);
         hub.deliver(&delivery("ven-a"), 1).await.unwrap();
@@ -250,26 +308,26 @@ mod tests {
         assert!(first.frames.try_recv().is_err());
         // The replaced writer exiting late must not unregister its successor.
         hub.unregister(&client("ven-a"), first.id);
-        assert!(hub.is_connected(&client("ven-a")));
+        assert_eq!(hub.connected(), vec![client("ven-a")]);
         hub.unregister(&client("ven-a"), second.id);
-        assert_eq!(hub.connected(), 0);
+        assert_eq!(hub.connected(), Vec::new());
     }
 
     #[tokio::test]
     async fn a_client_that_falls_behind_is_dropped_with_1013() {
-        let hub = WebSocketHub::new(2);
-        let mut slow = hub.register(client("ven-a"));
+        let hub = hub(2);
+        let mut slow = hub.register(client("ven-a"), false);
         for _ in 0..3 {
             hub.deliver(&delivery("ven-a"), 1).await.unwrap();
         }
         assert_eq!(slow.close.try_recv(), Ok(CloseReason::TooSlow));
         assert_eq!(CloseReason::TooSlow.code(), 1013);
-        assert!(!hub.is_connected(&client("ven-a")));
+        assert!(hub.connected().is_empty());
     }
 
     #[test]
     fn it_claims_only_the_websocket_channel() {
-        let hub = WebSocketHub::new(1);
+        let hub = hub(1);
         assert!(hub.handles(Channel::WebSocket));
         assert!(!hub.handles(Channel::Webhook) && !hub.handles(Channel::Mqtt));
     }

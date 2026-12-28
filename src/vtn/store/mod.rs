@@ -14,11 +14,11 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use crate::core::{Access, Grant};
+use crate::core::{Access, Activity, Grant};
 use crate::model::{
     ClientId, ClientName, Event, EventRequest, ObjectId, ObjectType, Program, ProgramName,
     ProgramRequest, Report, ReportRequest, Resource, ResourceName, Subscription,
-    SubscriptionRequest, Timestamp, Ven, VenName,
+    SubscriptionRequest, Target, Timestamp, ValuesMap, Ven, VenName,
 };
 use crate::vtn::notify::Fanout;
 
@@ -37,7 +37,8 @@ mod suite;
 
 pub use memory::MemoryStorage;
 pub use outbox::{
-    BreakerPolicy, DeadLetter, OutboxId, OutboxStats, Queued, RetryPolicy, SubscriberHealth,
+    BreakerPolicy, COUNT_CEILING, Claim, DeadLetter, FailureOutcome, OutboxId, OutboxStats, Queued,
+    RetryPolicy, SubscriberHealth,
 };
 #[cfg(feature = "postgres")]
 #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
@@ -63,7 +64,7 @@ pub use sqlite::SqliteStorage;
 /// against one database by definition.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "sqlite", feature = "postgres"))))]
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Read the stamp and decide whether this binary may use this database.
 ///
@@ -112,23 +113,69 @@ pub enum StorageError {
         /// The value that pointed nowhere.
         value: String,
     },
-    /// The backend is unavailable.
+    /// A client already holds as many of these as it may.
+    #[error("this client already has {limit} {object_type} objects, the most it may hold")]
+    LimitReached {
+        /// The kind of object.
+        object_type: ObjectType,
+        /// The bound.
+        limit: usize,
+    },
+    /// The backend is unavailable. Whatever was being written was not.
     #[error("storage backend unavailable: {0}")]
     Unavailable(String),
 }
 
-/// Pagination, shared by every collection endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which part of a collection to return, shared by every collection endpoint.
+///
+/// [`Page::after`] continues a walk and [`Page::skip`] jumps into the collection. Only the first is
+/// stable: an offset counts objects, so one deleted from an earlier page shifts every later one and
+/// the walk misses an object, where "after this one" does not move.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
+    /// Continue after this object.
+    pub after: Option<Position>,
     /// How many records to skip.
     pub skip: usize,
     /// How many to return: the request's `limit`, at most [`Page::MAX_LIMIT`].
     pub limit: usize,
 }
 
+/// An object's place in the order every collection is returned in: oldest first, ties by id.
+///
+/// The object itself need not exist any more; its place in the order does.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    /// Its `createdDateTime`.
+    pub created: Timestamp,
+    /// Its `objectID`.
+    pub id: ObjectId,
+}
+
+/// Something with a place in a collection.
+pub trait Positioned {
+    /// Where it stands.
+    fn position(&self) -> Position;
+}
+
+macro_rules! positioned {
+    ($($object:ident),*) => {$(
+        impl Positioned for $object {
+            fn position(&self) -> Position {
+                Position {
+                    created: self.created_date_time,
+                    id: self.id.clone(),
+                }
+            }
+        }
+    )*};
+}
+positioned!(Program, Event, Report, Subscription, Ven, Resource);
+
 impl Default for Page {
     fn default() -> Self {
         Self {
+            after: None,
             skip: 0,
             limit: Self::MAX_LIMIT,
         }
@@ -144,24 +191,96 @@ impl Page {
 
     /// The page plus one: what a collection endpoint asks storage for, so the extra object tells
     /// it a `next` link is due without a second query `[Def §Pagination]`.
-    pub fn probe(self) -> Self {
+    pub fn probe(&self) -> Self {
         Self {
-            skip: self.skip,
             limit: self.limit.saturating_add(1),
+            ..self.clone()
         }
     }
 
-    /// Apply to an already-ordered slice.
-    ///
-    /// Offset pagination over an unordered set returns arbitrary, non-repeatable pages; callers
-    /// must sort first. [`order_by_creation`] is the ordering every collection uses.
-    pub fn apply<T: Clone>(&self, items: &[T]) -> Vec<T> {
-        items
-            .iter()
+    /// Order `items` and cut this page from them.
+    pub fn of<T: Positioned>(&self, items: Vec<T>) -> Vec<T> {
+        let mut placed: Vec<(Position, T)> = items
+            .into_iter()
+            .map(|item| (item.position(), item))
+            .collect();
+        placed.sort_by(|a, b| a.0.cmp(&b.0));
+        placed
+            .into_iter()
+            .filter(|(at, _)| self.after.as_ref().is_none_or(|after| at > after))
             .skip(self.skip)
             .take(self.limit)
-            .cloned()
+            .map(|(_, item)| item)
             .collect()
+    }
+}
+
+/// What a `PUT /vens/{id}` changes.
+///
+/// `grant` is what only business logic decides. A VEN's own update leaves it `None`, and the
+/// backend keeps the stored values *as they are when it writes*: a VEN that read its object just
+/// before business logic revoked a target cannot write the target back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VenUpdate {
+    /// `venName`.
+    pub ven_name: VenName,
+    /// `attributes`.
+    pub attributes: Option<Vec<ValuesMap>>,
+    /// `clientID` and `targets`, from business logic.
+    pub grant: Option<(ClientId, Vec<Target>)>,
+}
+
+impl VenUpdate {
+    /// The VEN this makes of `existing`.
+    pub(crate) fn apply(self, existing: &Ven) -> Ven {
+        let (client_id, targets) = self
+            .grant
+            .unwrap_or_else(|| (existing.client_id.clone(), existing.targets.clone()));
+        Ven {
+            ven_name: self.ven_name,
+            attributes: self.attributes,
+            client_id,
+            targets,
+            ..existing.clone()
+        }
+    }
+}
+
+impl Resource {
+    /// The resource after its VEN moved to another client.
+    pub(crate) fn moved_to(self, client_id: &ClientId, now: Timestamp) -> Self {
+        Self {
+            client_id: client_id.clone(),
+            modification_date_time: advanced(self.modification_date_time, now),
+            ..self
+        }
+    }
+}
+
+/// What a `PUT /resources/{id}` changes. See [`VenUpdate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceUpdate {
+    /// `resourceName`.
+    pub resource_name: ResourceName,
+    /// `attributes`.
+    pub attributes: Option<Vec<ValuesMap>>,
+    /// Which VEN it belongs to, and `targets`, from business logic.
+    pub grant: Option<(ObjectId, Vec<Target>)>,
+}
+
+impl ResourceUpdate {
+    /// The resource this makes of `existing`. Its `clientID` is for the store to set.
+    pub(crate) fn apply(self, existing: &Resource) -> Resource {
+        let (ven_id, targets) = self
+            .grant
+            .unwrap_or_else(|| (existing.ven_id.clone(), existing.targets.clone()));
+        Resource {
+            resource_name: self.resource_name,
+            attributes: self.attributes,
+            ven_id,
+            targets,
+            ..existing.clone()
+        }
     }
 }
 
@@ -189,19 +308,6 @@ pub fn prefix(kind: ObjectType) -> &'static str {
 /// is the shape every other divergence in this crate has had.
 pub fn sequenced_id(kind: ObjectType, n: i64) -> ObjectId {
     ObjectId::new(format!("{}-{n:08}", prefix(kind))).expect("generated ids are valid")
-}
-
-/// The order every collection is returned in: oldest first, ties broken by id.
-///
-/// The specification does not prescribe an order, but offset pagination without one is unstable —
-/// two identical requests may return different pages. Creation order also means an append-only
-/// collection never reshuffles the pages a client has already walked.
-pub fn order_by_creation<T>(items: &mut [T], key: impl Fn(&T) -> (Timestamp, &ObjectId)) {
-    items.sort_by(|a, b| {
-        let (a_time, a_id) = key(a);
-        let (b_time, b_id) = key(b);
-        a_time.cmp(&b_time).then_with(|| a_id.cmp(b_id))
-    });
 }
 
 /// Filters for `GET /programs`.
@@ -364,13 +470,13 @@ pub struct ResourceQuery {
 /// served, and the wire refuses a fraction of a second `[CL API-04]`. A caller with its own clock
 /// passes [`Timestamp::floor_second`].
 ///
-/// # Why every mutation takes a [`Fanout`]
+/// # Writes
 ///
-/// Because the notification has to be queued in the *same* transaction as the change. The caller
-/// captures the snapshot — it is the layer that knows about subscriptions and grants — and the
-/// backend calls [`Fanout::deliveries`], which is pure and synchronous, from inside its transaction.
-/// So a change and the record that it must be announced commit together or not at all, and a crash
-/// cannot land between them. Pass [`Fanout::none()`] when notifications are not wanted.
+/// A mutating method is one transaction that locks the object first — [`StorageError::NotFound`] if
+/// it is not there — then reads who is to be told, makes the change, and queues the notifications.
+/// So of two racing writes to one object the second sees the first, and a change and the record that
+/// it must be announced commit together or not at all. The [`Fanout`] says how to announce; pass
+/// [`Fanout::none()`] to announce nothing.
 #[async_trait]
 pub trait Storage: Send + Sync + 'static {
     /// Whether the backend is reachable.
@@ -452,7 +558,9 @@ pub trait Storage: Send + Sync + 'static {
     /// Create a subscription.
     ///
     /// `owner_kind` is stored alongside the identity because the fan-out needs it and cannot
-    /// re-derive it: see [`OwnerKind`].
+    /// re-derive it: see [`OwnerKind`]. A client at
+    /// [`SubscriberLimits::subscriptions_per_client`](crate::vtn::notify::SubscriberLimits) is
+    /// refused with [`StorageError::LimitReached`].
     async fn create_subscription(
         &self,
         request: SubscriptionRequest,
@@ -469,17 +577,6 @@ pub trait Storage: Send + Sync + 'static {
         query: &SubscriptionQuery,
     ) -> Result<Vec<Subscription>, StorageError>;
 
-    /// Every subscription that could be told about a write to one of these object types.
-    ///
-    /// The fan-out's own query, rather than `list_subscriptions` with an unrestricted [`Access`]
-    /// and `usize::MAX` for a limit. Two things follow from having it: the page-size hack goes
-    /// away, and each subscription arrives with its [`OwnerKind`], which is what stops a
-    /// business-logic subscriber being evaluated as a VEN with an empty grant — and therefore
-    /// never told about any targeted object at all.
-    async fn subscribers(
-        &self,
-        object_types: &[ObjectType],
-    ) -> Result<Vec<Subscriber>, StorageError>;
     /// Replace a subscription.
     async fn update_subscription(
         &self,
@@ -504,18 +601,20 @@ pub trait Storage: Send + Sync + 'static {
     async fn get_ven_by_client(&self, client_id: &ClientId) -> Result<Option<Ven>, StorageError>;
     /// List VENs.
     async fn list_vens(&self, query: &VenQuery) -> Result<Vec<Ven>, StorageError>;
-    /// Replace a VEN.
+    /// Update a VEN.
     async fn update_ven(
         &self,
         id: &ObjectId,
-        ven: Ven,
+        update: VenUpdate,
+        now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Ven, StorageError>;
     /// Delete a VEN and its resources.
     async fn delete_ven(&self, id: &ObjectId, fanout: &Fanout) -> Result<Ven, StorageError>;
 
     // -- resources ---------------------------------------------------------
-    /// Create a resource.
+    /// Create a resource. Its `clientID` becomes its VEN's owner, whatever `resource` says: the
+    /// VEN may have changed hands since the caller looked.
     async fn create_resource(
         &self,
         resource: Resource,
@@ -525,11 +624,12 @@ pub trait Storage: Send + Sync + 'static {
     async fn get_resource(&self, id: &ObjectId) -> Result<Resource, StorageError>;
     /// List resources.
     async fn list_resources(&self, query: &ResourceQuery) -> Result<Vec<Resource>, StorageError>;
-    /// Replace a resource.
+    /// Update a resource. Its `clientID` becomes its VEN's owner, as in a creation.
     async fn update_resource(
         &self,
         id: &ObjectId,
-        resource: Resource,
+        update: ResourceUpdate,
+        now: Timestamp,
         fanout: &Fanout,
     ) -> Result<Resource, StorageError>;
     /// Delete a resource.
@@ -543,48 +643,48 @@ pub trait Storage: Send + Sync + 'static {
     /// The targets granted to a client, being the union of its VEN's and its resources' targets.
     async fn grant_for(&self, client_id: &ClientId) -> Result<Grant, StorageError>;
 
-    /// Every VEN's grant, for routing push notifications.
-    async fn all_grants(&self) -> Result<Vec<(ObjectId, ClientId, Grant)>, StorageError>;
-
     // -- outbox ------------------------------------------------------------
-    /// Queue deliveries.
-    ///
-    /// Called on the write path, so it must be cheap: one insert per entitled subscriber and no
-    /// network. Everything expensive happens in the dispatcher afterwards.
+    /// Queue deliveries that belong to no write. Writes queue their own.
     async fn enqueue(
         &self,
         deliveries: Vec<crate::vtn::notify::Delivery>,
         now: Timestamp,
     ) -> Result<(), StorageError>;
 
-    /// Take up to `limit` entries that are due, leasing them so a second dispatcher does not take
-    /// the same ones.
+    /// Take entries that are due, leasing them so no other dispatcher takes them.
     ///
-    /// The lease is what makes more than one dispatcher safe. An entry whose lease expires without
-    /// being completed becomes due again, so a dispatcher that dies mid-delivery loses nothing but
-    /// time — at the cost of an occasional repeat, which is why delivery is at-least-once.
-    async fn claim_due(
-        &self,
-        now: Timestamp,
-        limit: usize,
-        lease: core::time::Duration,
-        owner: &str,
-    ) -> Result<Vec<Queued>, StorageError>;
-
-    /// Record a successful delivery, removing the entry.
-    async fn complete(&self, id: OutboxId) -> Result<(), StorageError>;
-
-    /// Record a failure and schedule another attempt, or abandon the entry.
+    /// Three things keep an entry back besides the [`Claim`]'s own bounds: another dispatcher holds
+    /// it; for the same object and destination an earlier entry waits or any is held; its client already
+    /// has [`Claim::per_client`] in flight. Among the rest every client gets a turn before any
+    /// client gets a second one, oldest first — so one client's backlog delays that client.
     ///
-    /// An entry is abandoned when its attempts are exhausted *or* when the failure was permanent —
-    /// a `400` from the receiver is not going to become a `200`. Returns `true` if it was.
+    /// An entry whose lease runs out becomes due again, so a dispatcher that dies costs time and an
+    /// occasional repeat, never a notification: delivery is at-least-once. An entry that cannot be
+    /// read back is abandoned with the reason, not returned, and does not hold up the others.
+    async fn claim_due(&self, claim: &Claim<'_>) -> Result<Vec<Queued>, StorageError>;
+
+    /// Record a successful delivery, removing the entry. `false` if `owner` no longer holds it.
+    ///
+    /// Entries it overtook — earlier ones for the same object and destination, abandoned or revived
+    /// meanwhile — go too. The receiver has newer news, and sending them would take it back.
+    async fn complete(&self, id: OutboxId, owner: &str) -> Result<bool, StorageError>;
+
+    /// Record a failure: schedule another attempt, or abandon the entry if its attempts are
+    /// exhausted or the failure was permanent — a `400` is not going to become a `200`.
     async fn record_failure(
         &self,
         id: OutboxId,
+        owner: &str,
         failure: &crate::vtn::notify::DeliveryFailure,
         now: Timestamp,
         policy: &RetryPolicy,
-    ) -> Result<bool, StorageError>;
+    ) -> Result<FailureOutcome, StorageError>;
+
+    /// Drop WebSocket frames queued before `before` that nobody holds. Returns how many.
+    ///
+    /// A frame is claimed only by the instance holding its client's socket, so one for an absent
+    /// client would wait for ever. There is no replay: the client re-reads when it connects.
+    async fn expire_frames(&self, before: Timestamp) -> Result<u64, StorageError>;
 
     /// Wait until there may be outbox work, or until `timeout` elapses.
     ///
@@ -614,15 +714,24 @@ pub trait Storage: Send + Sync + 'static {
     /// counting them against a working one would abandon the entry again immediately.
     async fn revive_dead(&self, now: Timestamp) -> Result<u64, StorageError>;
 
+    /// Delete up to `limit` abandoned entries queued before `before`, oldest first.
+    async fn purge_dead_letters(
+        &self,
+        before: Timestamp,
+        limit: usize,
+    ) -> Result<u64, StorageError>;
+
     // -- the subscriber circuit breaker ------------------------------------
     /// Record what happened to a notification bound for a subscription.
     ///
     /// `abandoned` is the only outcome that counts against a subscriber: a retry is still in
     /// flight, and a delivery that eventually succeeded is a subscriber that works. A success
-    /// clears the row entirely, so "healthy" is the absence of state rather than a value.
+    /// clears the row, so "healthy" is the absence of state rather than a value. Only the count of
+    /// dropped notifications survives it, until [`Storage::clear_subscriber_health`].
     ///
     /// Returns `true` when this outcome *opened* the breaker, so the dispatcher can say so once
-    /// rather than on every subsequent abandonment.
+    /// rather than on every subsequent abandonment. A subscription that no longer exists has no
+    /// health to record.
     async fn note_delivery(
         &self,
         subscription: &ObjectId,
@@ -634,10 +743,8 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Every subscription with a delivery failure against it, worst first.
     ///
-    /// Read on the write path — [`Fanout`] skips a cut-off subscriber — so it returns only the
-    /// unhealthy, which in a working VTN is no rows at all. It also serves
-    /// `GET /admin/subscribers`, where the ones that are merely failing matter as much as the ones
-    /// already cut off.
+    /// Serves `GET /admin/subscribers`, where the ones that are merely failing matter as much as
+    /// the ones already cut off. In a working VTN that is no rows at all.
     async fn subscriber_health(&self) -> Result<Vec<SubscriberHealth>, StorageError>;
 
     /// Forget every recorded failure, closing every breaker. Returns how many were cleared.
@@ -670,7 +777,7 @@ pub trait Storage: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportStats {
-    /// Reports stored.
+    /// Reports stored, counted up to [`COUNT_CEILING`].
     pub count: u64,
     /// Age in seconds of the oldest one.
     pub oldest_seconds: Option<i64>,
@@ -679,6 +786,12 @@ pub struct ReportStats {
 /// A shared handle to a storage backend.
 pub type SharedStorage = Arc<dyn Storage>;
 
+/// When an event is in force, resolved as it is written. The API refuses an event whose intervals
+/// cannot be resolved; one that got here another way counts as active.
+pub(crate) fn activity(event: &EventRequest, now: Timestamp) -> Activity {
+    Activity::of(event, now).unwrap_or(Activity::Always)
+}
+
 /// The `modificationDateTime` an update that changed something is stamped with: `now`, or one
 /// second past the previous stamp if `now` has not got there yet.
 ///
@@ -686,12 +799,27 @@ pub type SharedStorage = Arc<dyn Storage>;
 /// share a stamp and a client polling on it would never see the second. Strictly advancing costs,
 /// under a burst of updates to one object, a stamp up to that many seconds ahead of the clock —
 /// and buys "a changed object has a changed stamp" without exception.
-pub(crate) fn advanced(
+fn advanced(
     previous: crate::model::Timestamp,
     now: crate::model::Timestamp,
 ) -> crate::model::Timestamp {
     match previous.checked_add_seconds(1) {
         Ok(next) if next > now => next,
         _ => now,
+    }
+}
+
+/// The stamp an update leaves behind: [`advanced`] if it changed something, and otherwise the one
+/// that was there. A `PUT` that changes nothing must not move it, or a client polling on it sees a
+/// change that did not happen.
+pub(crate) fn restamped(
+    previous: crate::model::Timestamp,
+    unchanged: bool,
+    now: crate::model::Timestamp,
+) -> crate::model::Timestamp {
+    if unchanged {
+        previous
+    } else {
+        advanced(previous, now)
     }
 }

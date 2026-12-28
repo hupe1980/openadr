@@ -165,7 +165,7 @@ impl Keycloak {
 
         // The client a deployment would actually configure: service account, OpenADR's scopes, and
         // an **audience mapper** naming the VTN. Keycloak puts no `aud` on a `client_credentials`
-        // token without one — which is how D-114 was found, and why the bare client below exists.
+        // token without one (D-114), hence the bare client below.
         self.admin_post(
             &admin,
             &format!("/{REALM}/clients"),
@@ -191,8 +191,8 @@ impl Keycloak {
         )
         .await;
 
-        // The same client with no audience mapper, which is Keycloak's default and the token shape
-        // that used to be accepted by a VTN configured to require an audience.
+        // The same client with no audience mapper, which is Keycloak's default. A VTN that requires an
+        // audience must refuse its tokens.
         self.admin_post(
             &admin,
             &format!("/{REALM}/clients"),

@@ -47,10 +47,8 @@ async fn a_ven_finds_a_vtn_that_advertises_itself() {
         format!("{instance}._openadr3._tcp.local.")
     );
 
-    // Browsing blocks, so it goes on a blocking thread rather than stalling the runtime.
-    let found = tokio::task::spawn_blocking(|| discover(Duration::from_secs(5)))
+    let found = discover(Duration::from_secs(5))
         .await
-        .expect("the browse task panicked")
         .expect("the browser could not start");
 
     let Some(discovered) = found.iter().find(|s| s.instance == instance) else {

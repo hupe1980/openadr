@@ -11,9 +11,11 @@
 //!   a JWKS full of RSA public keys is the classic confusion attack: the "signature" is then an
 //!   HMAC over a key the attacker can read. The algorithm accepted for a `kid` is derived from the
 //!   JWK, and a symmetric key in a JWKS is refused outright.
-//! * **Rotation is a cache miss, not a timer.** An unknown `kid` refetches the JWKS, rate-limited so
-//!   that a stream of nonsense tokens cannot turn the VTN into a load generator pointed at the
-//!   authorization server. The cache also expires, so a key that was *withdrawn* stops working.
+//! * **Rotation is a cache miss, not a timer.** An unknown `kid` refetches the JWKS, once however
+//!   many requests are waiting, and rate-limited so that a stream of nonsense tokens cannot turn the
+//!   VTN into a load generator pointed at the authorization server. A key already held keeps
+//!   answering while the set is refreshed behind it, up to a maximum age, so a key that was
+//!   *withdrawn* stops working.
 //! * **`clientID` is a configurable claim.** Keycloak puts it in `azp`, others in `client_id`, some
 //!   only in `sub`, and the specification says only that the VTN discovers it "by means not
 //!   specified here" `[Def §VEN Created Object Privacy]`.
@@ -24,7 +26,7 @@
 //! outside its stated purpose, which is the whole reason those members exist.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -32,7 +34,8 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk};
 use serde_json::Value;
 
 use super::{AuthError, Authenticator, Principal, Scopes};
-use crate::model::ClientId;
+use crate::core::{Clock, SystemClock};
+use crate::model::{ClientId, Timestamp};
 
 /// How tokens from an external authorization server are validated.
 #[derive(Debug, Clone)]
@@ -56,11 +59,13 @@ pub struct JwtConfig {
     pub scope_claims: Vec<String>,
     /// Tolerance for clock skew between the VTN and the authorization server.
     pub leeway: Duration,
-    /// How long a fetched key set is used before it is fetched again.
-    ///
-    /// This is what bounds how long a *withdrawn* key keeps working, so it is a revocation window
-    /// rather than a cache tuning knob.
+    /// How old a key set may grow before the next token has it fetched again, in the background.
     pub refresh_after: Duration,
+    /// How old a key set may be and still answer.
+    ///
+    /// This bounds how long a *withdrawn* key keeps working, and how long the VTN outlives its
+    /// authorization server. Past it a token waits for a fresh set.
+    pub max_age: Duration,
     /// Shortest interval between two fetches provoked by an unknown `kid`.
     ///
     /// Without it, a stream of tokens naming random key ids is a request amplifier aimed at the
@@ -82,6 +87,7 @@ impl JwtConfig {
             scope_claims: vec!["scope".into(), "scp".into()],
             leeway: Duration::from_secs(60),
             refresh_after: Duration::from_secs(15 * 60),
+            max_age: Duration::from_secs(60 * 60),
             min_refresh_interval: Duration::from_secs(30),
             timeout: Duration::from_secs(10),
         }
@@ -119,22 +125,37 @@ struct VerifyingKey {
     algorithm: Algorithm,
 }
 
+#[derive(Default)]
 struct KeyCache {
     keys: HashMap<String, VerifyingKey>,
-    /// When the key set last came back. This is the *revocation* window's anchor: a withdrawn key
-    /// keeps working until `refresh_after` past it.
-    fetched_at: Option<Instant>,
-    /// When a fetch was last *attempted*, successfully or not — the *anti-amplification* window's
-    /// anchor, and a separate field on purpose. Anchored on success, the limit would not apply
-    /// while the authorization server is down, which is when it matters (D-137).
+    /// When the key set last came back, by the injected clock.
+    fetched_at: Option<Timestamp>,
+    /// When a fetch was last *attempted*, successfully or not. Separate from `fetched_at`: anchored
+    /// on success, the rate limit would not apply while the authorization server is down, which is
+    /// when it matters (D-137). Pacing, so monotonic.
     attempted_at: Option<Instant>,
 }
 
 /// Validates JWTs issued by an external authorization server.
 pub struct JwtAuthenticator {
     config: JwtConfig,
+    clock: Arc<dyn Clock>,
     http: reqwest::Client,
-    cache: RwLock<KeyCache>,
+    cache: Arc<RwLock<KeyCache>>,
+    /// Held by the one fetch in flight; whoever needs its result waits here.
+    fetching: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What the cached set says about a `kid`.
+enum Held {
+    /// Held, and recent.
+    Fresh(VerifyingKey),
+    /// Held, due for a refresh, and still within its maximum age.
+    Stale(VerifyingKey),
+    /// Not held, by a set recent enough to be believed.
+    Unknown,
+    /// No set recent enough to say.
+    Nothing,
 }
 
 impl std::fmt::Debug for JwtAuthenticator {
@@ -161,134 +182,111 @@ impl JwtAuthenticator {
         Ok(Self {
             config,
             http,
-            cache: RwLock::new(KeyCache {
-                keys: HashMap::new(),
-                fetched_at: None,
-                attempted_at: None,
-            }),
+            clock: Arc::new(SystemClock),
+            cache: Arc::default(),
+            fetching: Arc::default(),
         })
+    }
+
+    /// Judge tokens and key ages by this clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The verifying key for a `kid`, refetching the key set if it is unknown or stale.
     async fn key_for(&self, kid: &str) -> Result<VerifyingKey, AuthError> {
-        {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let held = cache.keys.get(kid).cloned();
-            let fresh = cache
-                .fetched_at
-                .is_some_and(|at| at.elapsed() < self.config.refresh_after);
-            if fresh && let Some(key) = held {
+        match self.held(kid) {
+            Held::Fresh(key) => return Ok(key),
+            Held::Stale(key) => {
+                // Behind the answer, and skipped if a fetch is already running.
+                if let Ok(turn) = self.fetching.clone().try_lock_owned()
+                    && self.may_fetch()
+                {
+                    drop(self.fetch(turn));
+                }
                 return Ok(key);
             }
-            if cache
-                .attempted_at
-                .is_some_and(|at| at.elapsed() < self.config.min_refresh_interval)
-            {
-                // Too soon to fetch again. An unknown `kid` on a set this recent is a bad token
-                // rather than a rotation, and refusing it is what stops a stream of nonsense ids
-                // becoming a load generator aimed at the authorization server.
-                //
-                // A key we *do* hold is served from the stale set instead of refused. Reaching
-                // here with one at all needs `refresh_after` below `min_refresh_interval` — a
-                // revocation window shorter than the anti-amplification window, which is a
-                // configuration contradiction. Resolving it by rejecting valid tokens would take
-                // the whole VTN down for the difference between the two.
-                if let Some(key) = held {
-                    return Ok(key);
-                }
-                // Nothing held. Which answer that is depends on why: a *current* set that does not
-                // name this `kid` is a bad token, and a set we could not refresh is a VTN that
-                // cannot tell. Saying "invalid" in the second case sends an operator hunting for a
-                // credential problem while their authorization server is down (D-137).
-                return Err(if fresh {
-                    AuthError::Invalid
-                } else {
-                    AuthError::Unavailable(format!(
-                        "the key set from {} is stale and could not be refreshed",
-                        self.config.jwks_url
-                    ))
-                });
-            }
+            Held::Unknown | Held::Nothing => {}
         }
-
-        self.refresh().await?;
-        self.cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys
-            .get(kid)
-            .cloned()
-            .ok_or(AuthError::Invalid)
+        // Everyone else who needs the same set waits here, and finds it cached.
+        let turn = self.fetching.clone().lock_owned().await;
+        let failure = match self.held(kid) {
+            Held::Fresh(key) | Held::Stale(key) => return Ok(key),
+            _ if self.may_fetch() => self.fetch(turn).await.unwrap_or_else(|e| {
+                Err(AuthError::Unavailable(format!(
+                    "the JWKS fetch failed: {e}"
+                )))
+            }),
+            _ => Ok(()),
+        };
+        match (self.held(kid), failure) {
+            (Held::Fresh(key) | Held::Stale(key), _) => Ok(key),
+            // Nothing current to judge by. Saying "invalid" would send an operator hunting for a
+            // credential problem while the authorization server is down (D-137).
+            (_, Err(e)) => Err(e),
+            // A current set that does not name this `kid`: a bad token, not a rotation.
+            (Held::Unknown, Ok(())) => Err(AuthError::Invalid),
+            (Held::Nothing, Ok(())) => Err(AuthError::Unavailable(format!(
+                "the key set from {} could not be refreshed",
+                self.config.jwks_url
+            ))),
+        }
     }
 
-    /// Fetch and replace the key set.
+    fn held(&self, kid: &str) -> Held {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let Some(fetched_at) = cache.fetched_at else {
+            return Held::Nothing;
+        };
+        // A clock set back says nothing about age, so the set is refreshed but still believed.
+        let elapsed = self.clock.now().as_nanosecond() - fetched_at.as_nanosecond();
+        let older_than = |limit: Duration| elapsed >= limit.as_nanos() as i128;
+        if older_than(self.config.max_age) {
+            return Held::Nothing;
+        }
+        let fresh = elapsed >= 0 && !older_than(self.config.refresh_after);
+        match cache.keys.get(kid) {
+            Some(key) if fresh => Held::Fresh(key.clone()),
+            Some(key) => Held::Stale(key.clone()),
+            None if fresh => Held::Unknown,
+            None => Held::Nothing,
+        }
+    }
+
+    /// Whether the last attempt is long enough ago for another.
+    fn may_fetch(&self) -> bool {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        cache
+            .attempted_at
+            .is_none_or(|at| at.elapsed() >= self.config.min_refresh_interval)
+    }
+
+    /// Fetch the key set in a task of its own, holding the turn until it is cached.
     ///
-    /// The attempt is recorded before the request goes out, so a failure counts against
-    /// `min_refresh_interval` exactly as a success does. It is also what narrows the window in
-    /// which several concurrent misses each start their own fetch.
-    async fn refresh(&self) -> Result<(), AuthError> {
+    /// A task, because the request that asked may be abandoned by its client, and the requests
+    /// waiting on the same set must not lose it.
+    fn fetch(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> tokio::task::JoinHandle<Result<(), AuthError>> {
+        // Recorded before the request goes out, so a failure counts as a success does.
         self.cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .attempted_at = Some(Instant::now());
-
-        let response = self
-            .http
-            .get(&self.config.jwks_url)
-            .send()
-            .await
-            .map_err(|e| AuthError::Unavailable(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(AuthError::Unavailable(format!(
-                "{} returned {}",
-                self.config.jwks_url,
-                response.status()
-            )));
-        }
-        let set: jwk::JwkSet = response
-            .json()
-            .await
-            .map_err(|e| AuthError::Unavailable(format!("unreadable JWKS: {e}")))?;
-
-        let mut keys = HashMap::new();
-        for key in &set.keys {
-            let Some(kid) = key.common.key_id.clone() else {
-                // A key with no `kid` cannot be selected by one, and selecting by trial would mean
-                // trying every key against every token.
-                continue;
-            };
-            if !usable_for_verification(key) {
-                tracing::debug!(%kid, "ignoring a JWKS key its publisher did not offer for signatures");
-                continue;
-            }
-            let Some(algorithm) = algorithm_of(key) else {
-                tracing::warn!(%kid, "ignoring a JWKS key whose algorithm is unusable here");
-                continue;
-            };
-            match DecodingKey::from_jwk(key) {
-                Ok(decoding) => {
-                    keys.insert(
-                        kid,
-                        VerifyingKey {
-                            key: decoding,
-                            algorithm,
-                        },
-                    );
-                }
-                Err(e) => tracing::warn!(%kid, error = %e, "ignoring an unreadable JWKS key"),
-            }
-        }
-        if keys.is_empty() {
-            return Err(AuthError::Unavailable(format!(
-                "{} published no usable keys",
-                self.config.jwks_url
-            )));
-        }
-
-        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        cache.keys = keys;
-        cache.fetched_at = Some(Instant::now());
-        Ok(())
+        let (http, url) = (self.http.clone(), self.config.jwks_url.clone());
+        let (cache, clock) = (self.cache.clone(), self.clock.clone());
+        tokio::spawn(async move {
+            let _turn = turn;
+            let keys = fetch_keys(&http, &url)
+                .await
+                .inspect_err(|e| tracing::warn!(error = %e, "could not refresh the key set"))?;
+            let mut cache = cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.keys = keys;
+            cache.fetched_at = Some(clock.now());
+            Ok(())
+        })
     }
 
     /// Turn a validated claim set into a principal.
@@ -298,6 +296,8 @@ impl JwtAuthenticator {
             .client_id_claims
             .iter()
             .find_map(|name| claims.get(name).and_then(Value::as_str))
+            // PostgreSQL text cannot hold U+0000, and nobody is named with one.
+            .filter(|raw| !raw.contains('\0'))
             .and_then(|raw| ClientId::new(raw).ok());
 
         let scopes = self
@@ -311,8 +311,8 @@ impl JwtAuthenticator {
         // `exp` was checked by validation; here it only says when a connection must end.
         let expires_at = claims
             .get("exp")
-            .and_then(Value::as_i64)
-            .and_then(|exp| crate::model::Timestamp::from_second(exp).ok());
+            .and_then(Value::as_f64)
+            .and_then(|exp| Timestamp::from_second(exp as i64).ok());
 
         Ok(Principal {
             client_id,
@@ -320,6 +320,66 @@ impl JwtAuthenticator {
             expires_at,
         })
     }
+}
+
+/// Read the usable keys of a published set.
+async fn fetch_keys(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<HashMap<String, VerifyingKey>, AuthError> {
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| AuthError::Unavailable(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(AuthError::Unavailable(format!(
+            "{} returned {}",
+            url,
+            response.status()
+        )));
+    }
+    let set: jwk::JwkSet = response
+        .json()
+        .await
+        .map_err(|e| AuthError::Unavailable(format!("unreadable JWKS: {e}")))?;
+
+    let mut keys = HashMap::new();
+    for key in &set.keys {
+        let Some(kid) = key.common.key_id.clone() else {
+            // A key with no `kid` cannot be selected by one, and selecting by trial would mean
+            // trying every key against every token.
+            continue;
+        };
+        if !usable_for_verification(key) {
+            tracing::debug!(%kid, "ignoring a JWKS key its publisher did not offer for signatures");
+            continue;
+        }
+        let Some(algorithm) = algorithm_of(key) else {
+            tracing::warn!(%kid, "ignoring a JWKS key whose algorithm is unusable here");
+            continue;
+        };
+        match DecodingKey::from_jwk(key) {
+            Ok(decoding) => {
+                keys.insert(
+                    kid,
+                    VerifyingKey {
+                        key: decoding,
+                        algorithm,
+                    },
+                );
+            }
+            Err(e) => tracing::warn!(%kid, error = %e, "ignoring an unreadable JWKS key"),
+        }
+    }
+    if keys.is_empty() {
+        return Err(AuthError::Unavailable(format!(
+            "{} published no usable keys",
+            url
+        )));
+    }
+
+    Ok(keys)
 }
 
 /// Whether the key's publisher offered it for verifying signatures.
@@ -408,10 +468,8 @@ impl Authenticator for JwtAuthenticator {
         let key = self.key_for(&kid).await?;
 
         let mut validation = Validation::new(key.algorithm);
-        validation.leeway = self.config.leeway.as_secs();
-        // Off by default in `jsonwebtoken`, which means a token whose validity *starts* tomorrow is
-        // accepted today. Leeway still applies, so a small clock difference is not a refusal.
-        validation.validate_nbf = true;
+        // `exp` and `nbf` are checked below, against this VTN's clock.
+        validation.validate_exp = false;
         // `set_issuer` and `set_audience` check a claim the token *carries*: `jsonwebtoken`'s
         // validator matches `(present, configured)` and lets `(absent, configured)` fall through to
         // `Ok`. So a token with no `aud` at all passes an audience check, and one with no `iss`
@@ -430,13 +488,20 @@ impl Authenticator for JwtAuthenticator {
             validation.required_spec_claims.insert("aud".to_string());
         }
 
-        match jsonwebtoken::decode::<Value>(token, &key.key, &validation) {
-            Ok(data) => self.principal(&data.claims),
-            Err(e) => Err(match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
-                _ => AuthError::Invalid,
-            }),
-        }
+        let claims = jsonwebtoken::decode::<Value>(token, &key.key, &validation)
+            .map_err(|_| AuthError::Invalid)?
+            .claims;
+        let claim = |name| match claims.get(name) {
+            None => Ok(None),
+            Some(value) => value.as_f64().map(Some).ok_or(AuthError::Invalid),
+        };
+        super::check_validity(
+            claim("exp")?,
+            claim("nbf")?,
+            self.clock.now(),
+            self.config.leeway,
+        )?;
+        self.principal(&claims)
     }
 
     fn token_url(&self) -> String {
@@ -519,6 +584,10 @@ mod tests {
         let plain = auth.principal(&json!({"sub": "ven-9"})).unwrap();
         assert_eq!(plain.client_id.unwrap().as_str(), "ven-9");
         assert!(plain.scopes.is_empty());
+
+        // No database column holds this one, so it names nobody.
+        let nul = auth.principal(&json!({"sub": "ven\0"})).unwrap();
+        assert_eq!(nul.client_id, None);
     }
 
     #[tokio::test]

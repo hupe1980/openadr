@@ -14,7 +14,7 @@ use axum::{
 };
 
 use crate::core::{Access, Grant, Role};
-use crate::model::{AuthServerInfo, ObjectId, ObjectType, Problem, Target};
+use crate::model::{AuthServerInfo, ObjectId, ObjectType, Problem, Target, Timestamp};
 use crate::schema::{self, PayloadGroup, Policy};
 
 use super::{
@@ -22,13 +22,14 @@ use super::{
     auth::{Scope, bearer_from_header},
     etag::Cached,
     notify::Fanout,
-    store::Page,
+    store::{Page, Position, Positioned},
 };
 
 pub mod broker;
 pub mod events;
 pub mod notifiers;
 pub mod programs;
+pub(crate) mod references;
 pub mod reports;
 pub mod resources;
 pub mod subscriptions;
@@ -54,7 +55,12 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Whether the caller is business logic.
+    /// Whether the caller reads every object: `read_all`.
+    pub fn reads_everything(&self) -> bool {
+        self.principal.reads_everything()
+    }
+
+    /// Whether the caller writes as business logic.
     ///
     /// From the scopes, which is where the specification puts the distinction — and which needs no
     /// database.
@@ -66,7 +72,7 @@ impl Ctx {
     pub async fn role(&self) -> Role {
         self.role
             .get_or_init(|| async {
-                match (&self.principal.client_id, self.is_business_logic()) {
+                match (&self.principal.client_id, self.reads_everything()) {
                     (_, true) => Role::BusinessLogic,
                     (Some(client_id), false) => {
                         // Fail closed: a client whose grant cannot be read sees only untargeted
@@ -111,7 +117,7 @@ impl Ctx {
     ///
     /// `read_bl` opens this gate and nothing beyond it. It is the notifier-metadata scope, not an
     /// identity: a credential carrying only `read_bl` passes here and is then read as an ordinary
-    /// identified client, so object privacy applies to it in full (D-121). What it uniquely buys is
+    /// identified client, so object privacy applies to it in full. What it uniquely buys is
     /// [`Scope::ReadBl`] on the five collection-topic endpoints, which ask for it by name.
     pub fn require_read(&self) -> Result<(), ApiError> {
         if self.principal.scopes.contains_any(&[
@@ -152,7 +158,7 @@ impl Ctx {
     /// parameter.
     pub fn owned_access(&self, requested: Vec<Target>) -> Access {
         let role = match &self.principal.client_id {
-            _ if self.is_business_logic() => Role::BusinessLogic,
+            _ if self.reads_everything() => Role::BusinessLogic,
             Some(client_id) => Role::Ven {
                 client_id: client_id.clone(),
                 grant: Grant::empty(),
@@ -177,6 +183,10 @@ impl FromRequestParts<AppState> for Ctx {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // As `refuse_nul` does for a body.
+        if parts.uri.query().is_some_and(|q| q.contains("%00")) {
+            return Err(ApiError::BadRequest("the query contains U+0000".into()));
+        }
         let bearer = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -262,9 +272,8 @@ impl Params {
             .collect()
     }
 
-    /// The `skip` and `limit` parameters, validated against the schema's bounds.
-    /// `skip` and `limit` `[Def §Pagination]`: `limit` defaults to 50 and is capped at the page
-    /// size this VTN serves, never refused for being large `[CL API-16]`.
+    /// `skip`, `limit` and `cursor` `[Def §Pagination]`: `limit` defaults to 50 and is capped at the
+    /// page size this VTN serves, never refused for being large `[CL API-16]`.
     pub fn page(&self) -> Result<Page, ApiError> {
         let skip = self.parse_one::<i64>("skip")?.unwrap_or(0);
         if skip < 0 {
@@ -277,9 +286,24 @@ impl Params {
             return Err(ApiError::BadRequest("limit must not be negative".into()));
         }
         Ok(Page {
+            after: self.parse_one::<Cursor>("cursor")?.map(|c| c.after),
             skip: skip as usize,
             limit: (limit as usize).min(Page::MAX_LIMIT),
         })
+    }
+
+    /// The instant `?active=true` filters by: `now`, or on a later page the one the first used.
+    ///
+    /// An event that ends while a client walks the collection is in every page or in none, as the
+    /// walk began.
+    pub fn active_at(&self, now: Timestamp) -> Result<Option<Timestamp>, ApiError> {
+        if self.active()? != Some(true) {
+            return Ok(None);
+        }
+        let begun = self
+            .parse_one::<Cursor>("cursor")?
+            .and_then(|c| c.active_at);
+        Ok(Some(begun.unwrap_or(now)))
     }
 
     /// The `active` parameter.
@@ -296,6 +320,51 @@ impl Params {
                     .map_err(|_| ApiError::BadRequest(format!("unknown object type {o:?}")))
             })
             .collect()
+    }
+}
+
+/// Where a `next` link continues: "with a query param defined by the VTN, such as a cursor"
+/// `[Def §Pagination]`.
+///
+/// It names the last object of the page before, not a count of them. The Definition promises a
+/// client "exactly one representation of each object" over the links it follows; a count keeps that
+/// promise only while nothing is deleted from the pages already read. Opaque to clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cursor {
+    after: Position,
+    /// The instant `?active=true` was judged at when the walk began.
+    active_at: Option<Timestamp>,
+}
+
+impl core::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.", self.after.created.as_second())?;
+        if let Some(at) = self.active_at {
+            write!(f, "{}", at.as_second())?;
+        }
+        write!(f, ".{}", self.after.id)
+    }
+}
+
+impl core::str::FromStr for Cursor {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let read = || {
+            let mut parts = raw.splitn(3, '.');
+            let instant = |s: &str| Timestamp::from_second(s.parse().ok()?).ok();
+            let created = instant(parts.next()?)?;
+            let active_at = match parts.next()? {
+                "" => None,
+                at => Some(instant(at)?),
+            };
+            let id = ObjectId::new(parts.next()?).ok()?;
+            Some(Cursor {
+                after: Position { created, id },
+                active_at,
+            })
+        };
+        read().ok_or("not one this VTN made; follow the `next` link as it was given")
     }
 }
 
@@ -377,14 +446,38 @@ pub fn require_token_media_type(headers: &HeaderMap) -> Result<(), ApiError> {
 pub struct JsonBody(Bytes);
 
 impl JsonBody {
-    /// Parse the body into a request type.
-    pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
+    /// Parse the body into a request type, as this caller may send it.
+    ///
+    /// Takes the caller so no handler can skip the identity rule: every VEN body is held to it.
+    pub fn parse<T: serde::de::DeserializeOwned>(&self, ctx: &Ctx) -> Result<T, ApiError> {
+        if !ctx.is_business_logic() {
+            parse_body::<Claims>(&self.0)?.refuse()?;
+        }
         parse_body(&self.0)
     }
+}
 
-    /// The raw bytes.
-    pub fn bytes(&self) -> &Bytes {
-        &self.0
+/// The identity a request body claims `[Def §VEN Created Object Privacy]`.
+///
+/// "If a VEN request body contains a non-null clientID … the VTN SHALL respond with 403 Forbidden",
+/// on every object and over every path. The request types of `report` and `subscription` have no
+/// such field, so an unread claim would be dropped and the VEN would believe it was heard.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Claims {
+    #[serde(rename = "clientID", default)]
+    client_id: Option<serde::de::IgnoredAny>,
+}
+
+impl Claims {
+    /// Refuse a claim that is there. `null` claims nothing.
+    pub(crate) fn refuse(&self) -> Result<(), ApiError> {
+        match self.client_id {
+            None => Ok(()),
+            Some(_) => Err(ApiError::Forbidden(
+                "a VEN may not set `clientID`; the VTN writes it from the token `[CL API-02]`"
+                    .into(),
+            )),
+        }
     }
 }
 
@@ -409,6 +502,21 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonBody {
     }
 }
 
+/// Refuse U+0000 in a JSON text. PostgreSQL cannot store it, and a client's mistake must not read as an
+/// outage of the database, or be accepted by one backend and not by another.
+pub(crate) fn refuse_nul(json: &[u8]) -> Result<(), ApiError> {
+    let mut rest = json;
+    while let Some(at) = rest.iter().position(|b| *b == b'\\') {
+        let escape = &rest[at + 1..];
+        if escape.starts_with(b"u0000") {
+            return Err(ApiError::BadRequest("a string contains U+0000".into()));
+        }
+        // Over what is escaped, so that an escaped backslash does not start an escape.
+        rest = escape.get(1..).unwrap_or_default();
+    }
+    Ok(())
+}
+
 /// Parse a request body, reporting the offending field rather than "invalid JSON".
 ///
 /// `[Def §Required and Optional Properties]` and `[Def §Message Validation]`: a body missing a
@@ -419,6 +527,7 @@ pub fn parse_body<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> Result<T, Ap
     if bytes.is_empty() {
         return Err(ApiError::BadRequest("a request body is required".into()));
     }
+    refuse_nul(bytes)?;
     // `serde_json::Error` already ends its own message with "at line L column C"; naming the
     // position again in front of it printed it twice in every refusal this VTN has ever sent.
     serde_json::from_slice(bytes).map_err(|e| {
@@ -503,45 +612,92 @@ pub fn ok<T: serde::Serialize>(
 ///
 /// `items` was read with [`Page::probe`] — one more than the page — so whether objects remain is
 /// known without a count. When they do, the response carries `Link: <…>; rel="next"`
-/// `[CL API-15]`: the same collection and query, `skip` advanced by the page. The target is a
-/// relative reference built from the configured base path and the parsed query, never from `Host`
+/// `[CL API-15]`: the same collection and query, continuing after the last object of this page (see
+/// `Cursor`). The target is a relative reference built from the configured base path and the parsed query, never from `Host`
 /// or a forwarding header, so a client behind any proxy resolves it against the URL it used.
-pub fn ok_page<T: serde::Serialize>(
+pub fn ok_page<T: serde::Serialize + Positioned>(
     state: &AppState,
     headers: &HeaderMap,
     params: &Params,
     collection: &str,
     page: Page,
+    items: Vec<T>,
+) -> Result<Response, ApiError> {
+    ok_page_at(state, headers, params, collection, page, None, items)
+}
+
+/// [`ok_page`] for a collection that was filtered by an instant, which the next page must share.
+pub fn ok_page_at<T: serde::Serialize + Positioned>(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &Params,
+    collection: &str,
+    page: Page,
+    active_at: Option<Timestamp>,
     mut items: Vec<T>,
 ) -> Result<Response, ApiError> {
     let more = items.len() > page.limit;
     items.truncate(page.limit);
-    let mut response = ok(state, headers, &items)?;
     // An empty page has no last object for anything to remain after, and a `next` link that does
     // not advance would send a follower round for ever (`?limit=0`).
-    if more && !items.is_empty() {
+    let link = if let (true, Some(last)) = (more, items.last()) {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
-        for (key, value) in params.0.iter().filter(|(key, _)| key != "skip") {
-            query.append_pair(key, value);
+        for (key, value) in &params.0 {
+            if key != "skip" && key != "cursor" {
+                query.append_pair(key, value);
+            }
         }
-        query.append_pair("skip", &(page.skip + items.len()).to_string());
+        let cursor = Cursor {
+            after: last.position(),
+            active_at,
+        };
+        query.append_pair("cursor", &cursor.to_string());
         let link = format!(
             "<{}/{collection}?{}>; rel=\"next\"",
             state.config.base_path.trim_end_matches('/'),
             query.finish()
         );
-        let value = axum::http::HeaderValue::from_str(&link)
+        let link = axum::http::HeaderValue::from_str(&link)
             .map_err(|e| ApiError::Internal(e.to_string()))?;
-        response
-            .headers_mut()
-            .insert(axum::http::header::LINK, value);
-    }
-    Ok(response)
+        Some(link)
+    } else {
+        None
+    };
+    Ok(
+        Cached::linked(&items, link, headers, state.config.http_caching)
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .into_response(),
+    )
 }
 
-/// A `201` with the created object.
-pub fn created<T: serde::Serialize>(value: &T) -> Result<Response, ApiError> {
-    Ok((StatusCode::CREATED, Json(value)).into_response())
+/// A `201` with the created object and where it lives.
+///
+/// `Location` is relative to the configured base path, never built from `Host`, as `Link` is.
+pub fn created<T: serde::Serialize>(
+    state: &AppState,
+    object_type: ObjectType,
+    id: &ObjectId,
+    value: &T,
+) -> Result<Response, ApiError> {
+    let location = format!(
+        "{}/{}/{id}",
+        state.config.base_path.trim_end_matches('/'),
+        object_type.collection()
+    );
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Json(value),
+    )
+        .into_response())
+}
+
+/// A `200` for a `PUT` or a `DELETE`: the object, and no validator.
+///
+/// `If-Match` is not implemented, and an `ETag` on the answer to a write invites a client to believe
+/// it is.
+pub fn written<T: serde::Serialize>(value: &T) -> Response {
+    Json(value).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -632,173 +788,14 @@ pub fn require_owner(
 // Notification plumbing
 // ---------------------------------------------------------------------------
 
-/// Take the snapshot a write to a **targeted** object needs — `program` and `event`.
-///
-/// Called *before* the write, and handed to the storage method, which computes the deliveries and
-/// inserts them in the same transaction as the change. Doing it this way is what makes the
-/// change and the record that it must be announced commit together: a crash cannot leave an event
-/// created and nobody told, which is a failure OpenADR has no way to signal afterwards.
-///
-/// Whether a given VEN may hear about a targeted object is decided by *that VEN's* grant, so this
-/// reading of the snapshot has to sweep the whole fleet. [`fanout_owned`] is the other reading, and
-/// the difference between them is the difference between one indexed lookup and every VEN in the
-/// VTN (D-124).
-///
-/// When there is nothing subscribed and no broker, [`Fanout::is_empty`] short-circuits everything
-/// downstream.
-pub async fn fanout(state: &AppState, object_type: ObjectType) -> Fanout {
-    snapshot(state, object_type, Gate::Targeted).await
-}
-
-/// Take the snapshot a write to an **owned** object needs — `ven`, `resource`, `report` and
-/// `subscription`.
-///
-/// Visibility of these is decided by `clientID` alone `[Def §Object Privacy]`, and no grant enters
-/// into it: a webhook subscriber hears about one only if it owns it, and exactly one VEN topic
-/// carries it — its owner's. So the snapshot is that one VEN, resolved by an indexed lookup, rather
-/// than the fleet sweep [`fanout`] performs. `POST /reports` is the highest-rate write in the
-/// system, and this is what keeps its cost independent of how many VENs the VTN has (D-124).
-///
-/// `owner` is `None` only where the object genuinely has none — a report filed before `clientID`
-/// stamping — and such an object reaches no VEN topic, exactly as it reaches no VEN.
-pub async fn fanout_owned(
-    state: &AppState,
-    object_type: ObjectType,
-    owner: Option<&crate::model::ClientId>,
-) -> Fanout {
-    debug_assert!(
-        matches!(
-            object_type,
-            ObjectType::Ven | ObjectType::Resource | ObjectType::Report | ObjectType::Subscription
-        ),
-        "{object_type} is gated by targeting, not by ownership; use `fanout`"
-    );
-    snapshot(state, object_type, Gate::Owned(owner)).await
-}
-
-/// Which rule will decide who hears, and therefore what the snapshot has to carry.
-#[derive(Debug, Clone, Copy)]
-enum Gate<'a> {
-    /// Targeting: every VEN's grant is a possible admission, so all of them are needed.
-    Targeted,
-    /// Ownership: only this client's VEN is, so only its row is.
-    Owned(Option<&'a crate::model::ClientId>),
-}
-
-async fn snapshot(state: &AppState, object_type: ObjectType, gate: Gate<'_>) -> Fanout {
-    // Narrowed by the database — `objectOperations.objects` is indexed on both SQL backends — so a
-    // `POST /reports` from a fleet of VENs does not walk every event subscription in the VTN.
-    //
-    // `announces` rather than `object_type`, because a delete announces its cascade too: dropping a
-    // programme tells a subscriber watching only REPORT deletes about every report that went with
-    // it. Narrowing to the written type alone would silence exactly those subscribers silently.
-    //
-    // Its own query rather than `list_subscriptions`, because it needs one thing the API does not:
-    // what *kind* of client owns each subscription (`OwnerKind`).
-    let subscriptions = match state.storage.subscribers(object_type.announces()).await {
-        Ok(s) => s,
-        Err(e) => {
-            // Fail open on the fan-out rather than on the write: a subscriber that is not told is
-            // recoverable by polling, a write that is refused is not.
-            tracing::error!(error = %e, "could not load subscriptions for notification");
-            Vec::new()
-        }
-    };
-
+/// How a write made now announces itself. Whom to is the backend's to find out, inside the write.
+pub fn fanout(state: &AppState) -> Fanout {
     let topics = state
         .config
         .mqtt
         .is_some()
         .then(|| super::notify::Topics::new(state.config.mqtt_topic_prefix.clone()));
-
-    // Subscribers the breaker has cut off are dropped before anything else is done for them: a
-    // permanently dead endpoint would otherwise cost `max_attempts` HTTP round trips per write for
-    // ever, and abandonment is per-notification and cannot see the pattern (D-096). In a working
-    // VTN this query returns no rows.
-    let now = state.clock.now();
-    let subscriptions = match state.storage.subscriber_health().await {
-        Ok(health) if !health.is_empty() => {
-            let cut_off: Vec<&ObjectId> = health
-                .iter()
-                .filter(|h| h.is_cut_off(now))
-                .map(|h| &h.subscription_id)
-                .collect();
-            subscriptions
-                .into_iter()
-                .filter(|s| {
-                    let suppressed = cut_off.contains(&&s.subscription.id);
-                    if suppressed {
-                        tracing::debug!(
-                            subscription = %s.subscription.id,
-                            "subscriber is cut off; not queueing"
-                        );
-                    }
-                    !suppressed
-                })
-                .collect()
-        }
-        Ok(_) => subscriptions,
-        Err(e) => {
-            // Fail *open*: a breaker that cannot be read must not silence every subscriber.
-            tracing::error!(error = %e, "could not read subscriber health; not suppressing anyone");
-            subscriptions
-        }
-    };
-
-    // The VEN index is only worth reading when something will read it: the broker fan-out walks it
-    // by construction, and a webhook subscriber's visibility of a *targeted* object is decided by
-    // its grant. With neither, a VTN that has no subscribers and no broker — which is most of them,
-    // most of the time — pays nothing on the write path at all.
-    if subscriptions.is_empty() && topics.is_none() {
-        return Fanout::none();
-    }
-
-    let grants = match gate {
-        // One sweep of the grants, not one lookup per subscriber.
-        Gate::Targeted => state.storage.all_grants().await.unwrap_or_default(),
-        // One row, or none. An owned object reaches its owner's VEN topic and no other, and no
-        // grant decides anything about it — so the fleet is not merely unnecessary here, it is
-        // unread.
-        Gate::Owned(None) => Vec::new(),
-        Gate::Owned(Some(client_id)) => match state.storage.get_ven_by_client(client_id).await {
-            Ok(Some(ven)) => vec![(ven.id, ven.client_id, Grant::empty())],
-            // A client with no VEN object owns no VEN topic. Its webhook subscriptions are
-            // unaffected: ownership is decided from the object, not from this index.
-            Ok(None) => Vec::new(),
-            Err(e) => {
-                tracing::error!(error = %e, %client_id, "could not resolve the owner's VEN");
-                Vec::new()
-            }
-        },
-    };
-    let by_client: std::collections::BTreeMap<_, _> = grants
-        .iter()
-        .map(|(_, client_id, grant)| (client_id.clone(), grant.clone()))
-        .collect();
-
-    let subscribers = subscriptions
-        .into_iter()
-        .map(|subscriber| {
-            let role = if subscriber.owner.is_business_logic() {
-                // Business logic reads every object whatever its targets `[Def §Object Privacy]`,
-                // and a subscription is a standing read. Evaluating it as a VEN gave it an empty
-                // grant, which admits untargeted objects and nothing else — so a utility's own
-                // integration heard about none of its own targeted events, silently.
-                Role::BusinessLogic
-            } else {
-                Role::Ven {
-                    client_id: subscriber.subscription.client_id.clone(),
-                    grant: by_client
-                        .get(&subscriber.subscription.client_id)
-                        .cloned()
-                        .unwrap_or_else(Grant::empty),
-                }
-            };
-            (subscriber.subscription, role)
-        })
-        .collect();
-
-    Fanout::new(subscribers, grants, topics, now)
+    Fanout::new(state.clock.now(), topics, state.config.subscriber_limits)
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,16 +1181,64 @@ mod tests {
         // `[Def §Pagination]` `[CL API-16]`.
         assert_eq!(
             Params::parse(Some("limit=10&skip=5")).page().unwrap(),
-            Page { skip: 5, limit: 10 }
+            Page {
+                after: None,
+                skip: 5,
+                limit: 10
+            }
         );
         assert_eq!(
             Params::parse(Some("limit=51")).page().unwrap(),
-            Page { skip: 0, limit: 50 }
+            Page {
+                after: None,
+                skip: 0,
+                limit: 50
+            }
         );
         assert!(Params::parse(Some("limit=-1")).page().is_err());
         assert!(Params::parse(Some("skip=-1")).page().is_err());
         assert!(Params::parse(Some("limit=abc")).page().is_err());
         assert_eq!(Params::parse(None).page().unwrap(), Page::default());
+    }
+
+    #[test]
+    fn a_cursor_survives_the_link_and_nothing_else_is_one() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let cursor = Cursor {
+            after: Position {
+                created: at("2026-01-01T00:00:00Z"),
+                id: "evt-00000007".parse().unwrap(),
+            },
+            active_at: Some(at("2026-01-02T00:00:00Z")),
+        };
+        for cursor in [
+            cursor.clone(),
+            Cursor {
+                active_at: None,
+                ..cursor
+            },
+        ] {
+            let query = format!("active=true&cursor={cursor}");
+            let p = Params::parse(Some(&query));
+            assert_eq!(p.page().unwrap().after, Some(cursor.after.clone()));
+            let now = at("2026-06-01T00:00:00Z");
+            let expected = cursor.active_at.unwrap_or(now);
+            assert_eq!(p.active_at(now).unwrap(), Some(expected));
+        }
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "x..evt-1",
+            "1.x.evt-1",
+            "1..",
+            "1..a b",
+            "1..a.b",
+        ] {
+            let query = format!("cursor={bad}");
+            let page = Params::parse(Some(&query)).page();
+            assert!(matches!(page, Err(ApiError::BadRequest(_))), "{bad:?}");
+        }
     }
 
     #[test]

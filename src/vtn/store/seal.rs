@@ -12,10 +12,22 @@
 //! system. A credential belonging to a third party should not be recoverable from any of them, which
 //! is why webhook providers that hold subscriber secrets encrypt the field rather than the volume.
 //!
+//! ## Rotating the key
+//!
+//! A [`Sealer`] holds one active key, which seals, and any number of retired ones, which only open.
+//! Every sealed value names its key, so a rotation is: put the new key first and keep the old one
+//! behind it; let the store re-seal what the old one sealed; drop the old one. Without the names a
+//! lost key and a wrong one look the same, and without the second key changing it is losing it.
+//!
+//! Each value is also bound to the subscription it belongs to. Somebody who can write the database
+//! but not read the key could otherwise copy one subscriber's sealed token into a subscription of
+//! their own and have the VTN decrypt it and post it to them.
+//!
 //! ## Where it applies, and where it deliberately does not
 //!
 //! Two places put this value on disk and both are sealed: the `subscription` row's document, and the
-//! `outbox` row's `bearer_token` column, which the fan-out derives from it. [`MemoryStorage`] seals
+//! `outbox` row's `bearer_token` column, which the fan-out derives from it. The queued notification
+//! never holds one (the fan-out strips it). [`MemoryStorage`] seals
 //! nothing, because "at rest" is the whole claim and an in-memory map is not at rest — sealing it
 //! would be ceremony that makes the guarantee *look* uniform while protecting nothing.
 //!
@@ -26,6 +38,7 @@
 //! [`MemoryStorage`]: super::MemoryStorage
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::digest;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use super::StorageError;
@@ -50,7 +63,7 @@ pub enum Sealer {
     #[default]
     Plain,
     /// Seal with AES-256-GCM.
-    Aead(std::sync::Arc<Aead>),
+    Aead(std::sync::Arc<Keys>),
 }
 
 impl core::fmt::Debug for Sealer {
@@ -58,19 +71,32 @@ impl core::fmt::Debug for Sealer {
         // Never render the key, not even its length.
         f.write_str(match self {
             Sealer::Plain => "Sealer::Plain",
-            Sealer::Aead(_) => "Sealer::Aead(<key>)",
+            Sealer::Aead(_) => "Sealer::Aead(<keys>)",
         })
     }
 }
 
-/// An AES-256-GCM key and the randomness that gives each sealing its own nonce.
+/// The keys, and the randomness that gives each sealing its own nonce.
 ///
 /// No `Debug`: the whole point of [`Sealer`]'s hand-written one is that no derive anywhere can
 /// start rendering key material into a log line.
 #[allow(missing_debug_implementations)]
-pub struct Aead {
-    key: LessSafeKey,
+pub struct Keys {
+    /// By identifier, the active one first. Never empty.
+    keys: Vec<(String, LessSafeKey)>,
     rng: SystemRandom,
+}
+
+/// What a sealed value says it was sealed with: a hash of the key, so an operator never has to
+/// invent or keep track of a name.
+fn key_id(key: &[u8]) -> String {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(b"openadr storage key id\0");
+    hash.update(key);
+    hash.finish().as_ref()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl Sealer {
@@ -79,21 +105,31 @@ impl Sealer {
         Self::Plain
     }
 
-    /// A sealer built from exactly 32 bytes of key material.
+    /// A sealer over 32-byte keys: the first seals, every one opens. No keys is [`Sealer::plain`].
     ///
-    /// The key is the operator's to manage. There is no derivation from a passphrase here on
+    /// The keys are the operator's to manage. There is no derivation from a passphrase here on
     /// purpose: a key-derivation function has parameters, and parameters that live in this crate
     /// are parameters an operator cannot change when the advice about them changes.
-    pub fn with_key(key: &[u8]) -> Result<Self, StorageError> {
-        let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| {
-            StorageError::Unavailable(format!(
-                "a storage encryption key must be exactly {} bytes; got {}",
-                AES_256_GCM.key_len(),
-                key.len()
-            ))
-        })?;
-        Ok(Self::Aead(std::sync::Arc::new(Aead {
-            key: LessSafeKey::new(unbound),
+    pub fn with_keys(keys: &[impl AsRef<[u8]>]) -> Result<Self, StorageError> {
+        if keys.is_empty() {
+            return Ok(Self::Plain);
+        }
+        let keys = keys
+            .iter()
+            .map(|key| {
+                let key = key.as_ref();
+                let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| {
+                    StorageError::Unavailable(format!(
+                        "a storage encryption key must be exactly {} bytes; got {}",
+                        AES_256_GCM.key_len(),
+                        key.len()
+                    ))
+                })?;
+                Ok((key_id(key), LessSafeKey::new(unbound)))
+            })
+            .collect::<Result<_, StorageError>>()?;
+        Ok(Self::Aead(std::sync::Arc::new(Keys {
+            keys,
             rng: SystemRandom::new(),
         })))
     }
@@ -103,87 +139,93 @@ impl Sealer {
         matches!(self, Sealer::Aead(_))
     }
 
-    /// Seal a value for storage.
-    pub fn seal(&self, plaintext: &str) -> Result<String, StorageError> {
-        let Sealer::Aead(aead) = self else {
+    /// What every value the active key sealed starts with, or `None` if nothing is sealed.
+    pub(crate) fn active_prefix(&self) -> Option<String> {
+        match self {
+            Sealer::Plain => None,
+            Sealer::Aead(keys) => Some(format!("{V1}{}:", keys.keys[0].0)),
+        }
+    }
+
+    /// Seal `subscription`'s credential for storage.
+    pub fn seal(&self, plaintext: &str, subscription: &str) -> Result<String, StorageError> {
+        let Sealer::Aead(keys) = self else {
             return Ok(plaintext.to_string());
         };
+        let (id, key) = &keys.keys[0];
         let mut nonce = [0u8; NONCE];
-        aead.rng
+        keys.rng
             .fill(&mut nonce)
             .map_err(|_| StorageError::Unavailable("no randomness for a nonce".into()))?;
 
         let mut buffer = plaintext.as_bytes().to_vec();
-        aead.key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::empty(),
-                &mut buffer,
-            )
-            .map_err(|_| StorageError::Unavailable("could not seal a stored credential".into()))?;
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(subscription.as_bytes()),
+            &mut buffer,
+        )
+        .map_err(|_| StorageError::Unavailable("could not seal a stored credential".into()))?;
 
         let mut out = Vec::with_capacity(NONCE + buffer.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&buffer);
-        Ok(format!("{V1}{}", base64(&out)))
+        Ok(format!("{V1}{id}:{}", base64(&out)))
     }
 
-    /// Read a stored value back.
+    /// Read `subscription`'s stored credential back.
     ///
     /// A value with no scheme prefix is returned as it stands. That is deliberate and it is the
     /// only leniency here: it is what lets a deployment turn encryption *on* against a database
-    /// that already has rows, without a migration and without every existing subscription becoming
-    /// undeliverable. It is not a downgrade risk — anybody who can write the row can already
-    /// replace the credential outright.
+    /// that already has rows, without every existing subscription becoming undeliverable. It is not
+    /// a downgrade risk — anybody who can write the row can already replace the credential outright.
     ///
-    /// A value that *does* carry the prefix must decrypt. A wrong key is an error rather than a
+    /// A value that *does* carry the prefix must decrypt. A missing key is an error rather than a
     /// silent pass-through, because the alternative is presenting ciphertext to a subscriber as
     /// though it were their token.
-    pub fn unseal(&self, stored: &str) -> Result<String, StorageError> {
-        let Some(encoded) = stored.strip_prefix(V1) else {
+    pub fn unseal(&self, stored: &str, subscription: &str) -> Result<String, StorageError> {
+        let Some(rest) = stored.strip_prefix(V1) else {
             return Ok(stored.to_string());
         };
-        let Sealer::Aead(aead) = self else {
-            return Err(StorageError::Unavailable(
+        let unreadable = |why: String| Err(StorageError::Unavailable(why));
+        let Sealer::Aead(keys) = self else {
+            return unreadable(
                 "this row holds a sealed credential and no storage encryption key is configured"
                     .into(),
+            );
+        };
+        let Some((id, encoded)) = rest.split_once(':') else {
+            return unreadable("a sealed credential does not name its key".into());
+        };
+        let Some((_, key)) = keys.keys.iter().find(|(known, _)| known == id) else {
+            return unreadable(format!(
+                "a credential was sealed with storage key {id}, which is not among the configured \
+                 ones; add that key back, after the active one"
             ));
         };
-        let raw = unbase64(encoded)
-            .ok_or_else(|| StorageError::Unavailable("a sealed credential is not base64".into()))?;
+        let Some(raw) = unbase64(encoded) else {
+            return unreadable("a sealed credential is not base64".into());
+        };
         if raw.len() < NONCE + AES_256_GCM.tag_len() {
-            return Err(StorageError::Unavailable(
-                "a sealed credential is too short to be one".into(),
-            ));
+            return unreadable("a sealed credential is too short to be one".into());
         }
         let (nonce, body) = raw.split_at(NONCE);
         let nonce: [u8; NONCE] = nonce.try_into().expect("split at NONCE");
         let mut buffer = body.to_vec();
-        let plaintext = aead
-            .key
+        let plaintext = key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::empty(),
+                Aad::from(subscription.as_bytes()),
                 &mut buffer,
             )
             .map_err(|_| {
                 StorageError::Unavailable(
-                    "a sealed credential did not decrypt; the storage encryption key has changed"
+                    "a sealed credential did not decrypt: it was altered, or belongs to another \
+                     subscription"
                         .into(),
                 )
             })?;
         String::from_utf8(plaintext.to_vec())
             .map_err(|_| StorageError::Unavailable("a sealed credential is not UTF-8".into()))
-    }
-
-    /// Seal an optional value, which is the shape both call sites have.
-    pub fn seal_opt(&self, value: Option<&str>) -> Result<Option<String>, StorageError> {
-        value.map(|v| self.seal(v)).transpose()
-    }
-
-    /// Unseal an optional value.
-    pub fn unseal_opt(&self, value: Option<String>) -> Result<Option<String>, StorageError> {
-        value.map(|v| self.unseal(&v)).transpose()
     }
 }
 
@@ -201,107 +243,94 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn sealer() -> Sealer {
-        Sealer::with_key(&[7u8; 32]).unwrap()
+    const OLD: [u8; 32] = [7; 32];
+    const NEW: [u8; 32] = [9; 32];
+
+    fn sealer(keys: &[[u8; 32]]) -> Sealer {
+        Sealer::with_keys(keys).unwrap()
     }
 
     #[test]
-    fn a_sealed_value_round_trips() {
-        let s = sealer();
-        let sealed = s.seal("super-secret-token").unwrap();
-        assert_ne!(sealed, "super-secret-token");
-        assert!(sealed.starts_with(V1));
-        assert_eq!(s.unseal(&sealed).unwrap(), "super-secret-token");
-    }
-
-    #[test]
-    fn the_ciphertext_does_not_contain_the_plaintext() {
-        let sealed = sealer().seal("super-secret-token").unwrap();
-        assert!(
-            !sealed.contains("super-secret-token"),
-            "the point of the exercise"
-        );
+    fn a_sealed_value_round_trips_and_does_not_show_its_plaintext() {
+        let s = sealer(&[OLD]);
+        let sealed = s.seal("super-secret-token", "sub-1").unwrap();
+        assert!(sealed.starts_with(&s.active_prefix().unwrap()), "{sealed}");
+        assert!(!sealed.contains("super-secret-token"));
+        assert_eq!(s.unseal(&sealed, "sub-1").unwrap(), "super-secret-token");
     }
 
     #[test]
     fn sealing_the_same_value_twice_gives_different_ciphertext() {
         // A per-value nonce. Without it, equal tokens are visibly equal in the database, which
         // tells a reader which subscribers share a credential.
-        let s = sealer();
-        assert_ne!(s.seal("same").unwrap(), s.seal("same").unwrap());
+        let s = sealer(&[OLD]);
+        assert_ne!(
+            s.seal("same", "sub-1").unwrap(),
+            s.seal("same", "sub-1").unwrap()
+        );
     }
 
     #[test]
-    fn a_value_sealed_by_the_previous_release_still_opens() {
-        // Sealed by 0.12.0 (ring) under this key. AES-256-GCM is a standard, so a change of
-        // library must not change what a stored credential decrypts to.
-        let stored = "enc:v1:oTVro70QHX1Ryt37UnkwwHwVzO6wAlEPGC3ytnbYd1rbbUPJEpKE1VqWZsU=";
-        assert_eq!(sealer().unseal(stored).unwrap(), "subscriber-token");
+    fn a_retired_key_opens_and_the_active_one_seals() {
+        let old = sealer(&[OLD]).seal("token", "sub-1").unwrap();
+        let rotating = sealer(&[NEW, OLD]);
+        assert_eq!(rotating.unseal(&old, "sub-1").unwrap(), "token");
+
+        // What it writes no longer needs the old key.
+        let resealed = rotating.seal("token", "sub-1").unwrap();
+        assert_eq!(sealer(&[NEW]).unseal(&resealed, "sub-1").unwrap(), "token");
+
+        // And without the old key, the old value is refused by name.
+        let err = sealer(&[NEW]).unseal(&old, "sub-1").unwrap_err();
+        assert!(err.to_string().contains(&key_id(&OLD)), "{err}");
     }
 
     #[test]
-    fn a_wrong_key_is_an_error_rather_than_a_wrong_answer() {
-        let sealed = sealer().seal("token").unwrap();
-        let other = Sealer::with_key(&[9u8; 32]).unwrap();
-        let err = other.unseal(&sealed).unwrap_err();
-        assert!(err.to_string().contains("key has changed"));
+    fn a_sealed_value_opens_only_for_its_own_subscription() {
+        let s = sealer(&[OLD]);
+        let sealed = s.seal("token", "sub-1").unwrap();
+        assert!(s.unseal(&sealed, "sub-2").is_err());
     }
 
     #[test]
     fn a_tampered_ciphertext_is_refused() {
-        // AEAD: the tag covers the body, so a flipped bit is a refusal and not a corrupted token.
-        let s = sealer();
-        let sealed = s.seal("token").unwrap();
-        let mut raw = unbase64(sealed.strip_prefix(V1).unwrap()).unwrap();
+        let s = sealer(&[OLD]);
+        let sealed = s.seal("token", "sub-1").unwrap();
+        let prefix = s.active_prefix().unwrap();
+        let mut raw = unbase64(sealed.strip_prefix(&prefix).unwrap()).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0x01;
-        let tampered = format!("{V1}{}", base64(&raw));
-        assert!(s.unseal(&tampered).is_err());
+        let tampered = format!("{prefix}{}", base64(&raw));
+        assert!(s.unseal(&tampered, "sub-1").is_err());
     }
 
     #[test]
-    fn plaintext_passes_through_both_ways_when_no_key_is_configured() {
-        let s = Sealer::plain();
-        assert_eq!(s.seal("token").unwrap(), "token");
-        assert_eq!(s.unseal("token").unwrap(), "token");
-        assert!(!s.is_sealing());
-    }
-
-    #[test]
-    fn a_row_written_before_a_key_was_configured_still_reads() {
+    fn plaintext_passes_through_whether_or_not_a_key_is_configured() {
         // Turning encryption on must not make every existing subscription undeliverable.
-        assert_eq!(
-            sealer().unseal("legacy-plaintext").unwrap(),
-            "legacy-plaintext"
-        );
+        let plain = Sealer::with_keys(&[] as &[[u8; 32]]).unwrap();
+        assert!(!plain.is_sealing());
+        assert_eq!(plain.seal("token", "sub-1").unwrap(), "token");
+        assert_eq!(plain.unseal("token", "sub-1").unwrap(), "token");
+        assert_eq!(sealer(&[OLD]).unseal("token", "sub-1").unwrap(), "token");
     }
 
     #[test]
     fn a_sealed_row_is_refused_rather_than_returned_when_the_key_is_gone() {
         // The opposite direction: an operator who removes the key must not be handed ciphertext
         // and told it is a token.
-        let sealed = sealer().seal("token").unwrap();
-        let err = Sealer::plain().unseal(&sealed).unwrap_err();
+        let sealed = sealer(&[OLD]).seal("token", "sub-1").unwrap();
+        let err = Sealer::plain().unseal(&sealed, "sub-1").unwrap_err();
         assert!(err.to_string().contains("no storage encryption key"));
     }
 
     #[test]
     fn a_key_of_the_wrong_length_is_refused_by_name() {
-        let err = Sealer::with_key(&[0u8; 16]).unwrap_err();
+        let err = Sealer::with_keys(&[[0u8; 16]]).unwrap_err();
         assert!(err.to_string().contains("exactly 32 bytes"));
     }
 
     #[test]
     fn the_key_never_appears_in_debug_output() {
-        let rendered = format!("{:?}", sealer());
-        assert_eq!(rendered, "Sealer::Aead(<key>)");
-    }
-
-    #[test]
-    fn an_optional_value_seals_and_unseals_as_one() {
-        let s = sealer();
-        assert_eq!(s.seal_opt(None).unwrap(), None);
-        let sealed = s.seal_opt(Some("t")).unwrap();
-        assert_eq!(s.unseal_opt(sealed).unwrap(), Some("t".to_string()));
+        assert_eq!(format!("{:?}", sealer(&[OLD])), "Sealer::Aead(<keys>)");
     }
 }

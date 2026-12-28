@@ -196,8 +196,8 @@ pub fn run(root: &Path, write_index: bool) -> Result<()> {
         }
     }
 
-    // The spec of specs: every roadmap entry names one folder under `specs/`, and every active folder
-    // is named once (the constitution's development workflow).
+    // Every active folder under `specs/` is named by one roadmap entry, and every folder an entry
+    // names exists (the constitution's development workflow).
     specified(root, &roadmap, &mut findings);
     no_published_path_into_the_workshop(root, &mut findings)?;
 
@@ -241,30 +241,22 @@ pub fn run(root: &Path, write_index: bool) -> Result<()> {
     bail!("{report}\n{} finding(s)", findings.len());
 }
 
-/// `### B-nn` entries each carry `**Specified as:** \`NNN-slug\`` naming `specs/NNN-slug/spec.md`,
-/// and every `specs/NNN-*` folder outside `specs/archive/` is named by exactly one entry.
+/// A `### B-nn` entry carries `**Specified as:** \`NNN-slug\`` once work on it starts. The folder it
+/// names holds a `spec.md`, no two entries name one folder, and every `specs/NNN-*` folder outside
+/// `specs/archive/` is named. An entry nobody has scheduled has no folder: a copy of its paragraph
+/// under `specs/` is a second statement of it, and the two drift.
 fn specified(root: &Path, roadmap: &str, findings: &mut Vec<Finding>) {
     let mut named: BTreeMap<String, String> = BTreeMap::new();
-    let mut current: Option<(String, bool)> = None;
-    let close = |entry: Option<(String, bool)>, findings: &mut Vec<Finding>| {
-        if let Some((id, false)) = entry {
-            findings.push(Finding {
-                where_: ROADMAP.into(),
-                what: format!("{id} names no specification; add a `**Specified as:**` line"),
-            });
-        }
-    };
+    let mut current: Option<String> = None;
     for line in roadmap.lines() {
         if let Some(id) = line.strip_prefix("### ").filter(|h| h.starts_with("B-")) {
-            close(current.take(), findings);
-            current = Some((id.trim().to_string(), false));
+            current = Some(id.trim().to_string());
         } else if line.starts_with("## ") {
-            close(current.take(), findings);
-        } else if let (Some((id, seen)), Some(rest)) =
-            (current.as_mut(), line.strip_prefix("**Specified as:** `"))
+            current = None;
+        } else if let (Some(id), Some(rest)) =
+            (current.as_ref(), line.strip_prefix("**Specified as:** `"))
         {
             let slug = rest.trim_end_matches('`').to_string();
-            *seen = true;
             if !root.join("specs").join(&slug).join("spec.md").exists() {
                 findings.push(Finding {
                     where_: ROADMAP.into(),
@@ -279,7 +271,6 @@ fn specified(root: &Path, roadmap: &str, findings: &mut Vec<Finding>) {
             }
         }
     }
-    close(current.take(), findings);
 
     let Ok(entries) = fs::read_dir(root.join("specs")) else {
         findings.push(Finding {

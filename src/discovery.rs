@@ -88,6 +88,9 @@ pub struct VtnService {
     pub requires_auth: bool,
     /// Where the VTN's OpenAPI document is, if it serves one.
     pub openapi_url: Option<String>,
+    /// The `local_url` this VTN advertised, when it was read from the network. A VTN behind another
+    /// name or port than its record's says so here.
+    pub advertised_url: Option<String>,
 }
 
 impl VtnService {
@@ -108,6 +111,7 @@ impl VtnService {
             program_names: Vec::new(),
             requires_auth: true,
             openapi_url: None,
+            advertised_url: None,
         }
     }
 
@@ -154,7 +158,13 @@ impl VtnService {
     ///
     /// `https://{hostname}.local:{port}/{base_path}`, per the specification's own wording — and the
     /// `.local` name rather than an address, because a DHCP lease changes and a name does not.
+    ///
+    /// For a VTN found on the network, the URL it advertised. Anyone on that network can advertise
+    /// one: use `https`, and enrol only with a VTN whose certificate you trust.
     pub fn local_url(&self) -> String {
+        if let Some(url) = &self.advertised_url {
+            return url.clone();
+        }
         let scheme = if self.tls { "https" } else { "http" };
         let host = self.hostname.trim_end_matches('.');
         format!("{scheme}://{host}:{}/{}", self.port, self.base_path)
@@ -232,7 +242,8 @@ impl VtnService {
             hostname: hostname.into().trim_end_matches('.').to_string(),
             port,
             version: get(txt::VERSION).unwrap_or_else(|| crate::SPEC_VERSION.to_string()),
-            base_path,
+            // Peers write it both ways.
+            base_path: base_path.trim_matches('/').to_string(),
             tls: local_url.starts_with("https://"),
             program_names: get(txt::PROGRAM_NAMES)
                 .map(|v| {
@@ -249,6 +260,7 @@ impl VtnService {
                 .map(|v| !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
             openapi_url: get(txt::OPENAPI_URL).filter(|u| !u.is_empty()),
+            advertised_url: Some(local_url),
         })
     }
 }
@@ -356,7 +368,8 @@ mod tests {
             .collect();
 
         let parsed = VtnService::from_txt("gateway", "gateway.local.", 3000, &properties).unwrap();
-        assert_eq!(parsed, original);
+        assert_eq!(parsed.local_url(), original.local_url());
+        assert_eq!(parsed.txt_records(), original.txt_records());
     }
 
     #[test]
@@ -398,5 +411,17 @@ mod tests {
         assert!(!parsed.requires_auth);
         assert!(parsed.tls);
         assert_eq!(parsed.base_path, "oadr");
+    }
+
+    #[test]
+    fn a_peers_own_url_is_used_as_it_was_advertised() {
+        let url = "https://vtn.example.net/site/openadr3";
+        let properties = [
+            ("local_url".to_string(), url.to_string()),
+            ("base_path".to_string(), "/openadr3/1.1.0/".to_string()),
+        ];
+        let parsed = VtnService::from_txt("peer", "peer.local", 8443, &properties).unwrap();
+        assert_eq!(parsed.local_url(), url);
+        assert_eq!(parsed.base_path, "openadr3/1.1.0");
     }
 }

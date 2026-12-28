@@ -2,6 +2,9 @@
 title = "Notifications"
 description = "Webhooks, MQTT topics, WebSocket and the transactional outbox: how a VTN notifies a VEN of changes without losing or leaking the message."
 weight = 70
+
+[extra]
+seo_title = "OpenADR 3 notifications: webhooks, MQTT and WebSocket"
 +++
 
 Polling is the normal case in OpenADR; push shortens the delay. The VTN implements the
@@ -50,10 +53,11 @@ Each `objectOperations` entry may name a `mechanism`: `WEBHOOK`, the default, or
 `nestedTargets` are stored and returned but not filtered on, because the Definition gives them no
 rule.
 
-Enable delivery with `--webhooks`, and sign it with `--webhook-key`:
+The specification requires webhooks of every VTN, so the binary delivers them unless you say
+`--no-webhooks`. Sign them with `--webhook-key`:
 
 ```console
-$ openadr vtn --database ./openadr.sqlite --webhooks --webhook-key $HMAC_SECRET
+$ openadr vtn --database ./openadr.sqlite --webhook-key $HMAC_SECRET
 ```
 
 A delivery is a `POST` of the notification body carrying:
@@ -113,24 +117,13 @@ percent-decoded, so it works against a VTN whose challenge alphabet needs encodi
 
 The same handler serves both methods: a `GET` is the challenge, a `POST` is a notification.
 
-### The threat model is the VTN itself
+### Which addresses are called
 
-A subscriber names a URL and the VTN makes requests to it from inside the operator's network —
-server-side request forgery by design. The VTN defends against it (see also
-[Security](@/docs/security.md#webhooks-the-threat-model-is-the-vtn-itself)):
-
-- **The echo challenge runs before the subscription exists.** `POST`/`PUT /subscriptions` sends
-  `GET callbackUrl?echo=<random>` and requires the value back; a `400` otherwise. A subscription
-  aimed at a third party is never created.
-- **The URL as written** must be HTTPS with a public host. Loopback, RFC 1918, link-local,
-  carrier-grade NAT, multicast, reserved, IPv6 unique-local, IPv4-mapped IPv6, NAT64 and `localhost`
-  are refused — at subscription time and again before every delivery.
-- **What a name resolves to** is checked inside the HTTP client's own DNS resolver, so the address
-  inspected is the address connected to. A name resolving to both a public and a private address is
-  refused.
-- **Redirects are not followed.**
-
-`CallbackPolicy::permissive()` disables the address rules. Use it in tests only.
+A subscriber names a URL that the VTN then calls from inside the operator's network. The VTN calls only
+public `https` addresses, checks what a name resolves to, follows no redirect, and creates no subscription
+before the echo challenge is answered: see
+[Security](@/docs/security.md#webhooks-the-threat-model-is-the-vtn-itself).
+`CallbackPolicy::permissive()` turns the address rules off, for tests.
 
 ### Retry and abandonment
 
@@ -139,26 +132,31 @@ unreachable endpoint broken. The defaults are configurable:
 
 ```rust
 DispatchConfig {
-    batch: 32,                                   // entries claimed per pass
-    concurrency: 8,                              // deliveries in flight at once
+    concurrency: 64,                             // deliveries in flight on each channel
+    per_client: 4,                               // of those, for one client
     attempt_timeout: Duration::from_secs(15),    // one delivery's budget
     retry: RetryPolicy {
-        max_attempts: 8,
-        base_delay: Duration::from_secs(2),      // doubling
-        max_delay: Duration::from_secs(300),     // capped
+        max_attempts: 16,                        // about four hours in all
+        base_delay: Duration::from_secs(5),      // doubling
+        max_delay: Duration::from_secs(30 * 60), // capped
+        ..Default::default()
     },
     ..Default::default()
 }
 ```
 
+- **A slow receiver delays itself.** A slot is refilled as soon as it is free, and one client gets at
+  most `per_client` of them.
+- **In order for each object.** A receiver gets the second change of an object after the first has
+  arrived or been given up on. Different objects do not wait for each other.
 - **No `lease` to set.** How long a claim is held before another dispatcher may take the entry is
-  derived: `config.lease()` is `batch / concurrency` waves of `attempt_timeout`, plus one wave of
-  slack, so a batch cannot outlive its lease.
+  derived: `config.lease()` is twice `attempt_timeout`.
 - **`attempt_timeout` is enforced by the dispatcher**, not the transport. An attempt that runs past
   it is a retriable failure.
 - **A `4xx` other than `408` or `429` is never retried.** Everything else is.
-- **An exhausted entry is abandoned, not deleted.** It stays queryable and is counted by
-  `GET /health`.
+- **An exhausted entry is abandoned, not deleted.** It stays queryable for 30 days and is counted by
+  `GET /health`. A later success for the same object and receiver removes it: that receiver has newer
+  news.
 
 `GET /admin/outbox` lists abandoned entries with their subscriber, object and error:
 
@@ -167,7 +165,7 @@ $ curl -s localhost:3000/admin/outbox -H "Authorization: Bearer $BL_TOKEN" | jq 
 {
   "id": 41,
   "enqueuedAt": "2026-02-11T12:00:03.914Z",
-  "attempts": 8,
+  "attempts": 16,
   "lastError": "callback returned 502",
   "subscriptionId": "sub-00000003",
   "objectType": "EVENT",
@@ -192,14 +190,14 @@ that caused it:
 
 ```text
 POST /events
-  ├─ snapshot subscriptions + grants        (before the transaction)
   ├─ BEGIN
   │    INSERT INTO event …
+  │    SELECT subscriptions and grants      who may hear of it
   │    INSERT INTO outbox …                 one row per entitled recipient
   │  COMMIT
   └─ 201 Created                            ← returns here
 
-  … a dispatcher claims a batch under a lease, delivers, records the outcome
+  … a dispatcher claims the entry under a lease, delivers, records the outcome
 ```
 
 - **Latency.** A write costs one insert per entitled subscriber, not one HTTP round trip each.
@@ -208,15 +206,21 @@ POST /events
 
 Running **more than one dispatcher is safe**: claiming an entry sets a lease in the same transaction
 as the read, so two dispatchers never take the same one, and a dispatcher that dies mid-delivery
-costs a lease of delay rather than a notification. On PostgreSQL, `SKIP LOCKED` makes batches
-disjoint without contention.
+costs a lease of delay rather than a notification.
 
-**Recipients are computed at write time**, against the subscriptions that existed when the change
-happened, as the specification requires.
+**Recipients are computed in the write's transaction**, so whoever was told that a subscription exists
+hears of every later write, and a grant withdrawn before a write commits is not used for it. A
+subscription that lists one operation twice for one receiver hears of a change once.
 
 Each subscription records what *kind* of client (business logic or VEN) created it, because the
 dispatcher has no credential to ask later. Business logic's subscriptions see every object; a VEN's
 see what its grant allows.
+
+**What is queued is delivered.** A notification says what a client was entitled to when the change was
+made. A grant withdrawn afterwards does not call it back, as it could not call back one delivered a
+second earlier. And an event moved to other targets is announced to those who may see it now: a VEN that
+no longer may is not told, and finds it gone at its next poll. Delete the event instead if they have to
+hear of it.
 
 **A subscriber that stops answering is cut off.** The VTN counts **consecutive** abandonments per
 subscription. After three in a row (by default), new notifications for it are not queued; after
@@ -311,7 +315,7 @@ For each entitled VEN the VTN publishes a **private copy** to that VEN's own top
 that VEN's targets — the same `Access` the read path uses, so the two cannot disagree.
 
 `program` and `event` copies are filtered by *targeting*; `ven`, `resource`, `report` and
-`subscription` by *ownership*. A targeted write snapshots the whole fleet's grants; an owned one is a
+`subscription` by *ownership*. A targeted write reads the fleet's grants; an owned one is a
 single indexed lookup, so `POST /reports` costs the same whether the VTN has ten VENs or ten
 thousand.
 
@@ -338,32 +342,36 @@ specification requires it but leaves the mechanism open:
 > A VTN **MUST** prevent a VEN from subscribing to topics that would expose objects the VEN is not
 > authorized to access.
 
-The VTN answers the broker's own callbacks, in the shape EMQX's HTTP backends and
-`mosquitto-go-auth` call:
+The VTN answers the broker's own callbacks. They are served only when you set
+`--mqtt-callback-secret`, and only to a broker that presents it:
 
-| | |
-|---|---|
-| `POST /internal/mqtt/auth` | `{"username","password","clientid"}` → `{"result":"allow"\|"deny"}`. The password is the OpenADR access token, checked through the same `Authenticator` the REST API uses, so a revoked credential stops working on both surfaces at once. The username must be the `clientID` the token proved. |
-| `POST /internal/mqtt/acl` | `{"username","clientid","topic","action"}` → the same shape. |
+| | Paths | Allowed | Refused |
+|---|---|---|---|
+| EMQX, HTTP backends | `POST /internal/mqtt/auth`, `/internal/mqtt/acl` | `200 {"result":"allow"}` | `200 {"result":"deny"}` |
+| Mosquitto, `mosquitto-go-auth` | `POST /internal/mosquitto/auth`, `/internal/mosquitto/acl` | `200` | `403` |
 
-The authorization answer is derived from the **topic**, so it is stateless across instances:
+They differ because the brokers do: EMQX reads any status but `200` as "no opinion" and goes on to
+its next rule. The secret travels as a bearer token from EMQX and as an HTTP Basic password from
+Mosquitto. A call without it gets the same refusal as every other, and the reason is in the VTN's
+log only.
+
+**`auth`** takes the OpenADR access token as the MQTT password and checks it as the REST API does, so
+a revoked credential stops working on both at once. The username must be the `clientID` the token
+proved.
+
+**`acl`** decides from the username and the **topic**, so it needs no memory between instances:
 
 - `…/vens/{venID}/…` is allowed when that VEN's `clientID` is the connecting username — a VEN can
   only subscribe to a topic it could have discovered.
 - A wildcard where the `venID` belongs — `events/vens/+/create` — is refused.
-- Anything else is collection-wide and needs a `clientID` named in `--mqtt-bl-client`, which is
-  **empty by default**.
+- A `clientID` named in `--mqtt-bl-client` may subscribe to every topic under the prefix. The list is
+  **empty by default**, and collection-wide topics are nobody else's.
 - `…/upload/reports/{venID}` may be *published* by that VEN's `clientID` and nobody else, and
   *subscribed* only by the VTN's own publisher identity, through the one filter its ingest uses. A
   wildcard that would cover the topic — `{prefix}/#`, `+/upload/reports/+` — is refused to everyone
   else.
 - Any other `publish` is refused for everyone but one configured identity (see below), so no client
   can forge a dispatch instruction.
-
-Both callbacks answer `200` even when refusing, because EMQX treats a non-2xx as its own error and
-applies its fallback instead of the decision.
-
-Expose these two endpoints to the broker and to nothing else.
 
 ### The VTN is a client of its own broker
 
@@ -384,7 +392,9 @@ off (the default) if your broker authenticates the VTN by its own user database 
 `deploy/` in the repository carries `emqx.conf`, `mosquitto.conf`, a `Dockerfile` and a
 `compose.yaml` that runs a VTN and EMQX together. Against EMQX 5.8: a targeted event reaches only
 the entitled VEN's private topic, another VEN's topic is refused, a VEN's forged publish reaches no
-subscriber, and a wrong password is refused at connect.
+subscriber, and a wrong password is refused at connect. `mosquitto.conf` passes the same checks, but its
+plug-in is unmaintained: prefer EMQX for a new site.
+Replace the demonstration secret in both files: `openssl rand -hex 32`.
 
 Keep `authorization.no_match = deny`. EMQX's default is `allow`, so an unreachable ACL endpoint would
 otherwise hand every VEN every topic.
@@ -402,10 +412,16 @@ A VEN gets its topic from `GET /notifiers/mqtt/topics/upload/report` and publish
 `mqttUploadRequest` there.
 
 - **The topic is the identity.** The broker ACL lets only the topic's VEN publish, and the VTN takes
-  the owner from the topic. Without `/internal/mqtt/acl` in front of the broker, anyone who can
+  the owner from the topic. Without the `acl` callback in front of the broker, anyone who can
   publish can file as any VEN.
 - **It is `POST /reports`.** Same validation, same event-visibility check, same fan-out. Only `POST`
   is acted on; `PUT` and `DELETE` name no report.
+- **It is acknowledged once it is stored or refused.** A VTN that stops, or whose database is away,
+  is sent the report again. One report that alone cannot be stored is set aside, and does not hold up
+  the others.
+- **The VTN must have connected once.** From its first subscription on, the broker keeps uploads for
+  it while it is away. A broker also acknowledges an upload that came before that, and nobody gets
+  it. Wait for `upload ingest connected` in the VTN's log before pointing VENs at a new broker.
 - **There is no reply.** Refused uploads are logged and counted in
   `openadr_mqtt_uploads_total{outcome}`. QoS 1 is at least once, and a redelivered report is stored
   twice: the specification defines no idempotency key.
@@ -431,8 +447,9 @@ receives its `clientID`'s `WEBSOCKET` subscriptions.
   TLS listener is a `400`, unless the operator says TLS ends in front of it.
 - **Bounded by its token.** A connection closes at the policy's maximum age (1 h) or when its token
   expires, whichever is sooner.
-- **One per `clientID`**, taken from the token. No replay: what arrives while disconnected is re-read
-  over REST.
+- **One per `clientID`** on each VTN instance, taken from the token. No replay: a frame waits ten
+  seconds for its client to reconnect (`DispatchConfig::socket_ttl`) and is then dropped. A client
+  re-reads over REST after connecting.
 
 | Close code | Meaning | Client should |
 |---|---|---|
@@ -440,8 +457,8 @@ receives its `clientID`'s `WEBSOCKET` subscriptions.
 | `1013` | Fell behind; its queue (64 frames) filled | Reconnect and re-read |
 | `1000` | Maximum age or token expiry | Reconnect with a fresh token |
 
-Delivery goes through the [outbox](#the-transactional-outbox) as `Route::Socket { client_id }`; a
-client not connected at dispatch misses that frame, not the object. The client side is
+Delivery goes through the [outbox](#the-transactional-outbox); with several VTN instances, the one that
+holds the client's connection sends it. The client side is
 [`Client::notifications`](@/docs/client.md#notifications-over-a-websocket); the VEN side is
 [`WebSocketPush`](@/docs/ven-runtime.md#push-as-a-hint).
 

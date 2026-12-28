@@ -11,7 +11,7 @@
 //!   `group1`, and must not appear on `ven-b`'s at all. That is a competitor's dispatch schedule,
 //!   and it is the claim other implementations' conformance suites skip.
 //! * **Ownership.** A report, and a resource, must reach their owner's topic and no other VEN's.
-//!   That half also holds the *narrowed* fan-out snapshot in place: an owned write no longer sweeps
+//!   That half also holds the *narrowed* fan-out snapshot in place: an owned write does not sweep
 //!   the fleet to address one topic, and a snapshot narrowed to the wrong VEN would compute the
 //!   same fan-out and publish it nowhere (D-124).
 
@@ -57,10 +57,10 @@ async fn publishes_overlap_rather_than_queueing_behind_one_anothers_round_trips(
     // that waits for each `PUBACK` before queueing the next packet can never send the second, so
     // the first times out; one that overlaps them gets all four acknowledged together.
     //
-    // This is not a micro-optimisation. `DispatchConfig::concurrency` exists so that a batch cannot
+    // This is not a micro-optimisation. `DispatchConfig::concurrency` exists so that a pass cannot
     // take the *sum* of its attempts and outlive its own lease, and a transport that serialises
     // behind its own lock reinstates exactly that for every broker delivery — silently, and only on
-    // the deployments with enough VENs for it to matter (D-134).
+    // the deployments with enough VENs for it to matter.
     const CONCURRENT: usize = 4;
     let broker = Broker::start_withholding_acks(CONCURRENT).await;
 
@@ -210,7 +210,7 @@ async fn a_targeted_event_reaches_only_the_entitled_vens_private_topic() {
 ///
 /// The claim is object privacy on the push path for an *owned* object, and it is asserted over the
 /// wire because that is the only place it is true or false. It also guards the narrowed fan-out
-/// snapshot: `POST /reports` is the highest-rate write in the system, and it no longer sweeps every
+/// snapshot: `POST /reports` is the highest-rate write in the system, and it does not sweep every
 /// VEN's grant to publish to one topic (D-124). A snapshot narrowed to the wrong VEN, or to none,
 /// would compute the same fan-out and publish it nowhere — which is exactly the failure D-056
 /// exists for and exactly what a mock notifier cannot see.
@@ -433,6 +433,7 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
     let client = Client::<VirtualEndNode>::builder(&base)
         .unwrap()
         .bearer_token(BL)
+        .allow_insecure_broker()
         .build()
         .unwrap();
     let ven = VenRuntime::new(client.clone(), VenConfig::new("ven-push".parse().unwrap()))
@@ -442,7 +443,7 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
     let push = MqttPush::start(
         &client,
         &ven_id.parse().unwrap(),
-        waker,
+        waker.clone(),
         MqttPushConfig::default(),
     )
     .await
@@ -465,13 +466,12 @@ async fn a_ven_wakes_when_the_vtn_publishes_to_the_topic_it_was_told_to_watch() 
     // missed messages the broker did not hold, so it asks for one sync on `CONNACK` — and without
     // draining it here the assertion below would be satisfied by that, and would pass against a
     // VTN publishing to a topic nobody watches.
-    let ven = Arc::new(ven);
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), ven.wait_for_work()).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), waker.woken()).await;
 
     // A sleep that would otherwise last the whole poll interval.
     let waiting = tokio::spawn({
-        let ven = ven.clone();
-        async move { tokio::time::timeout(std::time::Duration::from_secs(5), ven.wait_for_work()).await }
+        let waker = waker.clone();
+        async move { tokio::time::timeout(std::time::Duration::from_secs(5), waker.woken()).await }
     });
     // And give it a moment to actually be waiting.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -591,6 +591,7 @@ async fn the_ven_connects_as_its_own_client_id_with_its_token_as_the_password() 
     let ven_client = Client::<VirtualEndNode>::builder(&base)
         .unwrap()
         .credentials(ClientCredentials::new(VEN_CLIENT, VEN_SECRET))
+        .allow_insecure_broker()
         .build()
         .unwrap();
 
@@ -689,6 +690,9 @@ async fn upload_vtn(broker: &Broker) -> (Vtn, Router, [String; 2], [String; 2]) 
         })
         .mqtt_business_logic_clients([ClientId::new("bl").unwrap()])
         .mqtt_publisher_client(ClientId::new("vtn").unwrap())
+        .mqtt_callback_secret(
+            openadr::vtn::api::broker::CallbackSecret::new(CALLBACK_SECRET).unwrap(),
+        )
         .mqtt_uploads(MqttConfig::new(broker.url()).with_credentials("vtn", "vtn-secret"))
         .notifier(
             Notifiers::new()
@@ -723,6 +727,8 @@ async fn upload_vtn(broker: &Broker) -> (Vtn, Router, [String; 2], [String; 2]) 
     let events: [String; 2] = events.try_into().unwrap();
     (vtn, router, vens, events)
 }
+
+const CALLBACK_SECRET: &str = "callback-secret-0123456789";
 
 fn upload(event: &str, operation: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
@@ -766,6 +772,7 @@ async fn acl(router: &Router, username: &str, action: &str, topic: &str) -> Stri
             Request::builder()
                 .method(Method::POST)
                 .uri("/internal/mqtt/acl")
+                .header(header::AUTHORIZATION, format!("Bearer {CALLBACK_SECRET}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(
@@ -888,6 +895,13 @@ async fn an_upload_is_filed_as_the_topics_ven_through_the_rest_write_path() {
         ingest.handle(&topic, &upload(&theirs_b, "POST")).await,
         UploadOutcome::Dropped("refused")
     );
+    // And a body naming a `clientID`, whoever's: a VEN does not say who it is, the topic does.
+    for (client, stored) in [(json!("client-a"), false), (Value::Null, true)] {
+        let mut claiming: Value = serde_json::from_slice(&upload(&theirs_a, "POST")).unwrap();
+        claiming["object"]["clientID"] = client;
+        let outcome = ingest.handle(&topic, claiming.to_string().as_bytes()).await;
+        assert_eq!(matches!(outcome, UploadOutcome::Stored(_)), stored);
+    }
     // FR-004: only POST is defined.
     for operation in ["PUT", "DELETE"] {
         assert_eq!(
@@ -916,10 +930,10 @@ async fn an_upload_is_filed_as_the_topics_ven_through_the_rest_write_path() {
     );
 
     let (_, reports) = status_of(&router, BL, "/reports").await;
-    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    assert_eq!(reports.as_array().unwrap().len(), 2, "{reports}");
     let metrics = vtn.state().metrics.render(&Default::default());
     assert!(
-        metrics.contains("openadr_mqtt_uploads_total{outcome=\"stored\"} 1"),
+        metrics.contains("openadr_mqtt_uploads_total{outcome=\"stored\"} 2"),
         "{metrics}"
     );
     assert!(metrics.contains("openadr_mqtt_uploads_total{outcome=\"operation\"} 2"));
@@ -976,6 +990,7 @@ async fn an_upload_published_on_the_broker_reaches_the_store() {
     ingest.abort();
 }
 
+#[cfg(feature = "ven")]
 #[tokio::test]
 async fn a_ven_files_over_mqtt_when_the_vtn_takes_uploads_and_over_rest_when_not() {
     use openadr::client::{Client, VirtualEndNode};
@@ -992,6 +1007,7 @@ async fn a_ven_files_over_mqtt_when_the_vtn_takes_uploads_and_over_rest_when_not
     let client = Client::<VirtualEndNode>::builder(&base)
         .unwrap()
         .bearer_token(VEN_A)
+        .allow_insecure_broker()
         .build()
         .unwrap();
     let ven = VenRuntime::new(client, VenConfig::new("client-a".parse().unwrap()));
@@ -1041,6 +1057,7 @@ async fn a_ven_files_over_mqtt_when_the_vtn_takes_uploads_and_over_rest_when_not
         Client::<VirtualEndNode>::builder(&plain_base)
             .unwrap()
             .bearer_token(VEN_A)
+            .allow_insecure_broker()
             .build()
             .unwrap(),
         VenConfig::new("client-a".parse().unwrap()),

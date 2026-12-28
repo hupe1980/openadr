@@ -3,7 +3,7 @@
 //! The User Guide (§7.3) defines `0001-01-01` as [`StartTime::Now`] for an
 //! interval start and `P9999Y` as [`Duration::Forever`] for a duration.
 
-use crate::std_shim::{String, ToString};
+use crate::std_shim::{String, ToString, format};
 use core::{fmt, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Unexpected};
 
@@ -75,6 +75,29 @@ impl Timestamp {
         self.0.as_nanosecond()
     }
 
+    /// Whether RFC 3339 can write the year: `0000` is its first.
+    pub(crate) fn has_wire_year(self) -> bool {
+        const YEAR_ZERO_NANOS: i128 = -62_167_219_200 * 1_000_000_000;
+        self.as_nanosecond() >= YEAR_ZERO_NANOS
+    }
+
+    /// Add whole months in the UTC calendar, then an elapsed length. A day the month lacks becomes
+    /// its last.
+    pub(crate) fn checked_add_calendar(self, months: i64, nanos: i128) -> Result<Self, TimeError> {
+        let month = if months == 0 {
+            self
+        } else {
+            let span = jiff::Span::new().try_months(months).map_err(out_of_range)?;
+            let zoned = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            Self(zoned.checked_add(span).map_err(out_of_range)?.timestamp())
+        };
+        let total = month
+            .as_nanosecond()
+            .checked_add(nanos)
+            .ok_or_else(|| TimeError::OutOfRange("the instant overflows".to_string()))?;
+        Self::from_nanosecond(total)
+    }
+
     /// Advance by an elapsed duration. For calendar units use [`Duration::checked_add_to`].
     pub fn checked_add(self, elapsed: core::time::Duration) -> Result<Self, TimeError> {
         self.0.checked_add(elapsed).map(Self).map_err(out_of_range)
@@ -123,29 +146,63 @@ impl fmt::Display for Timestamp {
 impl FromStr for Timestamp {
     type Err = TimeError;
 
-    /// The 1.1.0 form only `[Def §Datetime]` `[CL DEF-02, API-04]`.
+    /// The 1.1.0 form only `[Def §Datetime]` `[CL DEF-02, API-04]`. Whatever parses can be written.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bad = || TimeError::Timestamp(text.to_string());
-        let bytes = text.as_bytes();
-        let shape_ok = match bytes.len() {
-            20 => bytes[19] == b'Z',
-            25 => matches!(bytes[19], b'+' | b'-') && bytes[22] == b':' && &text[19..] != "-00:00",
-            _ => false,
-        };
-        if !shape_ok || bytes[10] != b'T' {
+        if !is_rfc3339_seconds(text.as_bytes()) {
             return Err(bad());
         }
-        text.parse::<jiff::Timestamp>().map(Self).map_err(|_| bad())
+        let at = text
+            .parse::<jiff::Timestamp>()
+            .map(Self)
+            .map_err(|_| bad())?;
+        if at.has_wire_year() {
+            Ok(at)
+        } else {
+            Err(bad())
+        }
     }
 }
 
-/// Whole seconds only `[CL API-04]`: an instant with a fraction is refused, never moved.
+/// `YYYY-MM-DDTHH:MM:SS`, then `Z` or `±HH:MM` other than `-00:00`.
+///
+/// jiff reads more than this, such as a time without colons but with a fraction. It checks the
+/// calendar; the clock is checked here, because it reads a leap second as the second before.
+fn is_rfc3339_seconds(text: &[u8]) -> bool {
+    let matches = |pattern: &[u8], text: &[u8]| {
+        pattern.len() == text.len()
+            && pattern.iter().zip(text).all(|(p, t)| match p {
+                b'0' => t.is_ascii_digit(),
+                _ => p == t,
+            })
+    };
+    let at_most = |two: &[u8], max: &[u8; 2]| two <= max.as_slice();
+    let Some((clock, zone)) = text.split_at_checked(19) else {
+        return false;
+    };
+    let is_offset = (matches(b"+00:00", zone) || matches(b"-00:00", zone))
+        && zone != b"-00:00"
+        && at_most(&zone[1..3], b"23")
+        && at_most(&zone[4..6], b"59");
+    (zone == b"Z" || is_offset)
+        && matches(b"0000-00-00T00:00:00", clock)
+        && at_most(&clock[11..13], b"23")
+        && at_most(&clock[14..16], b"59")
+        && at_most(&clock[17..19], b"59")
+}
+
+/// Whole seconds from year 0 on `[CL API-04]`: any other instant is refused, never moved.
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.0.subsec_nanosecond() != 0 {
             return Err(serde::ser::Error::custom(TimeError::SubSecond(
                 self.to_string(),
             )));
+        }
+        if !self.has_wire_year() {
+            return Err(serde::ser::Error::custom(TimeError::OutOfRange(format!(
+                "{self} is before year 0, which RFC 3339 cannot write"
+            ))));
         }
         serializer.collect_str(self)
     }
@@ -331,29 +388,32 @@ impl Eq for FiniteDuration {}
 impl FiniteDuration {
     /// Apply the span in the UTC calendar.
     pub fn checked_add_to(&self, at: Timestamp) -> Result<Timestamp, TimeError> {
-        at.0.to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .checked_add(self.0)
-            .map(|zoned| Timestamp(zoned.timestamp()))
-            .map_err(out_of_range)
+        let (months, nanos) = self.parts();
+        at.checked_add_calendar(months, nanos)
     }
 
-    /// Length in nanoseconds, if the span contains no years or months.
-    pub fn as_nanos(&self) -> Option<i128> {
+    /// Whole months, and the rest in nanoseconds: a UTC day is always 24 hours.
+    pub(crate) fn parts(&self) -> (i64, i128) {
         let span = self.0;
-        if span.get_years() != 0 || span.get_months() != 0 {
-            return None;
-        }
-        let whole_secs = i128::from(span.get_weeks()) * 7 * 86_400
+        let months = i64::from(span.get_years()) * 12 + i64::from(span.get_months());
+        let secs = i128::from(span.get_weeks()) * 7 * 86_400
             + i128::from(span.get_days()) * 86_400
             + i128::from(span.get_hours()) * 3_600
             + i128::from(span.get_minutes()) * 60
             + i128::from(span.get_seconds());
-        Some(
-            whole_secs * 1_000_000_000
-                + i128::from(span.get_milliseconds()) * 1_000_000
-                + i128::from(span.get_microseconds()) * 1_000
-                + i128::from(span.get_nanoseconds()),
-        )
+        let nanos = secs * 1_000_000_000
+            + i128::from(span.get_milliseconds()) * 1_000_000
+            + i128::from(span.get_microseconds()) * 1_000
+            + i128::from(span.get_nanoseconds());
+        (months, nanos)
+    }
+
+    /// Length in nanoseconds, if the span contains no years or months.
+    pub fn as_nanos(&self) -> Option<i128> {
+        match self.parts() {
+            (0, nanos) => Some(nanos),
+            _ => None,
+        }
     }
 }
 
@@ -829,6 +889,29 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn what_reads_as_an_instant_can_be_written() {
+        for refused in [
+            "2026-01-20T010100.5Z",
+            "2026-01-20T01:00:60Z",
+            "0000-01-01T00:00:00+01:00",
+            "2026-01-20T01:00:00+24:00",
+            "2026-01-20T01:00:00+01:60",
+            "2026-01-20T24:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-01-20T01:00:00\u{e9}",
+        ] {
+            assert!(refused.parse::<Timestamp>().is_err(), "{refused}");
+        }
+        let first = ts("0000-01-01T00:00:00Z");
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            r#""0000-01-01T00:00:00Z""#
+        );
+        let before = first.checked_add_seconds(-1).unwrap();
+        assert!(serde_json::to_string(&before).is_err());
     }
 
     #[test]

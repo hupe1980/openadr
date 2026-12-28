@@ -13,11 +13,15 @@
 //! Each message yields one `openadr_mqtt_uploads_total{outcome}` increment and, when dropped, one
 //! log line.
 //!
+//! A message is acknowledged once it is stored or finally refused. One the storage cannot take is
+//! tried again, and a VTN that stops first is sent it again.
+//!
 //! Uploads are QoS 1 (at least once), so a redelivered message is stored twice. The spec defines no
 //! idempotency key and a content hash would merge legitimate identical readings, so duplicates are
 //! kept.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::model::{MqttUploadRequest, ObjectType, UploadOperation};
 use crate::mqtt::{BrokerAddress, Connection, ConnectionConfig, Incoming, QoS};
@@ -41,6 +45,8 @@ pub enum UploadOutcome {
     Stored(crate::model::ObjectId),
     /// Dropped, for the reason given. The label is the `outcome` of the counter.
     Dropped(&'static str),
+    /// Not filed, because the storage failed. The same message may be filed later.
+    Deferred,
 }
 
 impl UploadIngest {
@@ -62,11 +68,11 @@ impl UploadIngest {
             ConnectionConfig {
                 // Its own session: two connections sharing a client identifier kick each other off.
                 client_id: format!("{}-uploads", self.config.client_id),
-                username: self.config.username.clone(),
-                password: self.config.password.clone(),
+                credentials: self.config.credentials(),
+                trusted_roots: self.config.trusted_roots.clone(),
                 keep_alive: self.config.keep_alive,
                 ack_timeout: self.config.publish_timeout,
-                ..Default::default()
+                max_backoff: super::mqtt::RECONNECT_WITHIN,
             },
             vec![(filter, QoS::AtLeastOnce)],
             events,
@@ -76,10 +82,32 @@ impl UploadIngest {
             let _connection: Arc<Connection> = connection;
             while let Some(event) = incoming.recv().await {
                 match event {
-                    Incoming::Message { topic, payload } => {
-                        self.handle(&topic, &payload).await;
+                    Incoming::Message {
+                        topic,
+                        payload,
+                        receipt,
+                    } => {
+                        // The broker keeps an unacknowledged message, so waiting here loses
+                        // nothing: a VTN stopped meanwhile is sent it again.
+                        let settled = until_settled(
+                            crate::pace::Backoff::new(
+                                Duration::from_millis(250),
+                                Duration::from_secs(30),
+                                crate::pace::seed_from(&topic),
+                            ),
+                            || self.handle(&topic, &payload),
+                            || self.state.storage.healthy(),
+                        )
+                        .await;
+                        if settled {
+                            receipt.acknowledge();
+                        } else {
+                            tracing::error!(%topic, "upload set aside: the storage is well and \
+                                still cannot take it; the broker will send it again");
+                        }
                     }
-                    Incoming::Connected(_) => tracing::info!("upload ingest connected"),
+                    Incoming::Connected(_) => {}
+                    Incoming::Subscribed => tracing::info!("upload ingest connected"),
                     Incoming::Disconnected(why) => {
                         tracing::warn!(reason = %why, "upload ingest disconnected")
                     }
@@ -94,6 +122,7 @@ impl UploadIngest {
         let label = match &outcome {
             UploadOutcome::Stored(_) => "stored",
             UploadOutcome::Dropped(reason) => reason,
+            UploadOutcome::Deferred => "deferred",
         };
         self.state.metrics.record_upload(label);
         outcome
@@ -130,16 +159,36 @@ impl UploadIngest {
             );
             return UploadOutcome::Dropped("operation");
         }
+        // The rules `POST /reports` applies to a VEN's body, applied to the one this message carries.
+        #[derive(serde::Deserialize)]
+        struct Carried {
+            object: crate::vtn::api::Claims,
+        }
+        let claimed = crate::vtn::api::refuse_nul(payload)
+            .and_then(|()| Ok(serde_json::from_slice::<Carried>(payload)?))
+            .and_then(|carried| carried.object.refuse());
+        if let Err(e) = claimed {
+            tracing::warn!(%topic, error = %e, "upload refused, as POST /reports would refuse it");
+            return UploadOutcome::Dropped("refused");
+        }
         // The owner comes from the topic, which the broker's ACL bound to that VEN's `clientID`.
         let owner = match self.state.storage.get_ven(&ven_id).await {
             Ok(ven) => ven.client_id,
-            Err(e) => {
-                tracing::warn!(%topic, error = %e, "upload dropped: the topic names no VEN");
+            Err(crate::vtn::store::StorageError::NotFound { .. }) => {
+                tracing::warn!(%topic, "upload dropped: the topic names no VEN");
                 return UploadOutcome::Dropped("unknown_ven");
+            }
+            Err(e) => {
+                tracing::error!(%topic, error = %e, "upload deferred: the storage failed");
+                return UploadOutcome::Deferred;
             }
         };
         match crate::vtn::api::reports::store_report(&self.state, owner, request.object).await {
             Ok(report) => UploadOutcome::Stored(report.id),
+            Err(e) if e.status().is_server_error() => {
+                tracing::error!(%topic, error = %e, "upload deferred: the storage failed");
+                UploadOutcome::Deferred
+            }
             Err(e) => {
                 tracing::warn!(%topic, error = %e, "upload refused, as POST /reports would refuse it");
                 UploadOutcome::Dropped("refused")
@@ -149,5 +198,64 @@ impl UploadIngest {
 
     fn topics(&self) -> Topics {
         Topics::new(self.state.config.mqtt_topic_prefix.clone())
+    }
+}
+
+/// How often one message may fail on storage that is otherwise well.
+const TRIES: u32 = 5;
+
+/// Try until the message is stored or refused. `false` when it alone cannot be stored: it must not
+/// hold up every other VEN's reports.
+async fn until_settled<A, H>(
+    mut backoff: crate::pace::Backoff,
+    mut attempt: impl FnMut() -> A,
+    mut healthy: impl FnMut() -> H,
+) -> bool
+where
+    A: Future<Output = UploadOutcome>,
+    H: Future<Output = bool>,
+{
+    let mut failed_while_healthy = 0;
+    while attempt().await == UploadOutcome::Deferred {
+        if healthy().await {
+            failed_while_healthy += 1;
+        }
+        if failed_while_healthy == TRIES {
+            return false;
+        }
+        tokio::time::sleep(backoff.next()).await;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settle a message that fails `failures` times, on storage that is well or not.
+    async fn settle(failures: u32, well: bool) -> (bool, u32) {
+        let mut tries = 0;
+        let quick = Duration::from_micros(1);
+        let settled = until_settled(
+            crate::pace::Backoff::new(quick, quick, 1),
+            || {
+                tries += 1;
+                let outcome = match tries > failures {
+                    true => UploadOutcome::Dropped("refused"),
+                    false => UploadOutcome::Deferred,
+                };
+                async { outcome }
+            },
+            || async { well },
+        )
+        .await;
+        (settled, tries)
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_waited_out_and_a_poisoned_message_is_set_aside() {
+        assert_eq!(settle(100, false).await, (true, 101), "the outage ended");
+        assert_eq!(settle(4, true).await, (true, 5));
+        assert_eq!(settle(100, true).await, (false, 5), "it held up the queue");
     }
 }

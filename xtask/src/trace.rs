@@ -41,7 +41,7 @@
 //!
 //! Where a citation counts as evidence is decided by where it is written:
 //!
-//! * a `clause` in `src/conformance/suite.rs` — a black-box check run against a live VTN;
+//! * a `clause` in `src/conformance/checks/mod.rs` — a black-box check run against a live VTN;
 //! * anything under `tests/` — an integration test;
 //! * anything in `src/` after that file's first `#[cfg(test)]` — a unit test. A heuristic, and an
 //!   exact one for this crate, where the test module is the last thing in every file;
@@ -602,8 +602,8 @@ fn parse_index(text: &str) -> Result<(String, Vec<Section>)> {
     Ok((digest, sections))
 }
 
-/// The conformance suite, whose `clause` fields are checks rather than claims.
-const SUITE: &str = "src/conformance/suite.rs";
+/// The conformance suite, whose clauses are checks rather than claims.
+const SUITE: &str = "src/conformance/checks/mod.rs";
 
 /// Every `[Prefix §Section]` citation in the tree for the given prefixes, which file makes it, and
 /// how strong it is.
@@ -684,13 +684,13 @@ fn citation_key(raw: &str) -> String {
         .join(" ")
 }
 
-/// Whether the citation at `at` is the value of a `clause` field rather than prose around one.
+/// Whether the citation at `at` is the clause of a check rather than prose around one.
 ///
-/// A `Check`'s `clause` is what the suite *asserts against*; the same file's module documentation
-/// cites sections it merely describes, and counting those would make the suite evidence for itself.
+/// A check's clause is what the suite *asserts against*; the same file's comments cite sections they
+/// merely describe, and counting those would make the suite evidence for itself.
 fn on_a_clause_line(source: &str, at: usize) -> bool {
     let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
-    source[line_start..at].contains("clause:")
+    !source[line_start..at].trim_start().starts_with("//")
 }
 
 /// Every `.rs` file under a directory.

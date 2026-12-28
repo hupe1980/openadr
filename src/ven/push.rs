@@ -10,25 +10,18 @@
 //! `/notifiers/mqtt/topics/vens/{venID}/…`), never constructed locally, so the names cannot drift
 //! from the VTN's.
 //!
-//! ```no_run
-//! # #[cfg(feature = "mqtt")]
-//! # async fn run(ven: &openadr::ven::VenRuntime) -> Result<(), Box<dyn std::error::Error>> {
-//! let push = openadr::ven::MqttPush::connect(ven, Default::default()).await?;
-//! loop {
-//!     ven.sync().await?;
-//!     ven.submit_due_reports().await?;
-//!     ven.wait_for_work().await; // returns early when `push` hears something
-//! }
-//! # }
-//! ```
+//! [`VenRuntime::run`] connects this itself when [`VenConfig::push`](super::VenConfig::push) says
+//! [`Push::Mqtt`](super::Push::Mqtt).
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use super::{Meter, VenError, VenRuntime, Waker};
 use crate::client::{Client, VirtualEndNode};
-use crate::model::{MqttAuthentication, ObjectId};
-use crate::mqtt::{BrokerAddress, Connection, ConnectionConfig, Incoming, QoS};
+use crate::model::{MqttAuthentication, MqttNotifierBinding, ObjectId};
+use crate::mqtt::{
+    BrokerAddress, BrokerCredentials, Connection, ConnectionConfig, Incoming, Login, MqttError, QoS,
+};
 
 /// How the subscriber behaves.
 #[derive(Debug, Clone)]
@@ -44,12 +37,6 @@ pub struct MqttPushConfig {
     ///
     /// The transport backs off exponentially from 250 ms up to this.
     pub max_backoff: StdDuration,
-    /// Also subscribe to the VEN's programme topic. On by default, since a programme change
-    /// changes how its events are read.
-    pub watch_programs: bool,
-    /// Also subscribe to the VEN's own `ven` and `resource` topics. On by default, since a change
-    /// to either can change what this VEN has been granted.
-    pub watch_own_objects: bool,
 }
 
 impl Default for MqttPushConfig {
@@ -58,8 +45,6 @@ impl Default for MqttPushConfig {
             client_id: None,
             keep_alive: StdDuration::from_secs(30),
             max_backoff: StdDuration::from_secs(30),
-            watch_programs: true,
-            watch_own_objects: true,
         }
     }
 }
@@ -70,7 +55,7 @@ impl Default for MqttPushConfig {
 #[derive(Debug)]
 pub struct MqttPush {
     topics: Vec<String>,
-    broker: String,
+    broker: BrokerAddress,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -110,13 +95,9 @@ impl MqttPush {
             tracing::info!("this VTN offers no MQTT notifier; the VEN will poll");
             return Ok(None);
         };
-        let broker = binding
-            .uris
-            .first()
-            .cloned()
-            .ok_or_else(|| VenError::Protocol("the MQTT binding names no broker URI".into()))?;
+        let broker = choose_broker(&binding, client.allows_insecure_broker())?;
 
-        let topics = Self::discover(client, ven_id, &config).await?;
+        let topics = Self::discover(client, ven_id).await?;
         if topics.is_empty() {
             return Err(VenError::Protocol(
                 "the VTN named no topics this VEN may subscribe to".into(),
@@ -127,10 +108,8 @@ impl MqttPush {
             .client_id
             .clone()
             .unwrap_or_else(|| format!("openadr-ven-{ven_id}"));
-        let address =
-            BrokerAddress::parse(&broker).map_err(|e| VenError::Protocol(e.to_string()))?;
 
-        let (username, password) = broker_credentials(client, &binding.authentication).await?;
+        let credentials = broker_credentials(client, binding.authentication)?;
 
         // QoS 1: the broker holds messages while the VEN is disconnected, and a duplicate hint is
         // harmless.
@@ -142,11 +121,11 @@ impl MqttPush {
         // The connection subscribes on every connect, and retries a subscription the broker refused.
         let (events, incoming) = tokio::sync::mpsc::channel(32);
         let connection = Connection::open(
-            address,
+            broker.clone(),
             ConnectionConfig {
                 client_id,
-                username,
-                password,
+                credentials,
+                trusted_roots: client.broker_roots().to_vec(),
                 keep_alive: config.keep_alive,
                 max_backoff: config.max_backoff,
                 ..Default::default()
@@ -169,8 +148,8 @@ impl MqttPush {
         &self.topics
     }
 
-    /// The broker URI in use.
-    pub fn broker(&self) -> &str {
+    /// The broker in use.
+    pub fn broker(&self) -> &BrokerAddress {
         &self.broker
     }
 
@@ -181,16 +160,14 @@ impl MqttPush {
     async fn discover(
         client: &Client<VirtualEndNode>,
         ven_id: &ObjectId,
-        config: &MqttPushConfig,
     ) -> Result<Vec<String>, VenError> {
-        let mut paths = vec![format!("vens/{ven_id}/events")];
-        if config.watch_programs {
-            paths.push(format!("vens/{ven_id}/programs"));
-        }
-        if config.watch_own_objects {
-            paths.push(format!("vens/{ven_id}"));
-            paths.push(format!("vens/{ven_id}/resources"));
-        }
+        // Its own `ven` and `resource` objects too: they carry what it has been granted.
+        let paths = [
+            format!("vens/{ven_id}/events"),
+            format!("vens/{ven_id}/programs"),
+            format!("vens/{ven_id}"),
+            format!("vens/{ven_id}/resources"),
+        ];
 
         let mut topics = Vec::new();
         for path in paths {
@@ -219,26 +196,55 @@ impl MqttPush {
     }
 }
 
-/// The username and password to present to the VTN's broker.
+/// The broker to connect to: the first of the binding's URIs with TLS, whatever their order.
+///
+/// Without one, a broker that wants the access token as its password is refused unless
+/// `allow_insecure` says otherwise.
+fn choose_broker(
+    binding: &MqttNotifierBinding,
+    allow_insecure: bool,
+) -> Result<BrokerAddress, VenError> {
+    // A URI of a kind this client does not speak, such as MQTT over WebSocket, is not for it.
+    let usable: Vec<_> = binding
+        .uris
+        .iter()
+        .filter_map(|uri| BrokerAddress::parse(uri).ok())
+        .collect();
+    if let Some(broker) = usable.iter().find(|b| b.is_tls()) {
+        return Ok(broker.clone());
+    }
+    let Some(broker) = usable.first() else {
+        return Err(VenError::Protocol(
+            "the MQTT binding names no mqtts:// or mqtt:// broker".into(),
+        ));
+    };
+    let sends_token = matches!(
+        binding.authentication,
+        MqttAuthentication::Oauth2BearerToken { .. }
+    );
+    if sends_token && !allow_insecure {
+        return Err(VenError::Protocol(format!(
+            "refusing {broker}: the access token would cross the network in the clear. Have the \
+             VTN name an mqtts:// broker, or use allow_insecure_broker() for local testing"
+        )));
+    }
+    Ok(broker.clone())
+}
+
+/// The username and password to present to the VTN's broker, fetched for every connect because an
+/// access token expires while a connection lives.
 ///
 /// `[Def §Notifier Constants]`: the access token is the password and the username is the client id
 /// the token proves ([`MqttAuthentication::resolve_username`]), since the broker's ACL is keyed on
 /// it. An unknown username is an error rather than sent empty, which would only fail as an endless
 /// reconnect.
-async fn broker_credentials(
+fn broker_credentials(
     client: &Client<VirtualEndNode>,
-    authentication: &MqttAuthentication,
-) -> Result<(Option<String>, Option<String>), VenError> {
+    authentication: MqttAuthentication,
+) -> Result<BrokerCredentials, VenError> {
     if !matches!(authentication, MqttAuthentication::Oauth2BearerToken { .. }) {
-        return Ok((None, None));
+        return Ok(BrokerCredentials::default());
     }
-    let token = client.access_token().await?.ok_or_else(|| {
-        VenError::Protocol(
-            "the broker wants the access token as its password, and this client has neither \
-             credentials nor a pre-shared token"
-                .into(),
-        )
-    })?;
     let username = authentication
         .resolve_username(client.client_id())
         .ok_or_else(|| {
@@ -250,7 +256,22 @@ async fn broker_credentials(
             )
         })?
         .to_string();
-    Ok((Some(username), Some(token)))
+    let client = client.clone();
+    Ok(BrokerCredentials::per_connect(move |refused| {
+        let (client, username) = (client.clone(), username.clone());
+        async move {
+            let failed = |e: crate::client::ClientError| MqttError::Login(e.to_string());
+            let mut token = client.access_token().await.map_err(failed)?;
+            if refused && let Some(refused) = token.take() {
+                client.discard_token(&refused).await;
+                token = client.access_token().await.map_err(failed)?;
+            }
+            Ok(Login {
+                username: Some(username),
+                password: token,
+            })
+        }
+    }))
 }
 
 /// Files this VEN's reports over the VTN's broker instead of `POST /reports`
@@ -289,24 +310,18 @@ impl MqttUpload {
             tracing::info!("this VTN takes no reports over MQTT; filing over REST");
             return Ok(None);
         };
-        let broker = binding
-            .uris
-            .first()
-            .cloned()
-            .ok_or_else(|| VenError::Protocol("the MQTT binding names no broker URI".into()))?;
+        let broker = choose_broker(&binding, client.allows_insecure_broker())?;
         // The VTN names the topic; this side never builds one.
         let topics = client.mqtt_topics("upload/report").await?.topics;
         let topic = topics.create.unwrap_or(topics.update);
-        let (username, password) = broker_credentials(client, &binding.authentication).await?;
-        let address =
-            BrokerAddress::parse(&broker).map_err(|e| VenError::Protocol(e.to_string()))?;
+        let credentials = broker_credentials(client, binding.authentication)?;
         let (events, mut incoming) = tokio::sync::mpsc::channel(8);
         let connection = Connection::open(
-            address,
+            broker,
             ConnectionConfig {
                 client_id: format!("openadr-ven-{ven_id}-upload"),
-                username,
-                password,
+                credentials,
+                trusted_roots: client.broker_roots().to_vec(),
                 ..Default::default()
             },
             Vec::new(),
@@ -345,8 +360,8 @@ impl MqttUpload {
                 .publish(&self.topic, body, QoS::AtLeastOnce, false),
         )
         .await
-        .map_err(|_| VenError::Protocol("the broker did not acknowledge the upload".into()))?
-        .map_err(|e| VenError::Protocol(format!("upload not published: {e}")))
+        .map_err(|_| VenError::Broker("the upload was not acknowledged in time".into()))?
+        .map_err(|e| VenError::Broker(format!("upload not published: {e}")))
     }
 }
 
@@ -363,18 +378,20 @@ async fn run(
     let _connection = connection;
     while let Some(event) = incoming.recv().await {
         match event {
-            Incoming::Message { topic, .. } => {
+            Incoming::Message { topic, receipt, .. } => {
                 tracing::debug!(%topic, "notification received; syncing early");
                 waker.wake();
+                receipt.acknowledge();
             }
             Incoming::Connected(ack) => {
                 tracing::info!(
                     session_present = ack.session_present,
                     "connected to the MQTT broker"
                 );
-                // A reconnect may have missed messages, so re-read `[Def §Notifications > MQTT]`.
-                waker.wake();
             }
+            // Whatever changed before this may have been missed, so re-read
+            // `[Def §Notifications > MQTT]`.
+            Incoming::Subscribed => waker.wake(),
             Incoming::Disconnected(why) => {
                 tracing::warn!(reason = %why, "MQTT connection lost; reconnecting")
             }
@@ -385,33 +402,33 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Serialization;
 
     #[test]
-    fn a_wildcard_replaces_three_subscriptions_and_a_binding_without_one_does_not() {
-        use crate::model::{NotifierTopics, TopicsResponse};
-
-        let wildcard = TopicsResponse::under("events/vens/ven-1").topics;
-        assert_eq!(wildcard.all.as_deref(), Some("events/vens/ven-1/+"));
-
-        let plain = NotifierTopics {
-            create: Some("a/create".into()),
-            update: "a/update".into(),
-            delete: "a/delete".into(),
-            all: None,
+    fn a_token_goes_to_a_broker_with_tls_only() {
+        let binding = |uris: &[&str], authentication: &MqttAuthentication| MqttNotifierBinding {
+            upstream_supported: false,
+            uris: uris.iter().map(ToString::to_string).collect(),
+            serialization: Serialization::Json,
+            authentication: authentication.clone(),
         };
-        // Without `ALL` the subscriber takes the three named ones, which is the same set.
-        let mut expanded: Vec<String> = Vec::new();
-        expanded.extend(plain.create.clone());
-        expanded.push(plain.update.clone());
-        expanded.push(plain.delete.clone());
-        assert_eq!(expanded, ["a/create", "a/update", "a/delete"]);
-    }
-
-    #[test]
-    fn the_default_client_id_is_per_ven_not_per_process() {
-        // Two processes sharing one client id evict each other from the broker.
-        let config = MqttPushConfig::default();
-        assert!(config.client_id.is_none());
-        assert!(config.watch_programs && config.watch_own_objects);
+        let token = MqttAuthentication::Oauth2BearerToken {
+            username: "ven".into(),
+        };
+        let chosen = |uris: &[&str], authentication, insecure| {
+            choose_broker(&binding(uris, authentication), insecure).map(|b| b.to_string())
+        };
+        let both = ["wss://b/mqtt", "mqtt://b", "mqtts://b"];
+        for insecure in [false, true] {
+            assert_eq!(chosen(&both, &token, insecure).unwrap(), "mqtts://b:8883");
+        }
+        let plain = ["mqtt://b"];
+        let refused = chosen(&plain, &token, false).unwrap_err().to_string();
+        assert!(refused.contains("in the clear"), "{refused}");
+        assert_eq!(chosen(&plain, &token, true).unwrap(), "mqtt://b:1883");
+        // Nothing secret in it.
+        let anonymous = MqttAuthentication::Anonymous;
+        assert_eq!(chosen(&plain, &anonymous, false).unwrap(), "mqtt://b:1883");
+        assert!(chosen(&["wss://b/mqtt"], &anonymous, true).is_err());
     }
 }

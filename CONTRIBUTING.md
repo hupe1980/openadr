@@ -8,7 +8,7 @@ where it is wrong.
 **Run it against your VTN, or your VEN, and report what disagrees.**
 
 ```console
-$ cargo run --features vtn,client,conformance -- conformance \
+$ cargo run --features cli -- conformance \
       --url https://your-vtn.example.com/openadr3/1.1.0 \
       --bl-token "$BL" --ven-token "$VEN" --ven-client-id your-ven-client
 ```
@@ -35,8 +35,8 @@ $ cargo xtask trace                # fails if a MUST or SHALL sits in a section 
 ```
 
 The PostgreSQL storage tests start their own container when no server is configured, so
-`cargo test` exercises all three backends. `OPENADR_TEST_POSTGRES` points them at an existing
-server, as CI does. Each test creates its own database, so tests run in parallel:
+`cargo test` exercises all three backends. Without Docker they fail; `OPENADR_TEST_POSTGRES=off`
+skips them, and any other value is the URL of an existing server, as in CI. Each test creates its own database, so tests run in parallel:
 
 ```console
 $ docker run -d --rm --name pg -e POSTGRES_PASSWORD=openadr -e POSTGRES_USER=openadr \

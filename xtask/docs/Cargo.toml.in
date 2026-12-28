@@ -1,0 +1,17 @@
+[package]
+name = "snippets"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }

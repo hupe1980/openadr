@@ -10,18 +10,14 @@ use axum::{
     response::Response,
 };
 
-use crate::core::{Access, Grant, Role};
-use crate::model::{ClientId, ClientName, ObjectType, ReportRequest};
+use crate::core::{Grant, Role};
+use crate::model::{ClientId, ClientName, ObjectId, ObjectType, ReportRequest};
 use crate::schema::PayloadGroup;
 
-use super::super::{
-    ApiError, AppState,
-    auth::Scope,
-    store::{ReportQuery, StorageError},
-};
+use super::super::{ApiError, AppState, auth::Scope, store::ReportQuery};
 use super::{
-    Ctx, JsonBody, check_labelled_payloads, created, fanout_owned, ok, ok_page, params, parse_id,
-    require_owner,
+    Ctx, JsonBody, check_labelled_payloads, created, fanout, ok, ok_page, params, parse_id,
+    references, require_owner, written,
 };
 
 /// `GET /reports`
@@ -60,11 +56,11 @@ pub async fn create(
             "reports are written by VENs; business logic may read and delete them".into(),
         ));
     }
-    let request: ReportRequest = body.parse()?;
+    let request: ReportRequest = body.parse(&ctx)?;
     // The VTN stamps the identity; a client cannot claim someone else's.
     let owner = ctx.client_id()?.clone();
     let report = store_report(&state, owner, request).await?;
-    created(&report)
+    created(&state, ObjectType::Report, &report.id, &report)
 }
 
 /// File a report as `owner`: the one write path, shared by `POST /reports` and the MQTT upload
@@ -79,34 +75,30 @@ pub(crate) async fn store_report(
     request: ReportRequest,
 ) -> Result<crate::model::Report, ApiError> {
     check_report_payloads(state, &request)?;
-    let dangling = || {
-        ApiError::Storage(StorageError::DanglingReference {
-            field: "eventID",
-            value: request.event_id.to_string(),
-        })
-    };
-    let event = match state.storage.get_event(&request.event_id).await {
-        Ok(event) => event,
-        Err(StorageError::NotFound { .. }) => return Err(dangling()),
-        Err(e) => return Err(e.into()),
-    };
-    // Fail closed, as `Ctx::role` does: a grant that cannot be read grants nothing.
-    let grant = state.storage.grant_for(&owner).await.unwrap_or_else(|e| {
-        tracing::error!(error = %e, client_id = %owner, "grant lookup failed; denying targets");
-        Grant::empty()
-    });
-    let access = Access::by_id(Role::Ven {
-        client_id: owner.clone(),
-        grant,
-    });
-    if access.visible(event.content.targeting()).is_none() {
-        return Err(dangling());
-    }
-    let fanout = fanout_owned(state, ObjectType::Report, Some(&owner)).await;
+    require_reportable(state, &owner, &request.event_id).await?;
+    let fanout = fanout(state);
     Ok(state
         .storage
         .create_report(request, owner, state.stamp(), &fanout)
         .await?)
+}
+
+/// Refuse a report against an event `owner` may not read, as one against an event that is missing.
+async fn require_reportable(
+    state: &AppState,
+    owner: &ClientId,
+    event_id: &ObjectId,
+) -> Result<(), ApiError> {
+    // Fail closed, as `Ctx::role` does: a grant that cannot be read grants nothing.
+    let grant = state.storage.grant_for(owner).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, client_id = %owner, "grant lookup failed; denying targets");
+        Grant::empty()
+    });
+    let role = Role::Ven {
+        client_id: owner.clone(),
+        grant,
+    };
+    references::event(state, role, event_id).await
 }
 
 /// `GET /reports/{id}`
@@ -149,16 +141,21 @@ pub async fn update(
             "reports are written by the VEN that created them".into(),
         ));
     }
-    let request: ReportRequest = body.parse()?;
+    let request: ReportRequest = body.parse(&ctx)?;
     // The same check `create` makes. A `PUT` that skipped it was a way round `Policy::Strict`:
     // post an empty report, then replace it with the payloads the policy refuses.
     check_report_payloads(&state, &request)?;
-    let fanout = fanout_owned(&state, ObjectType::Report, Some(&existing.client_id)).await;
+    // Moving a report to another event is judged as filing it there. An event it already names is
+    // not: a VEN whose grant was withdrawn may still correct what it reported.
+    if request.event_id != existing.content.event_id {
+        require_reportable(&state, &existing.client_id, &request.event_id).await?;
+    }
+    let fanout = fanout(&state);
     let report = state
         .storage
         .update_report(&id, request, state.stamp(), &fanout)
         .await?;
-    ok(&state, &HeaderMap::new(), &report)
+    Ok(written(&report))
 }
 
 /// `DELETE /reports/{id}`
@@ -176,11 +173,9 @@ pub async fn delete(
         ObjectType::Report,
         &id,
     )?;
-    // After the read, because the snapshot is keyed on the object's owner — and still before the
-    // write, which is the only ordering the transactional outbox requires.
-    let fanout = fanout_owned(&state, ObjectType::Report, Some(&existing.client_id)).await;
+    let fanout = fanout(&state);
     let report = state.storage.delete_report(&id, &fanout).await?;
-    ok(&state, &HeaderMap::new(), &report)
+    Ok(written(&report))
 }
 
 /// Check every interval of every resource against the report enumerations.

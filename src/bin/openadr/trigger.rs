@@ -1,10 +1,14 @@
-//! `openadr trigger <scenario>` — make something happen on a VTN `openadr dev` seeded.
+//! `openadr trigger`: make something happen on a VTN `openadr dev` seeded.
 //!
 //! Three named scenarios and nothing else: a demo command with a fixture language is how a demo
 //! command becomes a product. Anything else is `openadr post … --data`.
 
-use openadr::client::{BusinessLogic, Client, Credentials, Query, VirtualEndNode};
+use clap::{Args, ValueEnum};
+use openadr::client::{BusinessLogic, Client, Credentials, Query, Role, VirtualEndNode};
 use serde_json::{Value, json};
+
+use super::args::{Result, base_url, block_on, env, usage};
+use super::query::Failure;
 
 /// The programme `openadr trigger event` writes to.
 pub const CAPACITY_PROGRAM: &str = "capacity-limit";
@@ -26,81 +30,67 @@ pub fn capacity_event(program_id: &str, name: &str, start: i64, seconds: i64, kw
     })
 }
 
-const SCENARIOS: &str = "\
-    event    a capacity limit of 5 kW, starting in one minute, for 30 minutes\n    \
-    cancel   delete the most recent triggered capacity event\n    \
-    report   the VEN files a usage report against the price curve";
+/// The event `openadr dev` seeds with a price curve.
+pub const PRICE_CURVE: &str = "day-ahead-price";
 
-/// Print the usage.
-pub fn print_help() {
-    println!(
-        "openadr trigger — make something happen on a VTN `openadr dev` seeded\n\n\
-         USAGE:\n    openadr trigger <scenario>\n\nSCENARIOS:\n    {SCENARIOS}\n\n\
-         Reads OPENADR_URL, OPENADR_CLIENT_ID/SECRET and OPENADR_VEN_CLIENT_ID/SECRET, which\n\
-         `source .openadr-dev.env` sets."
-    );
+/// Make something happen on a VTN that `openadr dev` seeded.
+///
+/// It reads the connection from the environment, which `source .openadr-dev.env` sets.
+#[derive(Debug, Args)]
+pub struct Trigger {
+    /// What should happen
+    scenario: Scenario,
 }
 
-/// Run it.
-pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let scenario = match args.first().map(String::as_str) {
-        None | Some("--help") => {
-            print_help();
-            return Ok(());
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Scenario {
+    /// A capacity limit of 5 kW starts within a minute, for 30 minutes
+    Event,
+    /// The latest event that `trigger event` made is deleted
+    Cancel,
+    /// The VEN files a usage report on the price curve
+    Report,
+}
+
+pub fn run(args: Trigger) -> Result {
+    block_on(async {
+        match args.scenario {
+            Scenario::Event => event(&client("OPENADR_CLIENT")?).await,
+            Scenario::Cancel => cancel(&client("OPENADR_CLIENT")?).await,
+            Scenario::Report => report(&client("OPENADR_VEN_CLIENT")?).await,
         }
-        Some(s) => s.to_string(),
-    };
-    if !matches!(scenario.as_str(), "event" | "cancel" | "report") {
-        return Err(
-            format!("no scenario called {scenario:?}. There are three:\n    {SCENARIOS}").into(),
-        );
-    }
-    let url = env("OPENADR_URL")?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async move {
-            match scenario.as_str() {
-                "event" => event(&business_logic(&url)?).await,
-                "cancel" => cancel(&business_logic(&url)?).await,
-                _ => report(&url).await,
-            }
-        })
-}
-
-fn env(name: &str) -> Result<String, Box<dyn std::error::Error>> {
-    std::env::var(name).map_err(|_| {
-        format!("{name} is not set — run `openadr dev`, then `source .openadr-dev.env`").into()
     })
 }
 
-fn business_logic(url: &str) -> Result<Client<BusinessLogic>, Box<dyn std::error::Error>> {
-    Ok(Client::<BusinessLogic>::builder(url)?
-        .credentials(Credentials::new(
-            env("OPENADR_CLIENT_ID")?,
-            env("OPENADR_CLIENT_SECRET")?,
-        ))
+/// A client from `OPENADR_URL` and the `_ID` and `_SECRET` variables.
+fn client<R: Role>(prefix: &str) -> Result<Client<R>> {
+    let read = |name: &str| {
+        env(name).ok_or_else(|| {
+            usage(format!(
+                "{name} is not set: run `openadr dev`, then `source .openadr-dev.env`"
+            ))
+        })
+    };
+    read("OPENADR_URL")?;
+    let id = read(&format!("{prefix}_ID"))?;
+    let secret = read(&format!("{prefix}_SECRET"))?;
+    Ok(Client::<R>::builder(&base_url(None)?)?
+        .credentials(Credentials::new(id, secret))
         .build()?)
 }
 
-async fn program_id(
-    client: &Client<BusinessLogic>,
-    name: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let found: Value = client
-        .get_json("programs", &Query::new().param("programName", name))
-        .await?;
-    found
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|p| p["id"].as_str())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            format!("no programme {name:?} — is this a VTN `openadr dev` seeded?").into()
-        })
+async fn program_id(client: &Client<BusinessLogic>, name: &str) -> Result<String> {
+    let query = Query::new().param("programName", name);
+    let found: Vec<Value> = client
+        .get_json("programs", &query)
+        .await
+        .map_err(Failure::from)?;
+    let id = found.first().and_then(|p| p["id"].as_str());
+    id.map(str::to_string)
+        .ok_or_else(|| format!("no programme {name:?}: is this a VTN `openadr dev` seeded?").into())
 }
 
-async fn event(client: &Client<BusinessLogic>) -> Result<(), Box<dyn std::error::Error>> {
+async fn event(client: &Client<BusinessLogic>) -> Result {
     let program = program_id(client, CAPACITY_PROGRAM).await?;
     let now = openadr::model::Timestamp::now().as_second();
     let start = now + 60 - now.rem_euclid(60);
@@ -111,7 +101,8 @@ async fn event(client: &Client<BusinessLogic>) -> Result<(), Box<dyn std::error:
             "events",
             Some(&capacity_event(&program, &name, start, 1800, 5.0)),
         )
-        .await?;
+        .await
+        .map_err(Failure::from)?;
     println!(
         "created event {} ({name}): 5 kW from {} for 30 minutes",
         created["id"].as_str().unwrap_or("?"),
@@ -120,15 +111,15 @@ async fn event(client: &Client<BusinessLogic>) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-async fn cancel(client: &Client<BusinessLogic>) -> Result<(), Box<dyn std::error::Error>> {
+async fn cancel(client: &Client<BusinessLogic>) -> Result {
     let program = program_id(client, CAPACITY_PROGRAM).await?;
-    let events: Value = client
-        .get_json("events", &Query::new().param("programID", program.as_str()))
-        .await?;
+    let query = Query::new().param("programID", program.as_str());
+    let events: Vec<Value> = client
+        .get_all_json("events", &query)
+        .await
+        .map_err(Failure::from)?;
     let latest = events
-        .as_array()
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|e| {
             e["eventName"]
                 .as_str()
@@ -141,28 +132,24 @@ async fn cancel(client: &Client<BusinessLogic>) -> Result<(), Box<dyn std::error
                 .to_string()
         })
         .and_then(|e| e["id"].as_str().map(str::to_string))
-        .ok_or("no triggered event to cancel — `openadr trigger event` makes one")?;
+        .ok_or("there is no triggered event; `openadr trigger event` makes one")?;
     let _: Value = client
         .send_json("DELETE", &format!("events/{latest}"), None)
-        .await?;
+        .await
+        .map_err(Failure::from)?;
     println!("deleted event {latest}");
     Ok(())
 }
 
-async fn report(url: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let ven = Client::<VirtualEndNode>::builder(url)?
-        .credentials(Credentials::new(
-            env("OPENADR_VEN_CLIENT_ID")?,
-            env("OPENADR_VEN_CLIENT_SECRET")?,
-        ))
-        .build()?;
-    let events: Value = ven.get_json("events", &Query::new()).await?;
+async fn report(ven: &Client<VirtualEndNode>) -> Result {
+    let events: Vec<Value> = ven
+        .get_all_json("events", &Query::new())
+        .await
+        .map_err(Failure::from)?;
     let curve = events
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["eventName"] == "day-ahead-price")
-        .ok_or("the VEN sees no price curve — is this a VTN `openadr dev` seeded?")?;
+        .iter()
+        .find(|e| e["eventName"] == PRICE_CURVE)
+        .ok_or("the VEN sees no price curve: is this a VTN `openadr dev` seeded?")?;
     let event_id = curve["id"].as_str().unwrap_or_default();
     let filed: Value = ven
         .send_json(
@@ -184,7 +171,8 @@ async fn report(url: &str) -> Result<(), Box<dyn std::error::Error>> {
                 }],
             })),
         )
-        .await?;
+        .await
+        .map_err(Failure::from)?;
     println!(
         "filed report {} for event {event_id}: 0.42 kWh in its first interval",
         filed["id"].as_str().unwrap_or("?")

@@ -2,6 +2,9 @@
 title = "Object privacy"
 description = "How OpenADR 3 keeps one VEN from seeing another's dispatch: ownership, target grants, target hiding, and how the rule reaches SQL and the push transports."
 weight = 50
+
+[extra]
+seo_title = "OpenADR 3 object privacy: targets, grants, target hiding"
 +++
 
 The confidentiality question in demand response is: **can a charge point operator learn which other
@@ -139,59 +142,32 @@ silent. So there is one type. `Access` is built once per request by one of three
 subscription's `targets` — and answers two questions:
 
 ```rust
-access.admits(targeting)   // may this be seen at all, and does it pass the filter?
-access.visible(targeting)  // which targets and nested lists may be shown?
+access.admits(targeting);  // may this be seen at all, and does it pass the filter?
+access.visible(targeting); // which targets and nested lists may be shown?
 ```
 
 - **`visible` is derived from `admits`.** There is one predicate, so the two cannot drift.
 - **The predicate reaches SQL as data.** `Access::target_filter` reduces the rule to a small enum a
   `WHERE` clause renders mechanically, so a storage backend never re-derives it, and the filter runs
-  *inside* the query rather than over an already-cut page. This is a correctness property:
-
-  > A VEN granted `group1` that asks for `?targets=group1,group2` matches either target at the storage
-  > layer. A privacy filter applied afterwards drops every `group2` object from the page it was
-  > handed. With sixty `group2` events ahead of four `group1` ones, the first page of fifty comes back
-  > holding **one** of the VEN's four events — and a client that stops on a short page takes that as
-  > the end of the list.
-
-- **The push paths choose the gate once.** `Fanout::deliveries` resolves who owns an object before
+  *inside* the query. Filtering a page after it was cut would return short pages, which a client can take
+  for the end of the list.
+- **The push paths choose the gate once.** The fan-out resolves who owns an object before
   consulting `Access`, so the targeting rule is never applied to a `report`, which carries no targets
   and would be admitted to everybody.
 
-The same choice decides what a write reads before announcing itself: for a targeted object the
-snapshot covers the fleet; for an owned one it is one indexed lookup of the owner.
+A `resource` belongs to the client its VEN belongs to. When business logic gives a VEN to another
+client, its resources go with it.
 
-## Verifying it
+The same choice decides which grants a write reads, in its own transaction: for a targeted object the
+whole fleet's, for an owned one its owner's alone.
 
-- **Property tests** bound what `Access` can leak for *any* input: visible targets are always a
-  subset of the object and of the grant, and a nested list appears only whole; a VEN never out-sees
-  business logic; visibility is monotone in the grant.
-- **A conformance suite** of 61 behaviours runs against all three storage backends.
-- **End-to-end HTTP tests** drive the real router: a VEN in `group1` reading an event targeted at
-  `group1` and `group2` sees only `group1`; a VEN cannot list another's subscriptions or the tokens
-  in them; a partly-granted request still fills the first page.
-- **A test against a real broker** publishes an event targeted at `group1` over a socket and checks
-  the topics it reached: `group1`'s VEN got a copy carrying only `group1`, and `group2`'s VEN topic
-  is empty. A report reaches its owner's topic and no other VEN's.
+Property tests bound what `Access` can leak for any input, one suite runs against all three storage
+backends, and a test against a real broker checks which topics an event reaches.
 
-## MQTT: both halves
+## On a broker
 
-**The VTN publishes a private per-VEN copy** of each object to that VEN's own topic, carrying only
-that VEN's targets. The topic name comes from the same function the discovery endpoints render.
-
-**The broker refuses a cross-VEN subscription**, by asking the VTN. The specification requires the
-VTN to enforce topic access "by any means necessary" and leaves the mechanism out of scope;
-`POST /internal/mqtt/auth` and `/internal/mqtt/acl` are that mechanism, in the shape EMQX's HTTP
-backends and `mosquitto-go-auth` call.
-
-The answer is derived from the topic:
-
-- `…/vens/{venID}/…` is allowed when that VEN's `clientID` is the connecting username.
-- A wildcard where the `venID` belongs is not a VEN-scoped topic.
-- A collection-wide topic needs a `clientID` the operator named.
-- Publishing is refused for everyone; the VTN is the only publisher.
-
-Point the broker at those two endpoints. Without them, a broker with no access control hands any
-connected client any topic it names.
-
-See [Notifications](@/docs/notifications.md) for the topic layout and the request shapes.
+The VTN publishes a private copy of each object to every entitled VEN's own topic, carrying only that
+VEN's targets. The broker must refuse a VEN any other topic, and it does so by asking the VTN: set
+`--mqtt-callback-secret` and point the broker at the callbacks. Without them, a broker with no access
+control hands any connected client any topic it names. See
+[the broker's half](@/docs/notifications.md#the-broker-s-half).

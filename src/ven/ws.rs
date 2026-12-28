@@ -4,18 +4,10 @@
 //! runtime, which re-reads from the VTN, so a missed frame costs latency, not correctness. Unlike
 //! MQTT it needs no broker, only an outbound HTTPS connection.
 //!
-//! ```no_run
-//! # async fn run(ven: &openadr::ven::VenRuntime) -> Result<(), Box<dyn std::error::Error>> {
-//! let push = openadr::ven::WebSocketPush::connect(ven).await?;
-//! loop {
-//!     ven.sync().await?;
-//!     ven.submit_due_reports().await?;
-//!     ven.wait_for_work().await; // returns early when `push` hears something
-//! }
-//! # }
-//! ```
+//! [`VenRuntime::run`] connects this itself when [`VenConfig::push`](super::VenConfig::push) says
+//! [`Push::WebSocket`](super::Push::WebSocket).
 
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use futures_util::StreamExt as _;
 
@@ -25,6 +17,7 @@ use crate::model::{
     ClientName, Mechanism, ObjectOperation, ObjectType, Operation, Subscription,
     SubscriptionRequest,
 };
+use crate::pace::{Backoff, pause};
 
 /// What a VEN watches: its events and programmes, and its own `ven` and `resource` objects, whose
 /// change is a change to what it has been granted.
@@ -65,7 +58,12 @@ impl WebSocketPush {
         let subscription = ensure_subscription(client, &ven.config.client_name).await?;
         // Connect here so a refusal (no `wss`, missing scope) is returned to the caller.
         let first = client.notifications().await?;
-        let task = tokio::spawn(run(client.clone(), ven.waker(), first));
+        let task = tokio::spawn(run(
+            client.clone(),
+            ven.waker(),
+            first,
+            ven.config.randomization_seed,
+        ));
         tracing::info!(subscription = %subscription.id, "listening for VTN notifications over WebSocket");
         Ok(Some(Self { subscription, task }))
     }
@@ -108,8 +106,14 @@ async fn run(
     client: Client<VirtualEndNode>,
     waker: Waker,
     mut stream: crate::client::Notifications,
+    seed: u64,
 ) {
-    let mut backoff = StdDuration::from_millis(250);
+    let mut backoff = Backoff::new(
+        StdDuration::from_millis(250),
+        StdDuration::from_secs(60),
+        seed,
+    );
+    let mut opened = Instant::now();
     loop {
         while let Some(item) = stream.next().await {
             match item {
@@ -139,19 +143,20 @@ async fn run(
         }
         // There is no replay, so whatever arrived while disconnected is read now.
         waker.wake();
+        backoff.after(opened.elapsed());
         loop {
-            tokio::time::sleep(backoff).await;
+            tokio::time::sleep(backoff.next()).await;
             match client.notifications().await {
                 Ok(next) => {
                     stream = next;
-                    backoff = StdDuration::from_millis(250);
+                    opened = Instant::now();
                     // And whatever arrived while reconnecting.
                     waker.wake();
                     break;
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "websocket reconnect failed");
-                    backoff = (backoff * 2).min(StdDuration::from_secs(30));
+                    tokio::time::sleep(pause(e.retry_after())).await;
                 }
             }
         }

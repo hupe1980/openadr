@@ -24,7 +24,7 @@
 //!
 //! Guide: <https://hupe1980.github.io/openadr/docs/object-privacy/>.
 
-use crate::std_shim::{BTreeMap, Vec};
+use crate::std_shim::Vec;
 
 use crate::model::{ClientId, Target, Targeting};
 
@@ -142,8 +142,7 @@ pub struct Visible {
 impl Access {
     /// Access for a collection read, with the `?targets=` filter the caller named, if any.
     ///
-    /// Naming no targets no longer hides targeted objects: 1.1.0 returns every granted match
-    /// unasked, and the parameter "only filters the result" `[CL API-14]`.
+    /// Naming no targets hides nothing: every granted match is returned unasked, and the parameter "only filters the result" `[CL API-14]`.
     pub fn list(role: Role, requested: Vec<Target>) -> Self {
         Self { role, requested }
     }
@@ -349,40 +348,6 @@ impl OwnerFilter {
             OwnerFilter::Only(mine) => owner == Some(mine),
             OwnerFilter::Nothing => false,
         }
-    }
-}
-
-/// Builds grants for many clients at once, from their `ven` and `resource` targets.
-#[derive(Debug, Default)]
-pub struct GrantIndex {
-    by_client: BTreeMap<ClientId, Grant>,
-}
-
-impl GrantIndex {
-    /// An empty index.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Record targets for a client, from either its VEN object or one of its resources.
-    pub fn add(&mut self, client_id: &ClientId, targets: impl IntoIterator<Item = Target>) {
-        match self.by_client.get_mut(client_id) {
-            Some(grant) => grant.extend(targets),
-            None => {
-                self.by_client
-                    .insert(client_id.clone(), Grant::from_targets(targets));
-            }
-        }
-    }
-
-    /// The grant for a client, or an empty one.
-    pub fn get(&self, client_id: &ClientId) -> Grant {
-        self.by_client.get(client_id).cloned().unwrap_or_default()
-    }
-
-    /// Every grant.
-    pub fn iter(&self) -> impl Iterator<Item = (&ClientId, &Grant)> {
-        self.by_client.iter()
     }
 }
 
@@ -597,13 +562,8 @@ mod tests {
 
     #[test]
     fn a_grant_is_the_union_of_ven_and_resource_targets() {
-        let mut index = GrantIndex::new();
-        let c = ClientId::new("c1").unwrap();
-        index.add(&c, [t("ven_0999"), t("group1")]);
-        index.add(&c, [t("areaX"), t("group1")]);
-        assert_eq!(
-            index.get(&c).targets(),
-            &[t("areaX"), t("group1"), t("ven_0999")]
-        );
+        let mut grant = Grant::from_targets([t("ven_0999"), t("group1")]);
+        grant.extend([t("areaX"), t("group1")]);
+        assert_eq!(grant.targets(), &[t("areaX"), t("group1"), t("ven_0999")]);
     }
 }

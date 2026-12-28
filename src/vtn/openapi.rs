@@ -8,9 +8,12 @@
 //!
 //! Unauthenticated: clients read it before they have a credential, and it discloses no object.
 
-use axum::{extract::State, http::HeaderMap, response::Response};
+use axum::{
+    body::Bytes,
+    response::{IntoResponse, Response},
+};
 
-use super::{ApiError, AppState};
+use super::etag::{Cached, entity_tag};
 
 /// The Alliance's document, transcoded to JSON. © OpenADR Alliance, Apache License 2.0.
 const DOCUMENT: &str = include_str!("openapi.json");
@@ -24,13 +27,29 @@ const WEBSOCKET_PATH: &str = "/notifiers/ws";
 /// The MQTT upload topic endpoint `[CL API-12]`, served only when uploads are.
 const UPLOAD_PATH: &str = "/notifiers/mqtt/topics/upload/report";
 
-/// `GET /openapi.json`
-pub async fn describe(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let document = document(&state.config);
-    super::api::ok(&state, &headers, &document)
+/// `GET /openapi.json`: the document, built once per router. It changes only with the
+/// configuration, and parsing 80 kB per anonymous request is work a stranger could order.
+#[derive(Debug, Clone)]
+pub(super) struct Served {
+    body: Bytes,
+    etag: Option<String>,
+}
+
+impl Served {
+    pub(super) fn new(config: &super::VtnConfig) -> Self {
+        let body = Bytes::from(document(config).to_string());
+        let etag = config.http_caching.then(|| entity_tag(&body));
+        Self { body, etag }
+    }
+}
+
+impl<S> axum::handler::Handler<(), S> for Served {
+    type Future = std::future::Ready<Response>;
+
+    fn call(self, request: axum::extract::Request, _state: S) -> Self::Future {
+        let answer = Cached::tagged(self.body, self.etag, None, request.headers());
+        std::future::ready(answer.into_response())
+    }
 }
 
 /// The document as this VTN serves it, for embedders that serve it elsewhere.
@@ -186,7 +205,7 @@ mod tests {
 
     #[test]
     fn program_name_is_described_as_the_document_declares_it() {
-        // 1.1.0 declares `?programName=` itself `[CL API-19]`; it is no longer an extension.
+        // 1.1.0 declares `?programName=` itself `[CL API-19]`, so it is no extension.
         let document = document(&config());
         let parameters = document["paths"]["/programs"]["get"]["parameters"]
             .as_array()

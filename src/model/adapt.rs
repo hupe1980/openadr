@@ -33,16 +33,6 @@ pub trait WireAdapter: core::fmt::Debug + Send + Sync {
     fn outbound(&self, _body: &mut Json) {}
 }
 
-/// The identity adapter: strict, canonical OpenADR 3 (1.1.0).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Canonical;
-
-impl WireAdapter for Canonical {
-    fn name(&self) -> &'static str {
-        "canonical"
-    }
-}
-
 /// Adapter for Fluvius' NetFlex "OpenADR 3.1 Profile", as published in NL.2.4 (April 2026).
 ///
 /// NL.2.5 (October 2026) uses the schema's integer `frequency` and standard report payloads, so a
@@ -129,7 +119,7 @@ pub struct AdapterChain {
 }
 
 impl AdapterChain {
-    /// An empty chain, equivalent to [`Canonical`].
+    /// An empty chain: canonical OpenADR 3 (1.1.0), unchanged.
     pub fn new() -> Self {
         Self::default()
     }

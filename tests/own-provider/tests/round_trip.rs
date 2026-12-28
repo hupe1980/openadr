@@ -130,7 +130,7 @@ async fn the_applications_provider_is_used_unchanged() {
         runtime.sync().await.unwrap().added.as_slice(),
         std::slice::from_ref(&event.id)
     );
-    let filed = runtime.submit_due_reports().await.unwrap();
+    let filed = runtime.submit_due_reports().await.into_result().unwrap();
     assert_eq!(filed.len(), 1);
     let stored = bl.reports().get(filed[0].id().unwrap()).await.unwrap();
     assert_eq!(stored.content.event_id, event.id);

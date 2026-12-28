@@ -348,6 +348,21 @@ fn escape(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// The method as a label. Any token is a valid method, so an unknown one is filed as `OTHER`: a
+/// caller without a credential must not be able to mint series.
+fn known_method(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 /// Time every request and file it under its *matched* route.
 pub async fn track(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // The matched path, not the URI: `/events/{id}` is one series, `/events/evt-1` … `/events/evt-n`
@@ -358,12 +373,12 @@ pub async fn track(State(state): State<AppState>, request: Request, next: Next) 
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "<unmatched>".to_string());
-    let method = request.method().as_str().to_string();
+    let method = known_method(request.method());
 
     let started = Instant::now();
     let response = next.run(request).await;
     state.metrics.record_request(
-        &method,
+        method,
         &route,
         response.status().as_u16(),
         started.elapsed(),

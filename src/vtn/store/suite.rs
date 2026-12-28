@@ -15,14 +15,17 @@ use crate::model::{
 };
 
 use super::{
-    BreakerPolicy, EventQuery, OwnerKind, Page, ProgramQuery, ReportQuery, ResourceQuery,
-    RetryPolicy, Storage, StorageError, SubscriptionQuery, VenQuery,
+    BreakerPolicy, Claim, EventQuery, FailureOutcome, OwnerKind, Page, Positioned, ProgramQuery,
+    Queued, ReportQuery, ResourceQuery, ResourceUpdate, RetryPolicy, Storage, StorageError,
+    SubscriptionQuery, VenQuery, VenUpdate,
 };
 use crate::model::{
     Operation,
     notification::{AnyObject, Notification},
 };
-use crate::vtn::notify::{Delivery, DeliveryFailure, Fanout, Route};
+use crate::vtn::notify::{
+    Channel, Delivery, DeliveryFailure, Fanout, Route, SubscriberLimits, Topics,
+};
 
 pub fn now() -> Timestamp {
     "2026-01-01T00:00:00Z".parse().unwrap()
@@ -414,7 +417,11 @@ pub async fn pagination_is_ordered_and_complete(s: &dyn Storage) {
             .unwrap();
     }
     let query = |skip| ProgramQuery {
-        page: Page { skip, limit: 50 },
+        page: Page {
+            after: None,
+            skip,
+            limit: 50,
+        },
         ..programs(bl())
     };
 
@@ -579,6 +586,32 @@ pub async fn an_event_with_no_intervals_is_always_active(s: &dyn Storage) {
         ..events(bl())
     };
     assert_eq!(s.list_events(&query).await.unwrap().len(), 1);
+}
+
+pub async fn a_cancelled_event_is_never_active(s: &dyn Storage) {
+    let p = s
+        .create_program(program("tou"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    // "no duration" `[CL API-07]`, and "PT0S" `[UG §7.9]`.
+    for duration in [None, Some("PT0S".parse().unwrap())] {
+        let mut cancelled = hourly(&p.id, later(), 1);
+        cancelled.interval_period = Some(crate::model::IntervalPeriod {
+            start: Some(crate::model::StartTime::Now),
+            duration,
+            randomize_start: None,
+        });
+        s.create_event(cancelled, now(), &Fanout::none())
+            .await
+            .unwrap();
+    }
+    for at in [now(), "2020-01-01T00:00:00Z".parse().unwrap()] {
+        let query = EventQuery {
+            active_at: Some(at),
+            ..events(bl())
+        };
+        assert_eq!(s.list_events(&query).await.unwrap().len(), 0, "at {at}");
+    }
 }
 
 pub async fn an_updated_event_gets_a_fresh_active_window(s: &dyn Storage) {
@@ -900,11 +933,15 @@ pub async fn an_update_keeps_the_identity_and_replaces_the_content(s: &dyn Stora
         .create_ven(ven("c1", "ven-a", &["group1"]), &Fanout::none())
         .await
         .unwrap();
-    let mut renamed = ven("c1", "ven-renamed", &["group2"]);
-    renamed.id = v.id.clone();
-    renamed.created_date_time = v.created_date_time;
-    renamed.modification_date_time = later();
-    let updated = s.update_ven(&v.id, renamed, &Fanout::none()).await.unwrap();
+    let renamed = VenUpdate {
+        ven_name: VenName::new("ven-renamed").unwrap(),
+        attributes: None,
+        grant: Some((v.client_id.clone(), vec![target("group2")])),
+    };
+    let updated = s
+        .update_ven(&v.id, renamed, later(), &Fanout::none())
+        .await
+        .unwrap();
     assert_eq!(updated.id, v.id);
     assert_eq!(updated.created_date_time, v.created_date_time);
     assert_eq!(updated.modification_date_time, later());
@@ -927,12 +964,13 @@ pub async fn an_update_keeps_the_identity_and_replaces_the_content(s: &dyn Stora
         .create_resource(resource(&v.id, "meter", &["group1"]), &Fanout::none())
         .await
         .unwrap();
-    let mut moved = resource(&v.id, "meter-2", &[]);
-    moved.id = r.id.clone();
-    moved.created_date_time = r.created_date_time;
-    moved.modification_date_time = later();
+    let moved = ResourceUpdate {
+        resource_name: ResourceName::new("meter-2").unwrap(),
+        attributes: None,
+        grant: Some((v.id.clone(), Vec::new())),
+    };
     let updated = s
-        .update_resource(&r.id, moved, &Fanout::none())
+        .update_resource(&r.id, moved, later(), &Fanout::none())
         .await
         .unwrap();
     assert_eq!(updated.id, r.id);
@@ -1049,11 +1087,6 @@ pub async fn an_update_keeps_the_identity_and_replaces_the_content(s: &dyn Stora
             .is_empty(),
         "the subscription still answers for the type it stopped watching"
     );
-    assert_eq!(
-        s.subscribers(&[ObjectType::Report]).await.unwrap().len(),
-        1,
-        "the fan-out query disagrees with the listing"
-    );
 }
 
 /// Every collection's `delete` returns the object it removed, and it is then gone.
@@ -1118,14 +1151,11 @@ pub async fn a_delete_returns_the_object_and_then_it_is_gone(s: &dyn Storage) {
         s.get_subscription(&sub.id).await,
         Err(StorageError::NotFound { .. })
     ));
-    // And the watched-type index went with it, or the fan-out keeps queueing for a subscriber that
-    // no longer exists.
-    assert!(
-        s.subscribers(&[ObjectType::Event])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // And the fan-out no longer finds it.
+    s.create_event(hourly(&p.id, now(), 1), now(), &everyone())
+        .await
+        .unwrap();
+    assert!(s.outbox_stats(now()).await.unwrap().is_idle());
 
     let removed = s.delete_resource(&r.id, &Fanout::none()).await.unwrap();
     assert_eq!(removed.id, r.id);
@@ -1266,8 +1296,7 @@ pub async fn subscriptions_come_back_in_creation_order(s: &dyn Storage) {
 }
 
 pub async fn a_target_query_filters_owned_collections(s: &dyn Storage) {
-    // `?targets=` on /vens and /resources is an ordinary additive filter — it used to be accepted
-    // and then silently ignored, which is worse than refusing it.
+    // `?targets=` on /vens and /resources is an ordinary additive filter.
     s.create_ven(ven("c1", "ven-a", &["north"]), &Fanout::none())
         .await
         .unwrap();
@@ -1428,11 +1457,6 @@ pub async fn a_grant_unions_ven_and_resource_targets(s: &dyn Storage) {
 
     let grant = s.grant_for(&client).await.unwrap();
     assert_eq!(grant.targets(), &[target("areaX"), target("group1")]);
-
-    let all = s.all_grants().await.unwrap();
-    assert_eq!(all.len(), 1);
-    assert_eq!(all[0].1, client);
-    assert_eq!(all[0].2.targets(), &[target("areaX"), target("group1")]);
 }
 
 pub async fn an_unknown_client_has_an_empty_grant(s: &dyn Storage) {
@@ -1482,32 +1506,26 @@ pub async fn a_ven_survives_storage_unchanged(s: &dyn Storage) {
 
 /// A fan-out with one subscriber that wants every event, for the atomicity behaviours.
 async fn one_subscriber(s: &dyn Storage) -> Fanout {
-    let subscription = s
-        .create_subscription(
-            SubscriptionRequest {
-                client_name: ClientName::new("ven-1").unwrap(),
-                program_id: None,
-                object_operations: vec![ObjectOperation::webhook(
-                    vec![ObjectType::Event],
-                    vec![Operation::Create, Operation::Update, Operation::Delete],
-                    "https://example.com/hook",
-                )],
-                targets: Vec::new(),
-                nested_targets: Vec::new(),
-            },
-            ClientId::new("c1").unwrap(),
-            OwnerKind::Ven,
-            now(),
-            &Fanout::none(),
-        )
-        .await
-        .unwrap();
-    Fanout::new(
-        vec![(subscription, ven_role("c1", &["group1"]))],
-        Vec::new(),
-        None,
+    s.create_subscription(
+        SubscriptionRequest {
+            client_name: ClientName::new("ven-1").unwrap(),
+            program_id: None,
+            object_operations: vec![ObjectOperation::webhook(
+                vec![ObjectType::Event],
+                vec![Operation::Create, Operation::Update, Operation::Delete],
+                "https://example.com/hook",
+            )],
+            targets: Vec::new(),
+            nested_targets: Vec::new(),
+        },
+        ClientId::new("c1").unwrap(),
+        OwnerKind::Ven,
         now(),
+        &Fanout::none(),
     )
+    .await
+    .unwrap();
+    everyone()
 }
 
 pub async fn a_write_queues_its_own_notifications(s: &dyn Storage) {
@@ -1523,7 +1541,7 @@ pub async fn a_write_queues_its_own_notifications(s: &dyn Storage) {
         .await
         .unwrap();
 
-    let queued = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let queued = claim(s, now(), 10, "d1").await;
     assert_eq!(queued.len(), 1, "the write did not queue its notification");
     assert_eq!(
         queued[0].delivery.notification.object.id(),
@@ -1534,38 +1552,27 @@ pub async fn a_write_queues_its_own_notifications(s: &dyn Storage) {
 }
 
 /// A subscriber that wants deletions of `objects`, owned by `client`.
-async fn deletions_subscriber(
-    s: &dyn Storage,
-    client: &str,
-    objects: Vec<ObjectType>,
-    grants: Vec<(ObjectId, ClientId, Grant)>,
-) -> Fanout {
-    let subscription = s
-        .create_subscription(
-            SubscriptionRequest {
-                client_name: ClientName::new(client).unwrap(),
-                program_id: None,
-                object_operations: vec![ObjectOperation::webhook(
-                    objects,
-                    vec![Operation::Delete],
-                    "https://example.com/hook",
-                )],
-                targets: Vec::new(),
-                nested_targets: Vec::new(),
-            },
-            ClientId::new(client).unwrap(),
-            OwnerKind::Ven,
-            now(),
-            &Fanout::none(),
-        )
-        .await
-        .unwrap();
-    Fanout::new(
-        vec![(subscription, ven_role(client, &[]))],
-        grants,
-        None,
+async fn deletions_subscriber(s: &dyn Storage, client: &str, objects: Vec<ObjectType>) -> Fanout {
+    s.create_subscription(
+        SubscriptionRequest {
+            client_name: ClientName::new(client).unwrap(),
+            program_id: None,
+            object_operations: vec![ObjectOperation::webhook(
+                objects,
+                vec![Operation::Delete],
+                "https://example.com/hook",
+            )],
+            targets: Vec::new(),
+            nested_targets: Vec::new(),
+        },
+        ClientId::new(client).unwrap(),
+        OwnerKind::Ven,
         now(),
+        &Fanout::none(),
     )
+    .await
+    .unwrap();
+    everyone()
 }
 
 pub async fn a_cascade_announces_what_it_deleted(s: &dyn Storage) {
@@ -1580,7 +1587,6 @@ pub async fn a_cascade_announces_what_it_deleted(s: &dyn Storage) {
             ObjectType::Event,
             ObjectType::Subscription,
         ],
-        Vec::new(),
     )
     .await;
     let p = s
@@ -1594,7 +1600,7 @@ pub async fn a_cascade_announces_what_it_deleted(s: &dyn Storage) {
 
     s.delete_program(&p.id, &fanout).await.unwrap();
 
-    let queued = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let queued = claim(s, now(), 10, "d1").await;
     let announced: Vec<(ObjectType, &ObjectId)> = queued
         .iter()
         .map(|q| {
@@ -1736,13 +1742,7 @@ pub async fn an_event_deletion_announces_its_reports(s: &dyn Storage) {
     // database does that silently. All three backends did too — the suite named the programme
     // cascade and the VEN cascade and not this one, so all three were consistently wrong, which is
     // exactly what a shared suite is supposed to make impossible.
-    let fanout = deletions_subscriber(
-        s,
-        "c1",
-        vec![ObjectType::Event, ObjectType::Report],
-        Vec::new(),
-    )
-    .await;
+    let fanout = deletions_subscriber(s, "c1", vec![ObjectType::Event, ObjectType::Report]).await;
     let p = s
         .create_program(program("tou"), now(), &Fanout::none())
         .await
@@ -1763,10 +1763,8 @@ pub async fn an_event_deletion_announces_its_reports(s: &dyn Storage) {
 
     s.delete_event(&event.id, &fanout).await.unwrap();
 
-    let announced: Vec<(ObjectType, ObjectId)> = s
-        .claim_due(now(), 10, lease(), "d1")
+    let announced: Vec<(ObjectType, ObjectId)> = claim(s, now(), 10, "d1")
         .await
-        .unwrap()
         .iter()
         .map(|q| {
             (
@@ -1809,18 +1807,11 @@ pub async fn a_ven_deletion_announces_its_resources(s: &dyn Storage) {
         )
         .await
         .unwrap();
-    // The grant snapshot is what maps a resource's `venID` back to the client that owns it.
-    let fanout = deletions_subscriber(
-        s,
-        "c1",
-        vec![ObjectType::Resource],
-        vec![(v.id.clone(), ClientId::new("c1").unwrap(), Grant::default())],
-    )
-    .await;
+    let fanout = deletions_subscriber(s, "c1", vec![ObjectType::Resource]).await;
 
     s.delete_ven(&v.id, &fanout).await.unwrap();
 
-    let queued = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let queued = claim(s, now(), 10, "d1").await;
     assert!(
         queued
             .iter()
@@ -1850,9 +1841,10 @@ pub async fn an_abandoned_entry_can_be_seen_and_revived(s: &dyn Storage) {
     // way to make the entry due again.
     let d = delivery(s, "tou").await;
     s.enqueue(vec![d.clone()], now()).await.unwrap();
-    let claimed = s.claim_due(now(), 1, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 1, "d1").await;
     s.record_failure(
         claimed[0].id,
+        "d1",
         &DeliveryFailure::permanent("410 Gone"),
         now(),
         &eager(),
@@ -1874,7 +1866,7 @@ pub async fn an_abandoned_entry_can_be_seen_and_revived(s: &dyn Storage) {
 
     // And the attempt counter went back to zero with it: charging a fixed receiver for the
     // attempts a broken one cost would abandon the entry again on its first try.
-    let again = s.claim_due(now(), 1, lease(), "d2").await.unwrap();
+    let again = claim(s, now(), 1, "d2").await;
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].attempts, 0);
     assert_eq!(again[0].delivery, d);
@@ -1896,12 +1888,45 @@ async fn delivery(s: &dyn Storage, name: &str) -> Delivery {
     }
 }
 
+/// A fan-out to whoever is subscribed.
+fn everyone() -> Fanout {
+    Fanout::new(now(), None, SubscriberLimits::default())
+}
+
+fn claiming(channel: Channel, owner: &str) -> Claim<'_> {
+    Claim {
+        channel,
+        now: now(),
+        lease: lease(),
+        owner,
+        limit: 100,
+        per_client: 100,
+        sockets: None,
+    }
+}
+
+/// Claim up to `limit` due entries on every channel, whoever they are for.
+async fn claim(s: &dyn Storage, at: Timestamp, limit: usize, owner: &str) -> Vec<Queued> {
+    let mut claimed = Vec::new();
+    for channel in Channel::ALL {
+        let claim = Claim {
+            now: at,
+            limit,
+            per_client: limit,
+            ..claiming(channel, owner)
+        };
+        claimed.extend(s.claim_due(&claim).await.unwrap());
+    }
+    claimed
+}
+
 fn eager() -> RetryPolicy {
     RetryPolicy {
         max_attempts: 3,
         // Zero, so a retry is due immediately and the test does not sleep.
         base_delay: core::time::Duration::ZERO,
         max_delay: core::time::Duration::ZERO,
+        seed: 0,
     }
 }
 
@@ -1913,7 +1938,7 @@ pub async fn a_queued_delivery_comes_back_intact(s: &dyn Storage) {
     let sent = delivery(s, "tou").await;
     s.enqueue(vec![sent.clone()], now()).await.unwrap();
 
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].attempts, 0);
     assert_eq!(
@@ -1943,7 +1968,7 @@ pub async fn every_route_kind_comes_back_as_itself(s: &dyn Storage) {
         })
         .collect();
     s.enqueue(sent.clone(), now()).await.unwrap();
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
     let mut back: Vec<Route> = claimed.into_iter().map(|c| c.delivery.route).collect();
     let mut want = routes.to_vec();
     back.sort_by_key(|r| format!("{r:?}"));
@@ -1955,50 +1980,52 @@ pub async fn a_claimed_entry_is_not_handed_to_a_second_dispatcher(s: &dyn Storag
     let d = delivery(s, "tou").await;
     s.enqueue(vec![d], now()).await.unwrap();
 
-    assert_eq!(
-        s.claim_due(now(), 10, lease(), "d1").await.unwrap().len(),
-        1
-    );
+    assert_eq!(claim(s, now(), 10, "d1").await.len(), 1);
     // This is the whole point of the lease: two dispatchers must never deliver the same entry.
-    assert!(
-        s.claim_due(now(), 10, lease(), "d2")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(claim(s, now(), 10, "d2").await.is_empty());
 }
 
 pub async fn an_expired_lease_releases_the_entry(s: &dyn Storage) {
     let d = delivery(s, "tou").await;
     s.enqueue(vec![d], now()).await.unwrap();
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
-    assert_eq!(claimed.len(), 1);
+    // A lease of nothing, over at once: the clock it is judged by is the database's.
+    let expired = Claim {
+        lease: core::time::Duration::ZERO,
+        ..claiming(Channel::Webhook, "d1")
+    };
+    let first = s.claim_due(&expired).await.unwrap();
+    assert_eq!(first.len(), 1);
 
     // A dispatcher that dies mid-delivery costs one lease of delay, not the notification.
-    let after = now()
-        .checked_add(core::time::Duration::from_hours(1))
-        .unwrap();
-    let retaken = s.claim_due(after, 10, lease(), "d2").await.unwrap();
+    let retaken = claim(s, now(), 10, "d2").await;
     assert_eq!(retaken.len(), 1);
-    assert_eq!(retaken[0].id, claimed[0].id);
+    let id = first[0].id;
+    assert_eq!(retaken[0].id, id);
+
+    // And if it was only slow, what it has to say no longer counts.
+    let failure = DeliveryFailure::permanent("late");
+    let outcome = s
+        .record_failure(id, "d1", &failure, now(), &eager())
+        .await
+        .unwrap();
+    assert_eq!(outcome, FailureOutcome::LeaseLost);
+    assert!(!s.complete(id, "d1").await.unwrap());
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 1);
+    assert!(s.complete(id, "d2").await.unwrap());
+    assert!(s.outbox_stats(now()).await.unwrap().is_idle());
 }
 
 pub async fn completing_an_entry_removes_it(s: &dyn Storage) {
     let d = delivery(s, "tou").await;
     s.enqueue(vec![d], now()).await.unwrap();
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
-    s.complete(claimed[0].id).await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
+    assert!(s.complete(claimed[0].id, "d1").await.unwrap());
 
     assert!(s.outbox_stats(now()).await.unwrap().is_idle());
     let after = now()
         .checked_add(core::time::Duration::from_hours(1))
         .unwrap();
-    assert!(
-        s.claim_due(after, 10, lease(), "d1")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(claim(s, after, 10, "d1").await.is_empty());
 }
 
 pub async fn a_failure_counts_and_is_retried_until_it_is_abandoned(s: &dyn Storage) {
@@ -2007,28 +2034,29 @@ pub async fn a_failure_counts_and_is_retried_until_it_is_abandoned(s: &dyn Stora
     let policy = eager();
 
     for attempt in 1..=policy.max_attempts {
-        let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+        let claimed = claim(s, now(), 10, "d1").await;
         assert_eq!(claimed.len(), 1, "attempt {attempt} found nothing to do");
         assert_eq!(claimed[0].attempts, attempt - 1, "the count is not durable");
         let abandoned = s
             .record_failure(
                 claimed[0].id,
+                "d1",
                 &DeliveryFailure::retriable("connection refused"),
                 now(),
                 &policy,
             )
             .await
             .unwrap();
-        assert_eq!(abandoned, attempt == policy.max_attempts);
+        let expected = if attempt == policy.max_attempts {
+            FailureOutcome::Abandoned
+        } else {
+            FailureOutcome::Retrying
+        };
+        assert_eq!(abandoned, expected);
     }
 
     // Abandoned, not deleted: an operator has to be able to see what was given up on.
-    assert!(
-        s.claim_due(now(), 10, lease(), "d1")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(claim(s, now(), 10, "d1").await.is_empty());
     let stats = s.outbox_stats(now()).await.unwrap();
     assert_eq!(stats.pending, 0);
     assert_eq!(stats.dead, 1);
@@ -2041,10 +2069,12 @@ pub async fn a_retry_waits_for_its_backoff(s: &dyn Storage) {
         max_attempts: 5,
         base_delay: core::time::Duration::from_secs(60),
         max_delay: core::time::Duration::from_secs(60),
+        seed: 0,
     };
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
     s.record_failure(
         claimed[0].id,
+        "d1",
         &DeliveryFailure::retriable("boom"),
         now(),
         &policy,
@@ -2054,47 +2084,41 @@ pub async fn a_retry_waits_for_its_backoff(s: &dyn Storage) {
 
     // Released by the failure, but not yet due.
     assert!(
-        s.claim_due(now(), 10, lease(), "d1")
-            .await
-            .unwrap()
-            .is_empty(),
+        claim(s, now(), 10, "d1").await.is_empty(),
         "a failed entry was retried before its backoff elapsed"
     );
     let later = now()
         .checked_add(core::time::Duration::from_secs(61))
         .unwrap();
-    assert_eq!(
-        s.claim_due(later, 10, lease(), "d1").await.unwrap().len(),
-        1
-    );
+    assert_eq!(claim(s, later, 10, "d1").await.len(), 1);
 }
 
 pub async fn a_permanent_failure_is_abandoned_on_the_first_attempt(s: &dyn Storage) {
     let d = delivery(s, "tou").await;
     s.enqueue(vec![d], now()).await.unwrap();
-    let claimed = s.claim_due(now(), 10, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
 
     // A 400 is the receiver saying "not this, ever". Seven more attempts would only be traffic.
     let abandoned = s
         .record_failure(
             claimed[0].id,
+            "d1",
             &DeliveryFailure::permanent("callback returned 400"),
             now(),
             &RetryPolicy::default(),
         )
         .await
         .unwrap();
-    assert!(abandoned, "a permanent failure must not be retried");
+    assert_eq!(
+        abandoned,
+        FailureOutcome::Abandoned,
+        "a permanent failure must not be retried"
+    );
 
     let later = now()
         .checked_add(core::time::Duration::from_hours(24))
         .unwrap();
-    assert!(
-        s.claim_due(later, 10, lease(), "d1")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(claim(s, later, 10, "d1").await.is_empty());
     assert_eq!(s.outbox_stats(now()).await.unwrap().dead, 1);
 }
 
@@ -2105,7 +2129,7 @@ pub async fn the_queue_drains_in_the_order_it_was_filled(s: &dyn Storage) {
     s.enqueue(vec![a.clone(), b.clone()], now()).await.unwrap();
     s.enqueue(vec![c.clone()], now()).await.unwrap();
 
-    let claimed = s.claim_due(now(), 2, lease(), "d1").await.unwrap();
+    let claimed = claim(s, now(), 2, "d1").await;
     let urls: Vec<_> = claimed
         .iter()
         .map(|q| q.delivery.route.callback_url().unwrap().to_string())
@@ -2135,76 +2159,70 @@ pub async fn the_stats_say_how_far_behind_the_queue_is(s: &dyn Storage) {
     assert_eq!(stats.oldest_pending_seconds, Some(90));
 }
 
-/// The fan-out's query returns what kind of client owns each subscription.
+/// Who hears about a targeted event: business logic always, a VEN if its grant reaches it.
 ///
-/// The whole point of the method, and the reason it exists beside `list_subscriptions` rather than
-/// as an argument to it. A subscription's `clientID` says *who*; nothing on the wire says *what*,
-/// and the fan-out has no credential to ask. A backend that loses the distinction turns every
-/// business-logic subscriber into a VEN with an empty grant, which is told about no targeted object
-/// at all — silently, on the one path where silence is the failure.
-pub async fn the_fanout_query_carries_the_owner_kind(s: &dyn Storage) {
-    let rule = |objects: Vec<ObjectType>| SubscriptionRequest {
-        client_name: ClientName::new("c1").unwrap(),
-        program_id: None,
-        object_operations: vec![ObjectOperation::webhook(
-            objects,
-            vec![Operation::Create],
-            "https://example.com/hook",
-        )],
-        targets: Vec::new(),
-        nested_targets: Vec::new(),
-    };
-    let bl = ClientId::new("bl").unwrap();
-    let ven = ClientId::new("ven-1").unwrap();
+/// The kind of client that owns a subscription is recorded beside it, because nothing on the wire
+/// says and the fan-out has no credential to ask. A backend that loses it turns every
+/// business-logic subscriber into a VEN with an empty grant, which hears of no targeted object at
+/// all — silently, on the one path where silence is the failure.
+pub async fn a_targeted_event_reaches_business_logic_and_the_granted(s: &dyn Storage) {
+    // Granted through its resource; the other VEN is granted something else.
+    let granted = s
+        .create_ven(ven("granted", "ven-1", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    s.create_resource(resource(&granted.id, "meter", &["areaX"]), &Fanout::none())
+        .await
+        .unwrap();
+    s.create_ven(ven("other", "ven-2", &["areaY"]), &Fanout::none())
+        .await
+        .unwrap();
+    for (client, kind) in [
+        ("bl", OwnerKind::BusinessLogic),
+        ("granted", OwnerKind::Ven),
+        ("other", OwnerKind::Ven),
+        ("no-ven", OwnerKind::Ven),
+    ] {
+        let url = format!("https://example.com/{client}");
+        s.create_subscription(
+            watching(client, ObjectType::Event, &url),
+            ClientId::new(client).unwrap(),
+            kind,
+            now(),
+            &Fanout::none(),
+        )
+        .await
+        .unwrap();
+    }
+    // Watching something else.
     s.create_subscription(
-        rule(vec![ObjectType::Event]),
-        bl.clone(),
+        watching("bl", ObjectType::Report, "https://example.com/reports"),
+        ClientId::new("bl").unwrap(),
         OwnerKind::BusinessLogic,
         now(),
         &Fanout::none(),
     )
     .await
     .unwrap();
-    s.create_subscription(
-        rule(vec![ObjectType::Event]),
-        ven.clone(),
-        OwnerKind::Ven,
-        now(),
-        &Fanout::none(),
-    )
-    .await
-    .unwrap();
-    // A subscription watching something else must not be swept up.
-    s.create_subscription(
-        rule(vec![ObjectType::Report]),
-        ven.clone(),
-        OwnerKind::Ven,
-        now(),
-        &Fanout::none(),
-    )
-    .await
-    .unwrap();
 
-    let subscribers = s.subscribers(&[ObjectType::Event]).await.unwrap();
-    assert_eq!(subscribers.len(), 2, "{subscribers:?}");
-    let kind = |client: &ClientId| {
-        subscribers
-            .iter()
-            .find(|s| &s.subscription.client_id == client)
-            .map(|s| s.owner)
-    };
-    assert_eq!(kind(&bl), Some(OwnerKind::BusinessLogic));
-    assert_eq!(kind(&ven), Some(OwnerKind::Ven));
+    let p = s
+        .create_program(program("tou"), now(), &everyone())
+        .await
+        .unwrap();
+    let mut event = hourly(&p.id, now(), 1);
+    event.targets = vec![target("areaX")];
+    s.create_event(event, now(), &everyone()).await.unwrap();
 
-    // Creation order, like every other collection, so a fan-out is reproducible.
-    assert!(
-        subscribers[0].subscription.id <= subscribers[1].subscription.id,
-        "the fan-out query is not in creation order"
+    let told: Vec<String> = claim(s, now(), 10, "d1")
+        .await
+        .iter()
+        .map(|q| q.delivery.route.destination().to_string())
+        .collect();
+    // In the order the subscriptions were made, so a fan-out is reproducible.
+    assert_eq!(
+        told,
+        ["https://example.com/bl", "https://example.com/granted"]
     );
-
-    // And nothing at all when nothing could match.
-    assert!(s.subscribers(&[]).await.unwrap().is_empty());
-    assert!(s.subscribers(&[ObjectType::Ven]).await.unwrap().is_empty());
 }
 
 /// The subscriber circuit breaker: consecutive abandonments, and everything that resets them.
@@ -2413,14 +2431,7 @@ pub async fn retention_touches_nothing_but_reports(s: &dyn Storage) {
         .clone();
 
     // Drain whatever the fixture queued, so what is counted afterwards is retention's alone.
-    s.claim_due(
-        now(),
-        1000,
-        std::time::Duration::from_secs(60),
-        "retention-test",
-    )
-    .await
-    .unwrap();
+    claim(s, now(), 1000, "retention-test").await;
 
     let far_future = now()
         .checked_add(core::time::Duration::from_hours(3650 * 24))
@@ -2436,16 +2447,7 @@ pub async fn retention_touches_nothing_but_reports(s: &dyn Storage) {
         "retention deleted a programme"
     );
 
-    let queued = s
-        .claim_due(
-            now(),
-            1000,
-            std::time::Duration::from_secs(60),
-            "retention-test-2",
-        )
-        .await
-        .unwrap()
-        .len();
+    let queued = claim(s, now(), 1000, "retention-test-2").await.len();
     assert_eq!(
         queued, 0,
         "retention queued {queued} notification(s); it must queue none"
@@ -2465,25 +2467,853 @@ pub async fn the_report_stats_say_how_far_back_the_data_goes(s: &dyn Storage) {
     assert_eq!(stats.oldest_seconds, Some(2 * 86_400));
 }
 
+// ---------------------------------------------------------------------------
+// Order
+// ---------------------------------------------------------------------------
+
+/// `operation` on programme `d` is about, to where `d` goes.
+fn then(d: &Delivery, operation: Operation) -> Delivery {
+    let object = d.notification.object.clone();
+    Delivery {
+        notification: Notification::new(operation, object),
+        ..d.clone()
+    }
+}
+
+/// Two changes to one object, queued together, are handed out one after the other.
+///
+/// An UPDATE that arrives after the DELETE brings a cancelled event back to life.
+pub async fn an_entry_waits_for_the_one_before_it(s: &dyn Storage) {
+    let update = then(&delivery(s, "a").await, Operation::Update);
+    let delete = then(&update, Operation::Delete);
+    let other = delivery(s, "b").await;
+    let queue = vec![update.clone(), delete.clone(), other.clone()];
+    s.enqueue(queue, now()).await.unwrap();
+
+    let first = claim(s, now(), 10, "d1").await;
+    let handed: Vec<&Delivery> = first.iter().map(|q| &q.delivery).collect();
+    assert_eq!(handed, [&update, &other], "the DELETE left with its UPDATE");
+    assert!(claim(s, now(), 10, "d2").await.is_empty());
+
+    assert!(s.complete(first[0].id, "d1").await.unwrap());
+    let next = claim(s, now(), 10, "d2").await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].delivery, delete);
+
+    // On a broker an operation is part of the topic, and the order still holds.
+    let on = |operation: &str, d: &Delivery| Delivery {
+        subscription_id: None,
+        route: Route::Topic {
+            topic: format!("programs/{operation}"),
+        },
+        ..d.clone()
+    };
+    let queue = vec![on("update", &update), on("delete", &delete)];
+    s.enqueue(queue, now()).await.unwrap();
+    let first = claim(s, now(), 10, "d1").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].delivery.notification.operation, Operation::Update);
+}
+
+/// The same across a failure: what is behind a retry waits for the retry.
+pub async fn an_entry_waits_for_a_retry_before_it(s: &dyn Storage) {
+    let update = then(&delivery(s, "a").await, Operation::Update);
+    let delete = then(&update, Operation::Delete);
+    s.enqueue(vec![update, delete], now()).await.unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
+    let policy = RetryPolicy {
+        max_attempts: 5,
+        base_delay: core::time::Duration::from_secs(60),
+        max_delay: core::time::Duration::from_secs(60),
+        seed: 0,
+    };
+    let failure = DeliveryFailure::retriable("503");
+    s.record_failure(claimed[0].id, "d1", &failure, now(), &policy)
+        .await
+        .unwrap();
+
+    assert!(
+        claim(s, now(), 10, "d1").await.is_empty(),
+        "the DELETE overtook an UPDATE that is still to be retried"
+    );
+    let retried = claim(s, later(), 10, "d1").await;
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].id, claimed[0].id);
+}
+
+/// One that was given up on holds up nothing, and is gone once something newer has arrived.
+pub async fn an_abandoned_entry_holds_up_nothing(s: &dyn Storage) {
+    let update = then(&delivery(s, "a").await, Operation::Update);
+    let delete = then(&update, Operation::Delete);
+    s.enqueue(vec![update, delete.clone()], now())
+        .await
+        .unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
+    let failure = DeliveryFailure::permanent("400");
+    s.record_failure(claimed[0].id, "d1", &failure, now(), &eager())
+        .await
+        .unwrap();
+
+    let next = claim(s, now(), 10, "d1").await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].delivery, delete);
+    assert!(s.complete(next[0].id, "d1").await.unwrap());
+    // Reviving the UPDATE now would undo the DELETE at the receiver.
+    assert!(s.outbox_stats(now()).await.unwrap().is_idle());
+}
+
+/// Nor does it come back while a newer change is on its way, or after that one has arrived.
+pub async fn a_revived_entry_never_follows_a_newer_one(s: &dyn Storage) {
+    let update = then(&delivery(s, "a").await, Operation::Update);
+    let delete = then(&update, Operation::Delete);
+    s.enqueue(vec![update, delete.clone()], now())
+        .await
+        .unwrap();
+    let claimed = claim(s, now(), 10, "d1").await;
+    let failure = DeliveryFailure::permanent("400");
+    s.record_failure(claimed[0].id, "d1", &failure, now(), &eager())
+        .await
+        .unwrap();
+    let in_flight = claim(s, now(), 10, "d1").await;
+    assert_eq!(in_flight[0].delivery, delete);
+
+    assert_eq!(s.revive_dead(now()).await.unwrap(), 1);
+    let beside = claim(s, now(), 10, "d2").await;
+    assert!(beside.is_empty(), "two changes to one object in flight");
+    assert!(s.complete(in_flight[0].id, "d1").await.unwrap());
+    assert!(s.outbox_stats(now()).await.unwrap().is_idle());
+}
+
+/// A subscription to one programme's reports hears of those, and of no other programme's.
+pub async fn a_programme_scoped_subscription_hears_that_programmes_reports(s: &dyn Storage) {
+    let mut events = Vec::new();
+    for name in ["a", "b"] {
+        let p = s
+            .create_program(program(name), now(), &Fanout::none())
+            .await
+            .unwrap();
+        let e = s
+            .create_event(EventRequest::new(p.id.clone()), now(), &Fanout::none())
+            .await
+            .unwrap();
+        s.create_subscription(
+            SubscriptionRequest {
+                program_id: Some(p.id),
+                ..watching("bl", ObjectType::Report, "https://example.com/hook")
+            },
+            ClientId::new("bl").unwrap(),
+            OwnerKind::BusinessLogic,
+            now(),
+            &Fanout::none(),
+        )
+        .await
+        .unwrap();
+        events.push(e.id);
+    }
+    for event in &events {
+        let request =
+            ReportRequest::new(event.clone(), ClientName::new("ven-1").unwrap(), Vec::new());
+        s.create_report(request, ClientId::new("c1").unwrap(), now(), &everyone())
+            .await
+            .unwrap();
+    }
+    let queued = claim(s, now(), 10, "d1").await;
+    let mut told: Vec<_> = queued
+        .iter()
+        .map(|q| q.delivery.subscription_id.clone())
+        .collect();
+    told.dedup();
+    assert_eq!((queued.len(), told.len()), (2, 2), "{queued:?}");
+}
+
+/// A resource belongs to whoever its VEN belongs to, also after business logic moved the VEN.
+pub async fn a_ven_takes_its_resources_to_another_client(s: &dyn Storage) {
+    let v = s
+        .create_ven(ven("c1", "ven-x", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    let meter = s
+        .create_resource(
+            crate::model::Resource {
+                client_id: v.client_id.clone(),
+                ..resource(&v.id, "meter", &[])
+            },
+            &Fanout::none(),
+        )
+        .await
+        .unwrap();
+    let c2 = ClientId::new("c2").unwrap();
+    let update = VenUpdate {
+        ven_name: v.ven_name.clone(),
+        attributes: None,
+        grant: Some((c2.clone(), Vec::new())),
+    };
+    s.update_ven(&v.id, update, later(), &Fanout::none())
+        .await
+        .unwrap();
+
+    let moved = s.get_resource(&meter.id).await.unwrap();
+    assert_eq!(moved.client_id, c2);
+    assert!(moved.modification_date_time > meter.modification_date_time);
+    for (client, count) in [("c1", 0), ("c2", 1)] {
+        let query = ResourceQuery {
+            ven_id: None,
+            resource_name: None,
+            access: Access::list(ven_role(client, &[]), Vec::new()),
+            page: page(),
+        };
+        let seen = s.list_resources(&query).await.unwrap();
+        assert_eq!(seen.len(), count, "{client}");
+    }
+}
+
+/// The VEN changed hands between a caller's look at it and the write: the resource states the
+/// owner the VEN has now.
+pub async fn a_resource_states_the_owner_its_ven_has_now(s: &dyn Storage) {
+    let v = s
+        .create_ven(ven("c1", "ven-x", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    let c2 = ClientId::new("c2").unwrap();
+    let update = VenUpdate {
+        ven_name: v.ven_name.clone(),
+        attributes: None,
+        grant: Some((c2.clone(), Vec::new())),
+    };
+    s.update_ven(&v.id, update, later(), &Fanout::none())
+        .await
+        .unwrap();
+    let stale = crate::model::Resource {
+        client_id: v.client_id.clone(),
+        ..resource(&v.id, "meter", &[])
+    };
+    let made = s.create_resource(stale, &Fanout::none()).await.unwrap();
+    assert_eq!(made.client_id, c2);
+    assert_eq!(s.get_resource(&made.id).await.unwrap(), made);
+
+    let other = s
+        .create_ven(ven("c3", "ven-y", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    let to_other = ResourceUpdate {
+        resource_name: made.resource_name.clone(),
+        attributes: None,
+        grant: Some((other.id.clone(), Vec::new())),
+    };
+    let moved = s
+        .update_resource(&made.id, to_other, later(), &Fanout::none())
+        .await
+        .unwrap();
+    assert_eq!(moved.client_id, other.client_id);
+    assert_eq!(s.get_resource(&made.id).await.unwrap(), moved);
+}
+
+/// Two subscriptions with one callback URL share a lane, not a fate: what one was refused stays on
+/// record when the other is served.
+pub async fn a_delivery_leaves_another_subscriptions_dead_letter(s: &dyn Storage) {
+    let hook = "https://example.com/hook";
+    for client in ["alice", "bob"] {
+        s.create_subscription(
+            watching(client, ObjectType::Program, hook),
+            ClientId::new(client).unwrap(),
+            OwnerKind::BusinessLogic,
+            now(),
+            &Fanout::none(),
+        )
+        .await
+        .unwrap();
+    }
+    s.create_program(program("x"), now(), &everyone())
+        .await
+        .unwrap();
+    let first = claim(s, now(), 10, "d").await;
+    let refused = DeliveryFailure::permanent("401");
+    s.record_failure(first[0].id, "d", &refused, now(), &eager())
+        .await
+        .unwrap();
+    let second = claim(s, now(), 10, "d").await;
+    assert_ne!(
+        first[0].delivery.subscription_id,
+        second[0].delivery.subscription_id
+    );
+    assert!(s.complete(second[0].id, "d").await.unwrap());
+    assert_eq!(s.dead_letters(10).await.unwrap().len(), 1);
+    assert_eq!(s.revive_dead(now()).await.unwrap(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Fairness and bounds
+// ---------------------------------------------------------------------------
+
+/// One client's backlog is that client's: it gets its share of a claim, and the rest get theirs.
+pub async fn a_backlog_takes_no_more_than_its_clients_share(s: &dyn Storage) {
+    let to = |client: &str, d: &Delivery| Delivery {
+        subscription_id: None,
+        route: Route::Socket {
+            client_id: ClientId::new(client).unwrap(),
+        },
+        ..d.clone()
+    };
+    let mut queue = Vec::new();
+    for n in 0..6 {
+        queue.push(to("busy", &delivery(s, &format!("p{n}")).await));
+    }
+    queue.push(to("quiet", &queue[0]));
+    s.enqueue(queue, now()).await.unwrap();
+
+    let fair = |limit| Claim {
+        limit,
+        per_client: 2,
+        ..claiming(Channel::WebSocket, "d1")
+    };
+    let clients = |claimed: &[Queued]| -> Vec<String> {
+        let to = claimed
+            .iter()
+            .filter_map(|q| q.delivery.route.socket_client());
+        to.map(ToString::to_string).collect()
+    };
+    // Last in the queue, and still in a claim of two: everybody's first before anybody's second.
+    let first = s.claim_due(&fair(2)).await.unwrap();
+    assert_eq!(clients(&first), ["busy", "quiet"]);
+    let second = s.claim_due(&fair(10)).await.unwrap();
+    assert_eq!(clients(&second), ["busy"], "two in flight is its share");
+    assert!(s.claim_due(&fair(10)).await.unwrap().is_empty());
+
+    assert!(s.complete(first[0].id, "d1").await.unwrap());
+    assert_eq!(s.claim_due(&fair(10)).await.unwrap().len(), 1);
+}
+
+/// A frame goes to an instance that holds its client's socket, and is dropped if none turns up.
+pub async fn a_frame_waits_for_its_socket_and_not_for_ever(s: &dyn Storage) {
+    let base = delivery(s, "tou").await;
+    let frame = Delivery {
+        subscription_id: None,
+        route: Route::Socket {
+            client_id: ClientId::new("here").unwrap(),
+        },
+        ..base.clone()
+    };
+    s.enqueue(vec![frame, base], now()).await.unwrap();
+
+    let elsewhere = [ClientId::new("elsewhere").unwrap()];
+    let here = [ClientId::new("here").unwrap()];
+    let with = |sockets| Claim {
+        sockets: Some(sockets),
+        ..claiming(Channel::WebSocket, "d1")
+    };
+    assert!(s.claim_due(&with(&elsewhere)).await.unwrap().is_empty());
+    assert_eq!(s.expire_frames(now()).await.unwrap(), 0, "not yet");
+    let soon = now()
+        .checked_add(core::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(s.expire_frames(soon).await.unwrap(), 1);
+    assert!(s.claim_due(&with(&here)).await.unwrap().is_empty());
+    // A webhook is a matter for retries, not for this.
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 1);
+}
+
+/// A client may hold so many subscriptions, and one of those so many undelivered notifications.
+pub async fn a_subscriber_costs_no_more_than_its_limits(s: &dyn Storage) {
+    let limits = SubscriberLimits {
+        subscriptions_per_client: 2,
+        undelivered_per_subscription: 3,
+    };
+    let fanout = Fanout::new(now(), None, limits);
+    let subscribe = |client: &'static str| {
+        s.create_subscription(
+            watching(client, ObjectType::Program, "https://example.com/hook"),
+            ClientId::new(client).unwrap(),
+            OwnerKind::BusinessLogic,
+            now(),
+            &fanout,
+        )
+    };
+    let full = subscribe("c1").await.unwrap();
+    let spare = subscribe("c1").await.unwrap();
+    let refused = subscribe("c1").await;
+    assert!(
+        matches!(refused, Err(StorageError::LimitReached { limit: 2, .. })),
+        "{refused:?}"
+    );
+    s.delete_subscription(&spare.id, &fanout).await.unwrap();
+
+    for n in 0..5 {
+        s.create_program(program(&format!("p{n}")), now(), &fanout)
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 3);
+    // Dropped where somebody can see it, and the subscriber is not thereby called dead.
+    let health = s.subscriber_health().await.unwrap();
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].subscription_id, full.id);
+    assert_eq!((health[0].dropped, health[0].consecutive_failures), (2, 0));
+    assert!(!health[0].is_cut_off(now()));
+
+    // What was lost stays lost when the next one gets through.
+    let policy = BreakerPolicy::default();
+    s.note_delivery(&full.id, false, now(), &policy, None)
+        .await
+        .unwrap();
+    let health = s.subscriber_health().await.unwrap();
+    assert_eq!(health.len(), 1, "a success wiped out what was dropped");
+    assert_eq!(health[0].dropped, 2);
+}
+
+/// Past its cooldown a cut-off subscriber gets one notification, not all of them: that one is the
+/// probe, and until it is settled the endpoint is still presumed dead.
+pub async fn a_cut_off_subscriber_is_probed_once(s: &dyn Storage) {
+    let subscription = subscription_for(s, "c1").await;
+    let policy = BreakerPolicy {
+        threshold: 1,
+        cooldown: core::time::Duration::from_secs(600),
+    };
+    s.note_delivery(&subscription, true, now(), &policy, Some("gone"))
+        .await
+        .unwrap();
+    let p = s
+        .create_program(program("tou"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    let write = |at| {
+        let request = hourly(&p.id, now(), 1);
+        async move {
+            let fanout = Fanout::new(at, None, SubscriberLimits::default());
+            s.create_event(request, at, &fanout).await.unwrap();
+        }
+    };
+    write(now()).await;
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 0);
+    for _ in 0..3 {
+        write(later()).await;
+    }
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 1);
+    // It answers, and everything flows again.
+    let probe = claim(s, later(), 10, "d1").await;
+    assert!(s.complete(probe[0].id, "d1").await.unwrap());
+    s.note_delivery(&subscription, false, later(), &policy, None)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        write(later()).await;
+    }
+    assert_eq!(s.outbox_stats(now()).await.unwrap().pending, 3);
+}
+
+/// Deleting a subscription stops its deliveries, retries and dead letters included, and forgets its
+/// health. Its owner still hears that it is gone, if it asked to.
+pub async fn what_a_subscription_had_queued_goes_with_it(s: &dyn Storage) {
+    let fanout = deletions_subscriber(s, "c1", vec![ObjectType::Subscription]).await;
+    let doomed = subscription_for(s, "c1").await;
+    let p = s
+        .create_program(program("tou"), now(), &fanout)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        s.create_event(hourly(&p.id, now(), 1), now(), &fanout)
+            .await
+            .unwrap();
+    }
+    let claimed = claim(s, now(), 1, "d1").await;
+    let failure = DeliveryFailure::permanent("410");
+    s.record_failure(claimed[0].id, "d1", &failure, now(), &eager())
+        .await
+        .unwrap();
+    let policy = BreakerPolicy::default();
+    s.note_delivery(&doomed, true, now(), &policy, Some("410"))
+        .await
+        .unwrap();
+    let stats = s.outbox_stats(now()).await.unwrap();
+    assert_eq!((stats.pending, stats.dead), (1, 1));
+
+    s.delete_subscription(&doomed, &fanout).await.unwrap();
+    let left = claim(s, now(), 10, "d1").await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].delivery.notification.object.id(), &doomed);
+    assert_eq!(s.outbox_stats(now()).await.unwrap().dead, 0);
+    // A delivery that was in flight comes back to a subscription that is no longer there.
+    s.note_delivery(&doomed, true, now(), &policy, Some("410"))
+        .await
+        .unwrap();
+    assert!(s.subscriber_health().await.unwrap().is_empty());
+}
+
+/// Dead letters are kept for a while and not for ever, oldest first and so many at a time.
+pub async fn dead_letters_age_out(s: &dyn Storage) {
+    for (name, at) in [("a", now()), ("b", now()), ("c", later())] {
+        let d = delivery(s, name).await;
+        s.enqueue(vec![d], at).await.unwrap();
+    }
+    let waiting = delivery(s, "d").await;
+    let failure = DeliveryFailure::permanent("410");
+    for entry in claim(s, later(), 10, "d1").await {
+        s.record_failure(entry.id, "d1", &failure, now(), &eager())
+            .await
+            .unwrap();
+    }
+    s.enqueue(vec![waiting], now()).await.unwrap();
+
+    assert_eq!(s.purge_dead_letters(later(), 1).await.unwrap(), 1);
+    let left: Vec<String> = s
+        .dead_letters(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.destination)
+        .collect();
+    assert_eq!(left, ["https://example.com/c", "https://example.com/b"]);
+    assert_eq!(s.purge_dead_letters(later(), 10).await.unwrap(), 1);
+    assert_eq!(s.purge_dead_letters(later(), 10).await.unwrap(), 0);
+    let stats = s.outbox_stats(now()).await.unwrap();
+    assert_eq!(
+        (stats.pending, stats.dead),
+        (1, 1),
+        "only what is old and dead goes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Walking a collection
+// ---------------------------------------------------------------------------
+
+/// "Exactly one representation of each object in a collection is returned over the sequence of
+/// requests" `[Def §Pagination]`, also when objects of pages already read are deleted meanwhile.
+/// Counting them, as `skip` does, would then miss as many of the ones still to come.
+pub async fn a_walk_survives_deletions_behind_it(s: &dyn Storage) {
+    let mut expected = Vec::new();
+    for n in 0..7 {
+        // The first four in one second, so that the tie-break carries the walk too.
+        let at = if n < 4 { now() } else { later() };
+        let p = s
+            .create_program(program(&format!("p{n}")), at, &Fanout::none())
+            .await
+            .unwrap();
+        expected.push(p.id);
+    }
+    let mut walked = Vec::new();
+    let mut after = None;
+    loop {
+        let query = ProgramQuery {
+            page: Page {
+                after,
+                skip: 0,
+                limit: 2,
+            },
+            ..programs(bl())
+        };
+        let found = s.list_programs(&query).await.unwrap();
+        let Some(last) = found.last() else {
+            break;
+        };
+        after = Some(last.position());
+        // By turns the object the walk stands on, and the one before it. The other of the two stays,
+        // so a walk that ignores where it stands meets it again.
+        let gone = usize::from(walked.len() % 4 == 0).min(found.len() - 1);
+        s.delete_program(&found[gone].id, &Fanout::none())
+            .await
+            .unwrap();
+        walked.extend(found.into_iter().map(|p| p.id));
+        assert!(walked.len() <= expected.len(), "the walk repeats itself");
+    }
+    assert_eq!(walked, expected);
+}
+
+// ---------------------------------------------------------------------------
+// Races
+//
+// Each runs its writes at once, many times over. On a backend that computes from a row it has not
+// locked, some round goes wrong; none may, so a failure here is a defect and never bad luck.
+// ---------------------------------------------------------------------------
+
+const ROUNDS: usize = 20;
+
+/// Everything announced so far, in the order it is delivered.
+async fn announced(s: &dyn Storage) -> Vec<Notification> {
+    let mut out = Vec::new();
+    loop {
+        let claimed = claim(s, later(), 100, "races").await;
+        if claimed.is_empty() {
+            return out;
+        }
+        for entry in claimed {
+            assert!(s.complete(entry.id, "races").await.unwrap());
+            out.push(entry.delivery.notification);
+        }
+    }
+}
+
+fn is_gone<T>(outcome: &Result<T, StorageError>) -> bool {
+    matches!(outcome, Err(StorageError::NotFound { .. }))
+}
+
+/// A programme and an event under it, with somebody watching events.
+async fn an_event_to_race_for(s: &dyn Storage, n: usize) -> crate::model::Event {
+    let p = s
+        .create_program(program(&format!("race-{n}")), now(), &Fanout::none())
+        .await
+        .unwrap();
+    s.create_event(hourly(&p.id, now(), 1), now(), &Fanout::none())
+        .await
+        .unwrap()
+}
+
+fn named(event: &crate::model::Event, name: &str) -> EventRequest {
+    EventRequest {
+        event_name: Some(name.into()),
+        ..event.content.clone()
+    }
+}
+
+/// Two updates at once: both happen, one after the other, and the last one announced is the one
+/// that is stored.
+pub async fn racing_updates_are_announced_as_they_happened(s: &dyn Storage) {
+    let fanout = one_subscriber(s).await;
+    for n in 0..ROUNDS {
+        let event = an_event_to_race_for(s, n).await;
+        let (a, b) = tokio::join!(
+            s.update_event(&event.id, named(&event, "a"), now(), &fanout),
+            s.update_event(&event.id, named(&event, "b"), now(), &fanout),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(
+            a.modification_date_time, b.modification_date_time,
+            "two changes with one stamp: a poller sees one of them"
+        );
+        let stored = AnyObject::Event(s.get_event(&event.id).await.unwrap());
+        let told = announced(s).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[1].object, stored,
+            "receivers end up with the older version"
+        );
+    }
+}
+
+/// An update and a deletion at once: the object ends up gone, and the last thing said is that.
+pub async fn a_deletion_is_the_last_thing_announced(s: &dyn Storage) {
+    let fanout = one_subscriber(s).await;
+    for n in 0..ROUNDS {
+        let event = an_event_to_race_for(s, n).await;
+        let (updated, deleted) = tokio::join!(
+            s.update_event(&event.id, named(&event, "a"), now(), &fanout),
+            s.delete_event(&event.id, &fanout),
+        );
+        assert!(updated.is_ok() || is_gone(&updated), "{updated:?}");
+        let deleted = deleted.unwrap();
+        if let Ok(updated) = &updated {
+            assert_eq!(&deleted, updated, "it deleted a version nobody has seen");
+        }
+        assert!(is_gone(&s.get_event(&event.id).await));
+        let told = announced(s).await;
+        assert_eq!(told.len(), 1 + usize::from(updated.is_ok()));
+        assert_eq!(told[told.len() - 1].operation, Operation::Delete);
+    }
+}
+
+/// Two deletions at once: one deletes, the other finds nothing, and it is announced once.
+pub async fn a_deletion_happens_once(s: &dyn Storage) {
+    let fanout = one_subscriber(s).await;
+    for n in 0..ROUNDS {
+        let event = an_event_to_race_for(s, n).await;
+        let (a, b) = tokio::join!(
+            s.delete_event(&event.id, &fanout),
+            s.delete_event(&event.id, &fanout),
+        );
+        assert!(
+            (a.is_ok() && is_gone(&b)) || (is_gone(&a) && b.is_ok()),
+            "{a:?} {b:?}"
+        );
+        assert_eq!(announced(s).await.len(), 1);
+    }
+}
+
+/// An event created while its programme is deleted either was refused, or went with the programme
+/// and was announced as going.
+pub async fn nothing_is_created_under_a_deletion(s: &dyn Storage) {
+    let fanout = one_subscriber(s).await;
+    for n in 0..ROUNDS {
+        let event = an_event_to_race_for(s, n).await;
+        let program_id = &event.content.program_id;
+        let (deleted, created) = tokio::join!(
+            s.delete_program(program_id, &fanout),
+            s.create_event(named(&event, "late"), now(), &fanout),
+        );
+        deleted.unwrap();
+        let told = announced(s).await;
+        let gone = |id: &ObjectId| {
+            told.iter()
+                .any(|t| t.operation == Operation::Delete && t.object.id() == id)
+        };
+        assert!(gone(&event.id));
+        match created {
+            Ok(late) => {
+                assert!(is_gone(&s.get_event(&late.id).await));
+                assert!(gone(&late.id), "it went without a word: {told:?}");
+            }
+            Err(e) => assert!(matches!(e, StorageError::DanglingReference { .. }), "{e:?}"),
+        }
+    }
+}
+
+/// A VEN renames itself while business logic takes a target from it: the target stays taken.
+pub async fn a_ven_cannot_write_back_a_revoked_target(s: &dyn Storage) {
+    let client = ClientId::new("c1").unwrap();
+    let v = s
+        .create_ven(ven("c1", "ven-0", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    let r = s
+        .create_resource(resource(&v.id, "meter-0", &[]), &Fanout::none())
+        .await
+        .unwrap();
+    let of_ven = |n: usize, targets: Option<Vec<Target>>| VenUpdate {
+        ven_name: VenName::new(format!("ven-{n}")).unwrap(),
+        attributes: None,
+        grant: targets.map(|t| (client.clone(), t)),
+    };
+    let of_resource = |n: usize, targets: Option<Vec<Target>>| ResourceUpdate {
+        resource_name: ResourceName::new(format!("meter-{n}")).unwrap(),
+        attributes: None,
+        grant: targets.map(|t| (v.id.clone(), t)),
+    };
+    let none = Fanout::none();
+    for n in 0..ROUNDS {
+        let granted = Some(vec![target("group1")]);
+        s.update_ven(&v.id, of_ven(n, granted.clone()), now(), &none)
+            .await
+            .unwrap();
+        s.update_resource(&r.id, of_resource(n, granted), now(), &none)
+            .await
+            .unwrap();
+        let revoked = Some(Vec::new());
+        let (a, b, c, d) = tokio::join!(
+            s.update_ven(&v.id, of_ven(n + 1, None), now(), &none),
+            s.update_ven(&v.id, of_ven(n + 2, revoked.clone()), now(), &none),
+            s.update_resource(&r.id, of_resource(n + 1, None), now(), &none),
+            s.update_resource(&r.id, of_resource(n + 2, revoked), now(), &none),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        d.unwrap();
+        assert!(s.grant_for(&client).await.unwrap().is_empty());
+        assert!(s.get_ven(&v.id).await.unwrap().targets.is_empty());
+        assert!(s.get_resource(&r.id).await.unwrap().targets.is_empty());
+    }
+}
+
+/// Once a subscription's deletion is answered nothing is queued for it, by a write that was already
+/// under way either.
+pub async fn a_deleted_subscription_hears_nothing_more(s: &dyn Storage) {
+    let p = s
+        .create_program(program("tou"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    for _ in 0..ROUNDS {
+        let subscription = subscription_for(s, "c1").await;
+        let fanout = everyone();
+        let write = || s.create_event(hourly(&p.id, now(), 1), now(), &fanout);
+        let (a, gone, b) = tokio::join!(
+            write(),
+            s.delete_subscription(&subscription, &fanout),
+            write(),
+        );
+        a.unwrap();
+        gone.unwrap();
+        b.unwrap();
+        assert!(s.outbox_stats(now()).await.unwrap().is_idle());
+    }
+}
+
+/// Writes go through while a dispatcher works, and what they queue is delivered once each.
+pub async fn a_busy_dispatcher_and_writers_do_not_fail_each_other(s: &dyn Storage) {
+    let fanout = one_subscriber(s).await;
+    let p = s
+        .create_program(program("tou"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    let writer = || async {
+        for _ in 0..ROUNDS {
+            s.create_event(hourly(&p.id, now(), 1), now(), &fanout)
+                .await
+                .unwrap();
+        }
+    };
+    let seen = std::sync::Mutex::new(Vec::new());
+    let dispatcher = |owner: &'static str| {
+        let seen = &seen;
+        async move {
+            while seen.lock().unwrap().len() < 3 * ROUNDS {
+                let few = Claim {
+                    limit: 5,
+                    ..claiming(Channel::Webhook, owner)
+                };
+                for entry in s.claim_due(&few).await.unwrap() {
+                    assert!(s.complete(entry.id, owner).await.unwrap());
+                    let id = entry.delivery.notification.object.id().clone();
+                    seen.lock().unwrap().push(id);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    // Waiting for ever is how losing one would look.
+    let all = async {
+        tokio::join!(
+            writer(),
+            writer(),
+            writer(),
+            dispatcher("a"),
+            dispatcher("b")
+        )
+    };
+    tokio::time::timeout(core::time::Duration::from_secs(60), all)
+        .await
+        .expect("a notification was never delivered");
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 3 * ROUNDS, "delivered twice");
+}
+
+/// A broker's topics are fed without a single subscription, and a write announced to nobody queues
+/// nothing.
+pub async fn a_broker_hears_every_write(s: &dyn Storage) {
+    let v = s
+        .create_ven(ven("c1", "ven-1", &["group1"]), &Fanout::none())
+        .await
+        .unwrap();
+    let topics = Topics::new("openadr");
+    let fanout = Fanout::new(now(), Some(topics), SubscriberLimits::default());
+    let mut targeted = program("tou");
+    targeted.targets = vec![target("group1")];
+    s.create_program(targeted, now(), &fanout).await.unwrap();
+    s.create_program(program("quiet"), now(), &Fanout::none())
+        .await
+        .unwrap();
+    let topics: Vec<String> = claim(s, now(), 10, "d1")
+        .await
+        .iter()
+        .filter_map(|q| q.delivery.route.topic().map(ToString::to_string))
+        .collect();
+    let private = format!("openadr/programs/vens/{}/create", v.id);
+    assert_eq!(topics, ["openadr/programs/create".to_string(), private]);
+}
+
 /// Run everything against one backend.
 ///
 /// Each behaviour gets a freshly built backend, because they are not independent otherwise.
 macro_rules! run_suite {
-    // A backend that needs a server produces `Some` when it has one and `None` when it does not,
-    // and the `None` is announced. Skipping is a decision the caller states out loud; the
-    // alternative — a suite that quietly passes because it did nothing — is how a backend stops
-    // being tested without anyone noticing.
+    // A backend that needs a server produces `None` only when whoever runs the tests has switched
+    // it off, and says so. With no server to be had it fails instead: a suite that quietly passes
+    // because it did nothing is how a backend stops being tested without anyone noticing.
     //
-    // The probe runs once, for the decision. Each behaviour then builds its own backend, because
+    // The first store is for that decision. Each behaviour then builds its own backend, because
     // they are not independent otherwise.
     (@optional $make:expr) => {
         #[tokio::test]
         async fn storage_conformance() {
             if $make.await.is_none() {
-                eprintln!(
-                    "skipping storage conformance: no server for this backend, and none could be \
-                     started"
-                );
                 return;
             }
             macro_rules! check {
@@ -2529,6 +3359,7 @@ macro_rules! run_suite {
             check!(privacy_filtering_happens_before_pagination);
             check!(the_active_filter_narrows_before_pagination);
             check!(an_event_with_no_intervals_is_always_active);
+            check!(a_cancelled_event_is_never_active);
             check!(an_updated_event_gets_a_fresh_active_window);
             check!(untargeted_objects_are_visible_to_everyone);
             check!(a_ven_sees_what_it_is_granted_without_asking);
@@ -2567,12 +3398,35 @@ macro_rules! run_suite {
             check!(an_event_deletion_announces_its_reports);
             check!(a_ven_deletion_announces_its_resources);
             check!(a_write_that_fails_queues_nothing);
-            check!(the_fanout_query_carries_the_owner_kind);
+            check!(a_targeted_event_reaches_business_logic_and_the_granted);
             check!(the_breaker_counts_consecutive_abandonments);
             check!(every_breaker_can_be_closed_at_once);
             check!(retention_removes_the_oldest_reports_first);
             check!(retention_touches_nothing_but_reports);
             check!(the_report_stats_say_how_far_back_the_data_goes);
+            check!(an_entry_waits_for_the_one_before_it);
+            check!(an_entry_waits_for_a_retry_before_it);
+            check!(an_abandoned_entry_holds_up_nothing);
+            check!(a_revived_entry_never_follows_a_newer_one);
+            check!(a_programme_scoped_subscription_hears_that_programmes_reports);
+            check!(a_ven_takes_its_resources_to_another_client);
+            check!(a_resource_states_the_owner_its_ven_has_now);
+            check!(a_delivery_leaves_another_subscriptions_dead_letter);
+            check!(a_backlog_takes_no_more_than_its_clients_share);
+            check!(a_frame_waits_for_its_socket_and_not_for_ever);
+            check!(a_subscriber_costs_no_more_than_its_limits);
+            check!(a_cut_off_subscriber_is_probed_once);
+            check!(what_a_subscription_had_queued_goes_with_it);
+            check!(dead_letters_age_out);
+            check!(a_walk_survives_deletions_behind_it);
+            check!(racing_updates_are_announced_as_they_happened);
+            check!(a_deletion_is_the_last_thing_announced);
+            check!(a_deletion_happens_once);
+            check!(nothing_is_created_under_a_deletion);
+            check!(a_ven_cannot_write_back_a_revoked_target);
+            check!(a_deleted_subscription_hears_nothing_more);
+            check!(a_busy_dispatcher_and_writers_do_not_fail_each_other);
+            check!(a_broker_hears_every_write);
     }};
 }
 

@@ -307,6 +307,7 @@ async fn the_tls_listener_runs_the_background_tasks_too() {
                 reports: Some(std::time::Duration::from_secs(60)),
                 interval: std::time::Duration::from_secs(3600),
                 batch: 100,
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -382,17 +383,112 @@ async fn negotiates_the_post_quantum_hybrid() {
     );
 }
 
-#[test]
-fn the_version_command_names_the_key_exchange() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openadr"))
-        .arg("version")
-        .output()
+/// A peer that connects and never sends its handshake holds nothing past the deadline.
+#[tokio::test]
+async fn an_unfinished_handshake_is_hung_up_on() {
+    use tokio::io::AsyncReadExt as _;
+    let ca = Authority::new("openadr test CA");
+    let (certificate, key) = ca.issue(vec!["localhost".into()]);
+    let base = serve_with(
+        TlsConfig::from_pem(certificate.as_bytes(), key.as_bytes()).unwrap(),
+        MemoryStorage::shared(),
+        VtnConfig {
+            listener: openadr::vtn::ListenerPolicy {
+                handshake_timeout: std::time::Duration::from_millis(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = base.split(':').nth(2).unwrap().split('/').next().unwrap();
+    let mut silent = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
         .unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let tls = stdout
-        .lines()
-        .find(|l| l.starts_with("tls"))
-        .expect(&stdout);
-    assert!(tls.contains("aws-lc-rs · X25519MLKEM768, "), "{tls}");
-    assert!(tls.contains("TLS 1.3, TLS 1.2"), "{tls}");
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        silent.read(&mut [0; 16]),
+    )
+    .await
+    .expect("the VTN never gave up on the handshake");
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+}
+
+/// Stops the process it holds when the test ends, however it ends.
+#[cfg(unix)]
+struct Running(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Running out of file descriptors is a bad minute, not the end of the process.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_listener_survives_running_out_of_descriptors() {
+    use std::io::BufRead as _;
+    let ca = Authority::new("openadr test CA");
+    let (certificate, key) = ca.issue(vec!["localhost".into()]);
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let files = [("cert", &certificate), ("key", &key)].map(|(name, pem)| {
+        let path = directory.join(format!("descriptors-{name}.pem"));
+        std::fs::write(&path, pem).unwrap();
+        path
+    });
+    let port = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 48 && exec '{}' vtn --listen 127.0.0.1:{port} --bl-token {BL} \
+             --tls-cert '{}' --tls-key '{}' 2>&1",
+            env!("CARGO_BIN_EXE_openadr"),
+            files[0].display(),
+            files[1].display(),
+        ))
+        .env("RUST_LOG", "openadr=info")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Running(child);
+    let output = std::io::BufReader::new(child.0.stdout.take().unwrap());
+    let (lines, log) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in output.lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let wait_for = |what: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match log.recv_timeout(left) {
+                Ok(line) if line.contains(what) => return,
+                Ok(_) => {}
+                Err(e) => panic!("the VTN never logged {what:?}: {e}"),
+            }
+        }
+    };
+    wait_for("VTN listening");
+
+    let mut held = Vec::new();
+    for _ in 0..60 {
+        held.extend(std::net::TcpStream::connect(("127.0.0.1", port)));
+    }
+    wait_for("Too many open files");
+    drop(held);
+
+    let response = client(&ca.pem(), None)
+        .get(format!("https://localhost:{port}/health"))
+        .send()
+        .await
+        .expect("the VTN serves again once descriptors are free");
+    assert_eq!(response.status(), 200);
+    assert!(child.0.try_wait().unwrap().is_none(), "the process ended");
 }

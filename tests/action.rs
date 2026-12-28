@@ -39,6 +39,10 @@ fn no_expression_is_interpolated_into_a_run_block() {
     );
 }
 
+/// How a `run:` block with `shell: bash` is started.
+#[cfg(unix)]
+const AS_ACTIONS_DO: [&str; 6] = ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c"];
+
 /// The `run:` block of the step with this `name:`, dedented.
 fn step_script(action: &str, step: &str) -> String {
     let start = action
@@ -101,7 +105,7 @@ printf '%064d  %s\n' 0 "$archive" > "$dir/$archive.sha256"
     };
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let output = std::process::Command::new("bash")
-        .arg("-c")
+        .args(AS_ACTIONS_DO)
         .arg(&script)
         .env("PATH", path)
         .env("VERSION", "v0.0.0")
@@ -121,6 +125,56 @@ printf '%064d  %s\n' 0 "$archive" > "$dir/$archive.sha256"
         !dir.join("github_path").exists(),
         "the binary was put on PATH"
     );
+}
+
+/// A VTN that fails a check fails the step, after the outputs and the summary have been written.
+#[cfg(unix)]
+#[test]
+fn a_failed_check_still_gets_its_report() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let action =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/action.yml")).unwrap();
+    let script = step_script(&action, "Run the suite");
+    let dir = std::env::temp_dir().join(format!("openadr-action-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [
+        ("openadr", "echo '{}'; exit 1"),
+        // What is asked of the report is not the point here.
+        ("jq", "echo false"),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut command = std::process::Command::new("bash");
+    command.args(AS_ACTIONS_DO).arg(&script);
+    for name in [
+        "BL_CLIENT",
+        "VEN_TOKEN",
+        "VEN_CLIENT",
+        "VEN_CLIENT_ID",
+        "VEN2_CLIENT",
+        "STRICT",
+    ] {
+        command.env(format!("IN_{name}"), "");
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let status = command
+        .env("PATH", path)
+        .env("RUNNER_TEMP", &dir)
+        .env("GITHUB_OUTPUT", dir.join("output"))
+        .env("GITHUB_STEP_SUMMARY", dir.join("summary"))
+        .status()
+        .unwrap();
+    let written = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let (output, summary) = (written("output"), written("summary"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(output, "conformant=false\n");
+    assert!(summary.contains("Full report"), "{summary}");
 }
 
 /// The interop job runs somebody else's container image on its runner, so it holds nothing worth

@@ -6,7 +6,7 @@
 {
   "@context": "https://schema.org",
   "@type": "TechArticle",
-  "headline": {{ page.title | json_encode | safe }},
+  "headline": {{ page.extra.seo_title | default(value=page.title) | json_encode | safe }},
   "description": {{ page.description | default(value=config.description) | json_encode | safe }},
   "url": {{ page.permalink | json_encode | safe }},
   "isPartOf": {
@@ -14,6 +14,10 @@
     "name": "openadr",
     "url": {{ config.base_url | json_encode | safe }}
   },
+  "mainEntityOfPage": {{ page.permalink | json_encode | safe }},
+  "about": { "@type": "Thing", "name": "OpenADR 3", "sameAs": {{ config.extra.spec | json_encode | safe }} },
+  "author": { "@type": "Organization", "name": "The openadr contributors", "url": {{ config.extra.repository | json_encode | safe }} },
+  "image": {{ get_url(path=config.extra.og_image) | json_encode | safe }},
   "inLanguage": "en",
   "license": "https://spdx.org/licenses/Apache-2.0.html"
 }

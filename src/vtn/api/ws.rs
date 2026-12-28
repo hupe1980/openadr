@@ -19,6 +19,7 @@
 //! [`WebSocketPolicy::max_age`]: crate::vtn::WebSocketPolicy::max_age
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Extension,
@@ -36,6 +37,12 @@ use crate::vtn::notify::{CloseReason, Registration, WebSocketHub};
 use super::super::{ApiError, AppState, ServedOverTls, auth::Scope};
 use super::Ctx;
 
+/// The largest frame or message accepted from a client, in bytes.
+const MAX_INCOMING: usize = 4096;
+
+/// How long the close frame may take to leave.
+const GOODBYE: Duration = Duration::from_secs(5);
+
 /// `GET /notifiers/ws`
 pub(crate) async fn connect(
     State(state): State<AppState>,
@@ -47,7 +54,7 @@ pub(crate) async fn connect(
     let (Some(policy), Some(hub)) = (&state.config.websocket, &state.websockets) else {
         return Err(ApiError::NoSuchRoute);
     };
-    if !ctx.is_business_logic() {
+    if !ctx.reads_everything() {
         ctx.require(Scope::ReadVenObjects)?;
     }
     let client_id = ctx.client_id()?.clone();
@@ -65,34 +72,42 @@ pub(crate) async fn connect(
     let max_age = match ctx.principal.expires_at {
         Some(expires) => {
             let left = expires.as_second() - state.clock.now().as_second();
-            policy.max_age.min(std::time::Duration::from_secs(
-                u64::try_from(left).unwrap_or(0),
-            ))
+            policy
+                .max_age
+                .min(Duration::from_secs(u64::try_from(left).unwrap_or(0)))
         }
         None => policy.max_age,
     };
     // Registered before the `101`, so no change made after the client sees it can be missed. A
     // failed upgrade releases the slot.
-    let registration = hub.register(client_id.clone());
+    let registration = hub.register(client_id.clone(), ctx.reads_everything());
     let id = registration.id;
     let (failed_hub, failed_client) = (hub.clone(), client_id.clone());
     tracing::info!(%client_id, "websocket connected");
+    let ping_interval = policy.ping_interval;
     Ok(upgrade
+        // The client has nothing to say but pings and a close.
+        .max_message_size(MAX_INCOMING)
+        .max_frame_size(MAX_INCOMING)
         .on_failed_upgrade(move |e| {
             tracing::debug!(error = %e, "websocket upgrade failed");
             failed_hub.unregister(&failed_client, id);
         })
-        .on_upgrade(move |socket| run(socket, hub, client_id, registration, max_age))
+        .on_upgrade(move |socket| run(socket, hub, client_id, registration, max_age, ping_interval))
         .into_response())
 }
 
 /// Write frames until the hub, the clock or the client ends the connection.
+///
+/// No wait outlasts the reasons to close: a client that stops reading is closed on time, not when
+/// its socket buffer drains.
 async fn run(
     socket: WebSocket,
     hub: Arc<WebSocketHub>,
     client_id: ClientId,
     registration: Registration,
-    max_age: std::time::Duration,
+    max_age: Duration,
+    ping_interval: Duration,
 ) {
     let Registration {
         id,
@@ -102,36 +117,57 @@ async fn run(
     let (mut sink, mut incoming) = socket.split();
     let expire = tokio::time::sleep(max_age);
     tokio::pin!(expire);
+    let ping_interval = ping_interval.max(Duration::from_millis(1));
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    // Pings sent since the client was last heard from.
+    let mut unanswered = 0;
 
     let reason = loop {
-        tokio::select! {
+        let outgoing = tokio::select! {
             // Check the hub first: a client dropped for falling behind must not drain its queue.
             biased;
             why = &mut close => break why.ok(),
             () = &mut expire => break Some(CloseReason::Expired),
-            frame = frames.recv() => match frame {
-                Some(text) => {
-                    if sink.send(Message::Text(text.into())).await.is_err() {
-                        break None;
-                    }
-                }
-                None => break None,
-            },
             message = incoming.next() => match message {
                 // Pings are answered by the protocol layer; nothing else is defined.
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break None,
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => {
+                    unanswered = 0;
+                    continue;
+                }
+            },
+            frame = frames.recv() => match frame {
+                Some(text) => Message::Text(text.into()),
+                None => break None,
+            },
+            _ = ping.tick() => {
+                if unanswered == 2 {
+                    break None;
+                }
+                unanswered += 1;
+                Message::Ping(Default::default())
+            }
+        };
+        tokio::select! {
+            biased;
+            why = &mut close => break why.ok(),
+            () = &mut expire => break Some(CloseReason::Expired),
+            sent = tokio::time::timeout(ping_interval, sink.send(outgoing)) => match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break None,
+                Err(_) => break Some(CloseReason::TooSlow),
             },
         }
     };
     hub.unregister(&client_id, id);
     if let Some(why) = reason {
-        let _ = sink
-            .send(Message::Close(Some(CloseFrame {
-                code: why.code(),
-                reason: why.text().into(),
-            })))
-            .await;
+        let goodbye = Message::Close(Some(CloseFrame {
+            code: why.code(),
+            reason: why.text().into(),
+        }));
+        // Best effort: the client being closed may be the one that does not read.
+        let _ = tokio::time::timeout(GOODBYE, sink.send(goodbye)).await;
     }
     tracing::info!(%client_id, reason = ?reason, "websocket closed");
 }

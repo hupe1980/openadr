@@ -1,473 +1,807 @@
-//! `openadr get`, `post`, `put`, `delete` and `watch` — talking to a VTN.
+//! `openadr get`, `post`, `put`, `delete` and `watch`: the protocol at a command line.
 //!
-//! The point is not to be a second API. It is to make the crate's own client the fastest way to
-//! look at a VTN — anyone's VTN — and, less obviously, to be a *second consumer* of that client.
-//! The first bug this arrangement found was that `list_if_changed` skipped the adapter chain, which
-//! every unit test of either half had passed.
-//!
-//! So the shape follows the protocol rather than inventing verbs: a collection, an optional id, and
-//! the specification's own query parameters. Output is the VTN's JSON, unaltered, so it pipes into
-//! `jq` and comparing two implementations is a `diff`.
-//!
-//! `watch` is the one addition, and it exists because polling is what deployments actually do: it
-//! holds the `ETag` and prints only when the collection changes, which is the client half of the
-//! VTN's caching doing something visible.
+//! A collection, an optional id and the specification's own filters go in; the VTN's JSON comes
+//! out as it was sent, so it pipes into `jq` and two VTNs compare with `diff`. Everything that is
+//! not the answer goes to standard error.
 
-use std::time::Duration as StdDuration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use openadr::client::{BusinessLogic, Client, ClientError, Credentials, Query};
-use openadr::model::ObjectId;
+use clap::{Args, ValueEnum};
+use openadr::client::{BusinessLogic, Client, ClientError, Query, RawResponse};
+use openadr::model::{ObjectId, Problem, Target};
+use serde_json::Value;
 
-/// How to reach the VTN, from flags or the environment.
-#[derive(Debug)]
-struct Connection {
-    url: String,
-    token: Option<String>,
-    client_id: Option<String>,
-    client_secret: Option<String>,
+use super::args::{Connection, Result, block_on, some_duration, usage};
+
+/// An OpenADR collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Collection {
+    Programs,
+    Events,
+    Reports,
+    Subscriptions,
+    Vens,
+    Resources,
 }
 
-impl Connection {
-    fn build(&self) -> Result<Client<BusinessLogic>, Box<dyn std::error::Error>> {
-        // Business logic, always. The role type parameter exists to stop a *program* calling an
-        // endpoint its scopes forbid; at a command line the VTN's own `403` is the better teacher,
-        // and a VEN token simply gets one.
-        let mut builder = Client::<BusinessLogic>::builder(&self.url)?;
-        match (&self.token, &self.client_id, &self.client_secret) {
-            (Some(token), _, _) => builder = builder.bearer_token(token),
-            (None, Some(id), Some(secret)) => {
-                builder = builder.credentials(Credentials::new(id, secret));
-            }
-            (None, Some(_), None) | (None, None, Some(_)) => {
-                return Err("--client-id and --client-secret go together".into());
-            }
-            // No credentials at all is a real configuration: a public tariff server.
-            (None, None, None) => {}
+impl Collection {
+    fn path(self) -> &'static str {
+        match self {
+            Collection::Programs => "programs",
+            Collection::Events => "events",
+            Collection::Reports => "reports",
+            Collection::Subscriptions => "subscriptions",
+            Collection::Vens => "vens",
+            Collection::Resources => "resources",
         }
-        Ok(builder.build()?)
     }
-}
 
-/// One parsed command line.
-#[derive(Debug)]
-struct Invocation {
-    connection: Connection,
-    collection: String,
-    id: Option<String>,
-    query: Query,
-    body: Option<serde_json::Value>,
-    all: bool,
-    interval: StdDuration,
-}
-
-/// Print the usage for the client commands.
-pub fn print_help() {
-    println!(
-        r#"openadr get|post|put|delete|watch — talk to a VTN
-
-USAGE:
-    openadr get <collection> [<id>] [FILTERS] [OPTIONS]
-    openadr post <collection> --data <JSON> | --file <PATH> [OPTIONS]
-    openadr put <collection> <id> --data <JSON> | --file <PATH> [OPTIONS]
-    openadr delete <collection> <id> [OPTIONS]
-    openadr watch <collection> [FILTERS] [--interval <SECONDS>] [OPTIONS]
-
-COLLECTIONS:
-    programs  events  reports  subscriptions  vens  resources
-    notifiers                       what push transports the VTN offers
-    auth/server                     where to get a token
-
-CONNECTION:
-    --url <URL>                base URL, including the base path
-                               [env: OPENADR_URL]
-    --token <TOKEN>            a pre-shared bearer token
-                               [env: OPENADR_TOKEN]
-    --client-id <ID>           OAuth2 client credentials, exchanged at the token
-    --client-secret <SECRET>   endpoint the VTN advertises
-                               [env: OPENADR_CLIENT_ID, OPENADR_CLIENT_SECRET]
-
-    With none of these the request goes out unauthenticated, which is what a
-    public tariff server expects.
-
-FILTERS (the specification's own query parameters):
-    --targets <A,B>            repeatable, or comma-separated
-    --program <ID>             programID
-    --event <ID>               eventID, for reports
-    --ven <ID>                 venID, for resources
-    --client-name <NAME>       clientName, for reports and subscriptions
-    --name <NAME>              programName / venName / resourceName, by collection
-    --active                   only events whose intervals have not all elapsed
-    --objects <TYPE>           repeatable, for subscriptions
-    --skip <N> --limit <N>     one page; the schema caps limit at 50
-    --all                      follow pagination to the end instead
-
-OPTIONS:
-    --data <JSON>              request body, inline
-    --file <PATH>              request body, from a file ("-" for stdin)
-    --interval <SECONDS>       watch poll interval           [default: 30]
-
-EXAMPLES:
-    export OPENADR_URL=http://localhost:3000/openadr3/1.1.0 OPENADR_TOKEN=$TOKEN
-    openadr get programs
-    openadr get events --program prg-00000001 --active
-    openadr post programs --data '{{"programName":"grid-aware-charging"}}'
-    openadr watch events --targets group1 --interval 10
-"#
-    );
-}
-
-/// Run one client command.
-pub fn run(verb: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.first().map(String::as_str) == Some("--help") {
-        print_help();
-        return Ok(());
-    }
-    let invocation = parse(args)?;
-    let client = invocation.connection.build()?;
-
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async move { dispatch(verb, &client, invocation).await })
-}
-
-async fn dispatch(
-    verb: &str,
-    client: &Client<BusinessLogic>,
-    invocation: Invocation,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let collection = invocation.collection.as_str();
-    match verb {
-        "get" => match collection {
-            // The two discovery endpoints are not collections and have no id or filters.
-            "notifiers" => print(&client.notifiers().await.map_err(explain)?),
-            "auth/server" | "auth" => print(&client.auth_server().await.map_err(explain)?),
-            _ => get(client, &invocation).await?,
-        },
-        "post" => {
-            let body = invocation
-                .body
-                .ok_or("post needs a body: pass --data or --file")?;
-            print(&raw(client, "POST", collection, None, Some(body)).await?)
-        }
-        "put" => {
-            let id = invocation.id.as_deref().ok_or("put needs an id")?;
-            let body = invocation
-                .body
-                .ok_or("put needs a body: pass --data or --file")?;
-            print(&raw(client, "PUT", collection, Some(id), Some(body)).await?)
-        }
-        "delete" => {
-            let id = invocation.id.as_deref().ok_or("delete needs an id")?;
-            print(&raw(client, "DELETE", collection, Some(id), None).await?)
-        }
-        "watch" => watch(client, &invocation).await?,
-        other => return Err(format!("unknown command {other:?}").into()),
-    }
-    Ok(())
-}
-
-async fn get(
-    client: &Client<BusinessLogic>,
-    invocation: &Invocation,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = match &invocation.id {
-        Some(id) => format!("{}/{id}", invocation.collection),
-        None => invocation.collection.clone(),
-    };
-    if invocation.id.is_none() && invocation.all {
-        // The VTN's `next` links, followed to the end `[Def §Pagination]`.
-        let out: Vec<serde_json::Value> = client
-            .get_all_json(&path, &invocation.query)
-            .await
-            .map_err(explain)?;
-        print(&out);
-        return Ok(());
-    }
-    let value: serde_json::Value = client
-        .get_json(&path, &invocation.query)
-        .await
-        .map_err(explain)?;
-    print(&value);
-    Ok(())
-}
-
-/// Poll a collection, printing only when it changes.
-async fn watch(
-    client: &Client<BusinessLogic>,
-    invocation: &Invocation,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut etag: Option<String> = None;
-    eprintln!(
-        "watching {} every {}s; ^C to stop",
-        invocation.collection,
-        invocation.interval.as_secs()
-    );
-    loop {
-        let polled: Result<Option<openadr::client::Tagged<serde_json::Value>>, _> = client
-            .list_json_if_changed(&invocation.collection, &invocation.query, etag.as_deref())
-            .await;
-        match polled {
-            Ok(None) => {} // 304: nothing has moved, and nothing is printed.
-            Ok(Some(tagged)) => {
-                etag = tagged.etag;
-                print(&tagged.value);
-            }
-            // A transient failure must not end a watch: the point of it is to survive the VTN
-            // restarting underneath it.
-            Err(e) => eprintln!("error: {}", explain(e)),
-        }
-        tokio::time::sleep(invocation.interval).await;
-    }
-}
-
-async fn raw(
-    client: &Client<BusinessLogic>,
-    method: &str,
-    collection: &str,
-    id: Option<&str>,
-    body: Option<serde_json::Value>,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let path = match id {
-        Some(id) => {
-            // Parsed rather than interpolated: an id with a slash in it would otherwise address a
-            // different endpoint entirely.
-            let id: ObjectId = id.parse()?;
-            format!("{collection}/{id}")
-        }
-        None => collection.to_string(),
-    };
-    let value: serde_json::Value = client
-        .send_json(method, &path, body.as_ref())
-        .await
-        .map_err(explain)?;
-    Ok(value)
-}
-
-/// Turn a client error into something worth reading at a terminal.
-fn explain(error: ClientError) -> Box<dyn std::error::Error> {
-    match error {
-        ClientError::Api { status, problem } => {
-            let detail = problem
-                .detail
-                .as_deref()
-                .or(problem.title.as_deref())
-                .unwrap_or("no detail");
-            let instance = problem
-                .instance
-                .as_deref()
-                .map(|i| format!(" (request {i})"))
-                .unwrap_or_default();
-            // The registry's own types point at their explanation; a peer's are not ours to explain.
-            let pointer = problem
-                .r#type
-                .as_deref()
-                .and_then(openadr::model::problem::slug_of)
-                .map(|p| format!("\n  → openadr explain {}", p.slug))
-                .unwrap_or_default();
-            format!("{status}: {detail}{instance}{pointer}").into()
-        }
-        other => Box::new(other),
-    }
-}
-
-fn print<T: serde::Serialize>(value: &T) {
-    match serde_json::to_string_pretty(value) {
-        Ok(rendered) => println!("{rendered}"),
-        Err(e) => eprintln!("error: could not render the response: {e}"),
-    }
-}
-
-fn parse(args: &[String]) -> Result<Invocation, Box<dyn std::error::Error>> {
-    let mut positional: Vec<String> = Vec::new();
-    let mut query = Query::new();
-    let mut body_text: Option<String> = None;
-    let mut file: Option<String> = None;
-    let mut all = false;
-    let mut interval = StdDuration::from_secs(30);
-    let mut connection = Connection {
-        url: std::env::var("OPENADR_URL").unwrap_or_default(),
-        token: std::env::var("OPENADR_TOKEN").ok(),
-        client_id: std::env::var("OPENADR_CLIENT_ID").ok(),
-        client_secret: std::env::var("OPENADR_CLIENT_SECRET").ok(),
-    };
-
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || -> Result<String, String> {
-            it.next()
-                .cloned()
-                .ok_or_else(|| format!("{arg} needs a value"))
+    /// The member that names an object for people.
+    fn name_of(self, object: &Value) -> Option<&str> {
+        let field = match self {
+            Collection::Programs => "programName",
+            Collection::Events => "eventName",
+            Collection::Reports => "reportName",
+            Collection::Subscriptions => "clientName",
+            Collection::Vens => "venName",
+            Collection::Resources => "resourceName",
         };
-        match arg.as_str() {
-            "--url" => connection.url = value()?,
-            "--token" => connection.token = Some(value()?),
-            "--client-id" => connection.client_id = Some(value()?),
-            "--client-secret" => connection.client_secret = Some(value()?),
-            "--targets" => {
-                // Both wire forms, because both are in the field.
-                for target in value()?.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    query = query.target(&target.parse()?);
-                }
-            }
-            "--program" => query = query.program(&value()?.parse()?),
-            "--event" => query = query.event(&value()?.parse()?),
-            "--ven" => query = query.ven(&value()?.parse()?),
-            "--client-name" => query = query.param("clientName", value()?),
-            "--name" => query = query.param("__name", value()?),
-            "--objects" => query = query.param("objects", value()?),
-            "--active" => query = query.active(true),
-            "--skip" => query = query.skip(value()?.parse()?),
-            "--limit" => query = query.limit(value()?.parse()?),
-            "--all" => all = true,
-            "--data" => body_text = Some(value()?),
-            "--file" => file = Some(value()?),
-            "--interval" => interval = StdDuration::from_secs(value()?.parse()?),
-            other if other.starts_with("--") => {
-                return Err(format!("unknown option {other:?}").into());
-            }
-            other => positional.push(other.to_string()),
+        object[field].as_str()
+    }
+
+    /// The query parameters its `GET` takes, by option `[API paths]`.
+    fn filters(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Collection::Programs => &[("--targets", "targets"), ("--name", "programName")],
+            Collection::Events => &[
+                ("--targets", "targets"),
+                ("--program", "programID"),
+                ("--active", "active"),
+            ],
+            Collection::Reports => &[
+                ("--program", "programID"),
+                ("--event", "eventID"),
+                ("--client-name", "clientName"),
+            ],
+            Collection::Subscriptions => &[
+                ("--program", "programID"),
+                ("--client-name", "clientName"),
+                ("--objects", "objects"),
+            ],
+            Collection::Vens => &[("--targets", "targets"), ("--name", "venName")],
+            Collection::Resources => &[
+                ("--targets", "targets"),
+                ("--ven", "venID"),
+                ("--name", "resourceName"),
+            ],
         }
     }
+}
 
-    if connection.url.is_empty() {
-        return Err("no VTN: pass --url or set OPENADR_URL".into());
-    }
-    let collection = positional
-        .first()
-        .cloned()
-        .ok_or("which collection? try `openadr get --help`")?;
-    // `--name` means a different parameter per collection, which is the specification's doing:
-    // `programName`, `venName` and `resourceName` are three parameters for one idea.
-    let query = rename_name_parameter(query, &collection);
+/// What `get` reads: a collection, or one of the two endpoints that are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Source {
+    Programs,
+    Events,
+    Reports,
+    Subscriptions,
+    Vens,
+    Resources,
+    /// The push transports the VTN offers
+    Notifiers,
+    /// Where to get a token
+    #[value(name = "auth/server")]
+    AuthServer,
+}
 
-    if body_text.is_some() && file.is_some() {
-        return Err("pass one of --data and --file, not both".into());
+impl Source {
+    fn collection(self) -> std::result::Result<Collection, &'static str> {
+        Ok(match self {
+            Source::Programs => Collection::Programs,
+            Source::Events => Collection::Events,
+            Source::Reports => Collection::Reports,
+            Source::Subscriptions => Collection::Subscriptions,
+            Source::Vens => Collection::Vens,
+            Source::Resources => Collection::Resources,
+            Source::Notifiers => return Err("notifiers"),
+            Source::AuthServer => return Err("auth/server"),
+        })
     }
-    let body = match (body_text, file) {
-        (Some(text), _) => Some(serde_json::from_str(&text)?),
-        (None, Some(path)) => {
-            let text = if path == "-" {
-                std::io::read_to_string(std::io::stdin())?
-            } else {
-                std::fs::read_to_string(&path)?
+}
+
+/// The specification's query parameters. Every one given must match.
+#[derive(Debug, Default, Args)]
+#[command(next_help_heading = "Filters")]
+#[group(id = "filters", multiple = true)]
+pub struct Filters {
+    /// Objects with one of these targets; repeat it or separate with commas
+    #[arg(long, value_name = "A,B", value_delimiter = ',')]
+    targets: Vec<Target>,
+
+    /// Objects of this programme (events, reports, subscriptions)
+    #[arg(long, value_name = "ID")]
+    program: Option<ObjectId>,
+
+    /// Reports on this event
+    #[arg(long, value_name = "ID")]
+    event: Option<ObjectId>,
+
+    /// Resources of this ven object
+    #[arg(long, value_name = "ID")]
+    ven: Option<ObjectId>,
+
+    /// The object with this programName, venName or resourceName
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Objects with this clientName (reports, subscriptions)
+    #[arg(long, value_name = "NAME")]
+    client_name: Option<String>,
+
+    /// Events whose intervals have not all elapsed
+    #[arg(long)]
+    active: bool,
+
+    /// Subscriptions to these object types; repeat it or separate with commas
+    #[arg(
+        long,
+        value_name = "TYPE",
+        value_delimiter = ',',
+        ignore_case = true,
+        value_parser = ["PROGRAM", "EVENT", "REPORT", "SUBSCRIPTION", "VEN", "RESOURCE"]
+    )]
+    objects: Vec<String>,
+}
+
+impl Filters {
+    /// The query for a collection, or an error naming the first filter it does not take. A VTN may
+    /// ignore a parameter it does not know, and an unfiltered answer looks like a filtered one.
+    fn query(&self, collection: Collection) -> Result<Query> {
+        let id = |id: &Option<ObjectId>| id.iter().map(ToString::to_string).collect();
+        let given: [(&str, Vec<String>); 8] = [
+            (
+                "--targets",
+                self.targets.iter().map(ToString::to_string).collect(),
+            ),
+            ("--program", id(&self.program)),
+            ("--event", id(&self.event)),
+            ("--ven", id(&self.ven)),
+            ("--name", self.name.iter().cloned().collect()),
+            ("--client-name", self.client_name.iter().cloned().collect()),
+            (
+                "--active",
+                self.active
+                    .then(|| "true".to_string())
+                    .into_iter()
+                    .collect(),
+            ),
+            (
+                "--objects",
+                self.objects.iter().map(|o| o.to_uppercase()).collect(),
+            ),
+        ];
+        let mut query = Query::new();
+        for (flag, values) in given {
+            if values.is_empty() {
+                continue;
+            }
+            let known = collection.filters();
+            let Some((_, parameter)) = known.iter().find(|(f, _)| *f == flag) else {
+                let known: Vec<&str> = known.iter().map(|(f, _)| *f).collect();
+                return Err(usage(format!(
+                    "{flag} does not apply to {}, which takes {}",
+                    collection.path(),
+                    known.join(", ")
+                )));
             };
-            Some(serde_json::from_str(&text)?)
+            for value in values {
+                query = query.param(*parameter, value);
+            }
         }
-        (None, None) => None,
-    };
+        Ok(query)
+    }
+}
 
-    Ok(Invocation {
-        connection,
-        collection,
-        id: positional.get(1).cloned(),
-        query,
-        body,
-        all,
-        interval,
+/// Read a collection, or one object by id.
+///
+/// Prints the VTN's JSON. A collection comes in pages: without --all this is one, and a note on
+/// standard error says so when there are more.
+#[derive(Debug, Args)]
+pub struct Get {
+    /// What to read
+    #[arg(value_name = "COLLECTION")]
+    source: Source,
+
+    /// The id of one object
+    #[arg(conflicts_with_all = ["filters", "skip", "limit", "all"])]
+    id: Option<ObjectId>,
+
+    /// Follow the VTN's links to the last page
+    #[arg(long, conflicts_with_all = ["skip", "limit"], help_heading = "Pages")]
+    all: bool,
+
+    /// Leave out the first N objects
+    #[arg(long, value_name = "N", help_heading = "Pages")]
+    skip: Option<usize>,
+
+    /// Ask for at most N objects; the VTN may return fewer
+    #[arg(long, value_name = "N", help_heading = "Pages")]
+    limit: Option<usize>,
+
+    #[command(flatten)]
+    filters: Filters,
+
+    #[command(flatten)]
+    connection: Connection,
+}
+
+/// Create an object, and print it as the VTN stored it.
+#[derive(Debug, Args)]
+pub struct Post {
+    /// Where to create it
+    collection: Collection,
+
+    #[command(flatten)]
+    body: Body,
+
+    #[command(flatten)]
+    connection: Connection,
+}
+
+/// Replace an object, and print it as the VTN stored it.
+#[derive(Debug, Args)]
+pub struct Put {
+    /// Where it is
+    collection: Collection,
+
+    /// Its id
+    id: ObjectId,
+
+    #[command(flatten)]
+    body: Body,
+
+    #[command(flatten)]
+    connection: Connection,
+}
+
+/// Delete an object and everything below it, and print what was deleted.
+#[derive(Debug, Args)]
+pub struct Delete {
+    /// Where it is
+    collection: Collection,
+
+    /// Its id
+    id: ObjectId,
+
+    #[command(flatten)]
+    connection: Connection,
+}
+
+/// Poll a collection and print what was added, changed or removed.
+///
+/// The first poll prints what is there. After that each line is one object that changed between
+/// two polls. It carries on through a VTN that restarts, and stops with an error when the VTN
+/// refuses the request itself.
+#[derive(Debug, Args)]
+pub struct Watch {
+    /// What to watch
+    collection: Collection,
+
+    /// How long to wait between polls
+    #[arg(long, value_name = "FOR", default_value = "30s", value_parser = some_duration)]
+    interval: Duration,
+
+    /// Print one JSON object per line, with the whole object
+    #[arg(long)]
+    json: bool,
+
+    #[command(flatten)]
+    filters: Filters,
+
+    #[command(flatten)]
+    connection: Connection,
+}
+
+/// A request body.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct Body {
+    /// The request body
+    #[arg(long, value_name = "JSON")]
+    data: Option<String>,
+
+    /// A file with the request body, or `-` for standard input
+    #[arg(long, value_name = "PATH")]
+    file: Option<String>,
+}
+
+impl Body {
+    fn read(&self) -> Result<Value> {
+        let (from, text) = match (&self.data, self.file.as_deref()) {
+            (Some(data), _) => ("--data".to_string(), data.clone()),
+            (None, Some("-")) => (
+                "standard input".to_string(),
+                std::io::read_to_string(std::io::stdin())?,
+            ),
+            (None, path) => {
+                let path = path.expect("the parser requires one of the two");
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| usage(format!("--file {path}: {e}")))?;
+                (format!("--file {path}"), text)
+            }
+        };
+        serde_json::from_str(&text).map_err(|e| usage(format!("{from} is not JSON: {e}")))
+    }
+}
+
+pub fn get(args: Get) -> Result {
+    let (path, query) = match args.source.collection() {
+        Ok(collection) => {
+            let mut query = args.filters.query(collection)?;
+            if let Some(skip) = args.skip {
+                query = query.skip(skip);
+            }
+            if let Some(limit) = args.limit {
+                query = query.limit(limit);
+            }
+            let path = match &args.id {
+                Some(id) => format!("{}/{id}", collection.path()),
+                None => collection.path().to_string(),
+            };
+            (path, query)
+        }
+        Err(path) => {
+            let plain = args.id.is_none()
+                && !args.all
+                && args.skip.is_none()
+                && args.limit.is_none()
+                && args.filters.is_empty();
+            if !plain {
+                return Err(usage(format!(
+                    "{path} is one object: it takes no id and no filters"
+                )));
+            }
+            (path.to_string(), Query::new())
+        }
+    };
+    let client = args.connection.client()?;
+    block_on(async {
+        if args.all {
+            let all: Vec<Value> = client
+                .get_all_json(&path, &query)
+                .await
+                .map_err(Failure::from)?;
+            return print(&Value::Array(all));
+        }
+        let response = exchange(&client, "GET", &path, &query, None).await?;
+        let more = response.next_link().map_err(Failure::from)?.is_some();
+        print(&json(&response)?)?;
+        if more {
+            eprintln!("note: this is one page and there are more; pass --all to read them");
+        }
+        Ok(())
     })
 }
 
-/// Resolve `--name` to the parameter this collection actually uses.
-fn rename_name_parameter(query: Query, collection: &str) -> Query {
-    let Some(value) = query.value("__name") else {
-        return query;
+impl Filters {
+    fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+            && self.program.is_none()
+            && self.event.is_none()
+            && self.ven.is_none()
+            && self.name.is_none()
+            && self.client_name.is_none()
+            && !self.active
+            && self.objects.is_empty()
+    }
+}
+
+pub fn post(args: Post) -> Result {
+    let body = args.body.read()?;
+    write(
+        &args.connection,
+        "POST",
+        args.collection.path(),
+        Some(&body),
+    )
+}
+
+pub fn put(args: Put) -> Result {
+    let body = args.body.read()?;
+    let path = format!("{}/{}", args.collection.path(), args.id);
+    write(&args.connection, "PUT", &path, Some(&body))
+}
+
+pub fn delete(args: Delete) -> Result {
+    let path = format!("{}/{}", args.collection.path(), args.id);
+    write(&args.connection, "DELETE", &path, None)
+}
+
+fn write(connection: &Connection, method: &str, path: &str, body: Option<&Value>) -> Result {
+    let client = connection.client()?;
+    block_on(async {
+        let response = exchange(&client, method, path, &Query::new(), body).await?;
+        if response.body.is_empty() {
+            return Ok(());
+        }
+        print(&json(&response)?)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// watch
+// ---------------------------------------------------------------------------
+
+/// The VTN's page size when a request names no limit `[Def §Pagination]`. A first page shorter
+/// than this is the whole collection.
+const PAGE: usize = 50;
+
+/// What a watch knows about the collection.
+#[derive(Default)]
+struct Seen {
+    objects: BTreeMap<String, Value>,
+    /// Of a collection that fits in one page. Of a longer one, the first page can stay the same
+    /// while a later one changes.
+    etag: Option<String>,
+}
+
+pub fn watch(args: Watch) -> Result {
+    let query = args.filters.query(args.collection)?;
+    let client: Client<BusinessLogic> = args.connection.client()?;
+    let path = args.collection.path();
+    block_on(async {
+        eprintln!(
+            "watching {path} every {}s; Ctrl-C to stop",
+            args.interval.as_secs()
+        );
+        let mut seen: Option<Seen> = None;
+        loop {
+            match poll_with_a_good_token(&client, path, &query, seen.as_ref()).await {
+                Ok(None) => {}
+                Ok(Some(now)) => {
+                    let empty = BTreeMap::new();
+                    let before = seen.as_ref().map(|s| &s.objects);
+                    for change in changes(before.unwrap_or(&empty), &now.objects, before.is_none())
+                    {
+                        change.print(args.collection, args.json);
+                    }
+                    seen = Some(now);
+                }
+                Err(e) if e.is_permanent() => return Err(e.into()),
+                Err(e) => eprintln!("error: {e}; trying again"),
+            }
+            tokio::time::sleep(args.interval).await;
+        }
+    })
+}
+
+/// [`poll`], and once more with a new token if the VTN refused the one in hand: a VTN that restarted
+/// may no longer know its old ones.
+async fn poll_with_a_good_token(
+    client: &Client<BusinessLogic>,
+    path: &str,
+    query: &Query,
+    seen: Option<&Seen>,
+) -> std::result::Result<Option<Seen>, Failure> {
+    let refused = client.access_token().await?;
+    match (poll(client, path, query, seen).await, refused) {
+        (Err(Failure::Refused(401, _)), Some(token)) => {
+            client.discard_token(&token).await;
+            poll(client, path, query, seen).await
+        }
+        (result, _) => result,
+    }
+}
+
+/// The collection as it is now, or `None` if the VTN says it has not changed.
+async fn poll(
+    client: &Client<BusinessLogic>,
+    path: &str,
+    query: &Query,
+    seen: Option<&Seen>,
+) -> std::result::Result<Option<Seen>, Failure> {
+    let etag = seen.and_then(|s| s.etag.clone());
+    let headers: Vec<_> = etag
+        .into_iter()
+        .map(|etag| ("if-none-match".to_string(), etag))
+        .collect();
+    let first = client.exchange("GET", path, query, None, &headers).await?;
+    if first.status.as_u16() == 304 {
+        return Ok(None);
+    }
+    let first = accepted(first)?;
+    let Some(Value::Array(page)) = first.json() else {
+        return Err(ClientError::Decode(format!("GET /{path} is no JSON array")).into());
     };
-    let key = match collection {
-        "programs" => "programName",
-        "vens" => "venName",
-        "resources" => "resourceName",
-        // Events and reports have no name parameter; passing one through unchanged lets the VTN
-        // say so rather than having the CLI guess a different meaning.
-        _ => "name",
+    let more = first.next_link()?.is_some();
+    let etag = first.header("etag").map(str::to_string);
+    let etag = etag.filter(|_| !more && page.len() < PAGE);
+    let mut all = if more {
+        client.get_all_json(path, query).await?
+    } else {
+        page
     };
-    query.without("__name").param(key, value)
+
+    // Pages are read one after the other. An object can slip between two of them, so one that
+    // seems gone is asked for by id.
+    if let Some(seen) = seen.filter(|_| more && query.pairs().is_empty()) {
+        let listed: BTreeSet<String> = all.iter().map(id_of).collect();
+        for id in seen.objects.keys().filter(|id| !listed.contains(*id)) {
+            let path = format!("{path}/{id}");
+            let one = client
+                .exchange("GET", &path, &Query::new(), None, &[])
+                .await?;
+            if one.status.as_u16() != 404 {
+                all.extend(accepted(one)?.json());
+            }
+        }
+    }
+    let objects = all.into_iter().map(|o| (id_of(&o), o)).collect();
+    Ok(Some(Seen { objects, etag }))
+}
+
+fn id_of(object: &Value) -> String {
+    object["id"].as_str().unwrap_or_default().to_string()
+}
+
+/// One object that differs between two polls.
+#[derive(Debug, PartialEq)]
+struct Change<'a> {
+    what: &'static str,
+    id: &'a str,
+    object: &'a Value,
+    /// The members that differ.
+    keys: Vec<&'a str>,
+}
+
+fn changes<'a>(
+    before: &'a BTreeMap<String, Value>,
+    after: &'a BTreeMap<String, Value>,
+    first: bool,
+) -> Vec<Change<'a>> {
+    let mut out = Vec::new();
+    let mut push = |what, id: &'a String, object, keys| {
+        out.push(Change {
+            what,
+            id,
+            object,
+            keys,
+        });
+    };
+    for (id, object) in after {
+        match before.get(id) {
+            None => push(if first { "present" } else { "added" }, id, object, vec![]),
+            Some(old) if old != object => {
+                push("changed", id, object, changed_members(old, object));
+            }
+            Some(_) => {}
+        }
+    }
+    for (id, object) in before {
+        if !after.contains_key(id) {
+            push("removed", id, object, vec![]);
+        }
+    }
+    out
+}
+
+/// The top-level members that differ. `modificationDateTime` always does, so it is named only when
+/// nothing else is.
+fn changed_members<'a>(old: &'a Value, new: &'a Value) -> Vec<&'a str> {
+    let members = |v: &'a Value| v.as_object().into_iter().flatten().map(|(k, _)| k.as_str());
+    let mut keys: Vec<&str> = members(old)
+        .chain(members(new))
+        .filter(|key| old.get(key) != new.get(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if keys.len() > 1 {
+        keys.retain(|key| *key != "modificationDateTime");
+    }
+    keys
+}
+
+impl Change<'_> {
+    fn print(&self, collection: Collection, json: bool) {
+        let at = openadr::model::Timestamp::now().floor_second();
+        if json {
+            let line = serde_json::json!({
+                "at": at.to_string(),
+                "change": self.what,
+                "id": self.id,
+                "members": self.keys,
+                "object": self.object,
+            });
+            println!("{line}");
+            return;
+        }
+        let name = match collection.name_of(self.object) {
+            Some(name) => format!("  {name:?}"),
+            None => String::new(),
+        };
+        let keys = match self.keys.is_empty() {
+            true => String::new(),
+            false => format!("  ({})", self.keys.join(", ")),
+        };
+        println!("{at}  {:<7}  {}{name}{keys}", self.what, self.id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// Why a request brought no answer worth printing.
+#[derive(Debug)]
+pub enum Failure {
+    /// The VTN refused, with this status.
+    Refused(u16, String),
+    Client(ClientError),
+}
+
+impl From<ClientError> for Failure {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::Api {
+                status, problem, ..
+            } => Failure::Refused(status.as_u16(), describe(status.as_u16(), Some(&problem))),
+            other => Failure::Client(other),
+        }
+    }
+}
+
+impl Failure {
+    /// Whether asking again would get the same answer.
+    fn is_permanent(&self) -> bool {
+        let status = match self {
+            Failure::Refused(status, _) => Some(*status),
+            Failure::Client(ClientError::Url(_)) => return true,
+            Failure::Client(error) => error.status(),
+        };
+        status.is_some_and(|s| (400..500).contains(&s) && !matches!(s, 408 | 425 | 429))
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let error = match self {
+            Failure::Refused(_, text) => return f.write_str(text),
+            Failure::Client(error) => error,
+        };
+        // The outermost message of a failed connection does not say why it failed.
+        let mut text = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            let cause_text = cause.to_string();
+            if !text.contains(&cause_text) {
+                text.push_str(": ");
+                text.push_str(&cause_text);
+            }
+            source = cause.source();
+        }
+        f.write_str(&text)
+    }
+}
+
+/// One request. An answer that is not a success is an error.
+async fn exchange(
+    client: &Client<BusinessLogic>,
+    method: &str,
+    path: &str,
+    query: &Query,
+    body: Option<&Value>,
+) -> std::result::Result<RawResponse, Failure> {
+    accepted(client.exchange(method, path, query, body, &[]).await?)
+}
+
+fn accepted(response: RawResponse) -> std::result::Result<RawResponse, Failure> {
+    if response.status.is_success() {
+        return Ok(response);
+    }
+    let status = response.status.as_u16();
+    let text = describe(status, response.problem().as_ref());
+    Err(Failure::Refused(status, text))
+}
+
+fn json(response: &RawResponse) -> Result<Value> {
+    response
+        .json()
+        .ok_or_else(|| "the VTN's answer is not JSON".into())
+}
+
+fn print(value: &Value) -> Result {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// What the VTN said, with a pointer for this project's own problem types.
+fn describe(status: u16, problem: Option<&Problem>) -> String {
+    let mut text = format!("the VTN answered {status}");
+    let Some(problem) = problem else { return text };
+    if let Some(detail) = problem.detail.as_deref().or(problem.title.as_deref()) {
+        text.push_str(&format!(": {detail}"));
+    }
+    if let Some(instance) = &problem.instance {
+        text.push_str(&format!(" (request {instance})"));
+    }
+    let known = problem.r#type.as_deref();
+    if let Some(known) = known.and_then(openadr::model::problem::slug_of) {
+        text.push_str(&format!("\n  see: openadr explain {}", known.slug));
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn objects(list: &[Value]) -> BTreeMap<String, Value> {
+        list.iter().map(|o| (id_of(o), o.clone())).collect()
     }
 
     #[test]
-    fn a_collection_and_filters_parse() {
-        let i = parse(&args(&[
-            "events",
-            "--url",
-            "http://vtn.test/openadr3/1.1.0",
-            "--program",
-            "prg-1",
-            "--targets",
-            "group1,group2",
-            "--active",
-        ]))
-        .unwrap();
-        assert_eq!(i.collection, "events");
-        assert!(i.id.is_none());
-        let rendered = i.query.pairs();
-        assert!(rendered.contains(&("programID".into(), "prg-1".into())));
+    fn a_filter_the_collection_does_not_take_is_refused() {
+        let filters = Filters {
+            event: Some("evt-1".parse().unwrap()),
+            ..Default::default()
+        };
         assert_eq!(
-            rendered.iter().filter(|(k, _)| k == "targets").count(),
-            2,
-            "a comma-separated list is two targets, not one"
+            filters.query(Collection::Reports).unwrap().pairs(),
+            [("eventID".to_string(), "evt-1".to_string())]
         );
-        assert!(rendered.contains(&("active".into(), "true".into())));
+        let error = filters.query(Collection::Programs).unwrap_err().to_string();
+        assert!(
+            error.contains("--event does not apply to programs"),
+            "{error}"
+        );
+        assert!(error.contains("--name"), "{error}");
     }
 
     #[test]
-    fn name_resolves_to_the_parameter_the_collection_uses() {
-        for (collection, expected) in [
-            ("programs", "programName"),
-            ("vens", "venName"),
-            ("resources", "resourceName"),
+    fn a_name_is_the_parameter_the_collection_uses() {
+        let filters = Filters {
+            name: Some("tou".into()),
+            ..Default::default()
+        };
+        for (collection, parameter) in [
+            (Collection::Programs, "programName"),
+            (Collection::Vens, "venName"),
+            (Collection::Resources, "resourceName"),
         ] {
-            let i = parse(&args(&[
-                collection,
-                "--url",
-                "http://vtn.test",
-                "--name",
-                "tou",
-            ]))
-            .unwrap();
-            assert!(
-                i.query.pairs().contains(&(expected.into(), "tou".into())),
-                "{collection}: {:?}",
-                i.query.pairs()
-            );
-            assert!(!i.query.pairs().iter().any(|(k, _)| k == "__name"));
+            let query = filters.query(collection).unwrap();
+            assert_eq!(query.pairs(), [(parameter.to_string(), "tou".to_string())]);
         }
     }
 
     #[test]
-    fn a_missing_url_is_refused_before_anything_is_sent() {
-        // Otherwise the failure is a URL parse error from three layers down.
-        unsafe { std::env::remove_var("OPENADR_URL") };
-        let err = parse(&args(&["programs"])).unwrap_err().to_string();
-        assert!(err.contains("OPENADR_URL"), "{err}");
-    }
-
-    #[test]
-    fn two_bodies_are_refused_rather_than_one_silently_winning() {
-        let err = parse(&args(&[
-            "programs",
-            "--url",
-            "http://vtn.test",
-            "--data",
-            "{}",
-            "--file",
-            "body.json",
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("not both"), "{err}");
-    }
-
-    #[test]
-    fn an_id_is_the_second_positional() {
-        let i = parse(&args(&["events", "evt-1", "--url", "http://vtn.test"])).unwrap();
-        assert_eq!(i.id.as_deref(), Some("evt-1"));
+    fn a_poll_is_compared_object_by_object() {
+        let before = objects(&[
+            json!({ "id": "a", "n": 1, "modificationDateTime": "x" }),
+            json!({ "id": "b" }),
+            json!({ "id": "c" }),
+        ]);
+        let after = objects(&[
+            json!({ "id": "a", "n": 2, "modificationDateTime": "y" }),
+            json!({ "id": "c" }),
+            json!({ "id": "d" }),
+        ]);
+        let found = changes(&before, &after, false);
+        let found: Vec<_> = found.iter().map(|c| (c.what, c.id, &c.keys[..])).collect();
+        assert_eq!(
+            found,
+            [
+                ("changed", "a", &["n"][..]),
+                ("added", "d", &[]),
+                ("removed", "b", &[])
+            ]
+        );
+        let first = changes(&BTreeMap::new(), &after, true)
+            .iter()
+            .all(|c| c.what == "present");
+        assert!(first);
     }
 }

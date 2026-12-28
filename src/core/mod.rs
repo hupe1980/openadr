@@ -2,12 +2,11 @@
 //!
 //! Four things live here, and they are the parts of OpenADR that carry real semantics rather than
 //! transport: [`IntervalExpander`] resolves an event's declared timing into absolute windows,
-//! [`Timeline`] merges concurrent events by priority, [`Access`] decides object privacy, and
+//! [`Timeline`] merges concurrent events by priority and payload type, [`Access`] decides object privacy, and
 //! [`ReportSchedule`] says when a VEN owes a report.
 //!
-//! Everything takes its time from an injected [`Clock`], so a scenario that fails in production can
-//! be replayed exactly in a test and nothing here needs to sleep. That, and having no I/O, is what
-//! makes the layer `no_std`-capable.
+//! Nothing here reads a clock: "now" is an argument, so a scenario that fails in production can be
+//! replayed exactly in a test. That, and having no I/O, makes the layer `no_std`-capable.
 //!
 //! # Converting events and reports
 //!
@@ -58,25 +57,26 @@
 
 use crate::model::Timestamp;
 
+mod aggregate;
+mod exceptions;
 pub mod interval;
+mod layout;
 pub mod privacy;
 pub mod report;
+mod sequence;
 pub mod timeline;
 
-pub use interval::{
-    ExpandError, ExpandedInterval, IntervalExpander, IntervalSequence, StartJitter, active_window,
-};
-pub use privacy::{Access, Grant, GrantIndex, OwnerFilter, Role, TargetFilter, Visible};
-pub use report::{
-    AggregateError, Decision, ExceptionState, Exceptions, Reason, ReportDue, ReportSchedule,
-    ScheduleOptions, aggregate,
-};
-pub use timeline::{Segment, Timeline};
+pub use aggregate::{AggregateError, aggregate};
+pub use exceptions::{Decision, ExceptionState, Exceptions, Reason};
+pub use interval::{ExpandError, ExpandedInterval, IntervalExpander, StartJitter};
+pub use privacy::{Access, Grant, OwnerFilter, Role, TargetFilter, Visible};
+pub use report::{ReportDue, ReportSchedule, ScheduleOptions};
+pub use sequence::{Activity, IntervalSequence, IntervalWindow};
+pub use timeline::{Applied, Segment, Timeline};
 
 /// A source of the current time.
 ///
-/// Everything time-dependent in this crate goes through this trait. Tests use [`FixedClock`]; the
-/// VTN uses [`SystemClock`].
+/// The VTN and the VEN take their time from one. Tests use [`FixedClock`].
 pub trait Clock: core::fmt::Debug + Send + Sync {
     /// The current instant.
     fn now(&self) -> Timestamp;
